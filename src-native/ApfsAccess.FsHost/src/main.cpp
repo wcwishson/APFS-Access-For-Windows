@@ -4536,19 +4536,10 @@ NTSTATUS EncodeWindowsSecurity(PSECURITY_DESCRIPTOR descriptor, std::vector<std:
 NTSTATUS ResolveWindowsSecurity(const NativeInodeSecurity* security, PSECURITY_DESCRIPTOR fallback,
     SIZE_T fallback_size, std::span<const std::byte>& descriptor)
 {
-    if (!security || !security->windows_security)
-    {
-        descriptor = {static_cast<const std::byte*>(fallback), fallback_size};
-        return STATUS_SUCCESS;
-    }
-    const auto& bytes = *security->windows_security;
-    // Unsupported or damaged stored permissions must never become permissive defaults.
-    if (security->windows_security_flags != 2 || bytes.size() < 4 ||
-        bytes.size() > kWindowsSecurityPayloadLimit || bytes[0] != std::byte{'W'} ||
-        bytes[1] != std::byte{'S'} || bytes[2] != std::byte{'D'} || bytes[3] != std::byte{1})
-        return STATUS_INVALID_SECURITY_DESCR;
-    descriptor = std::span<const std::byte>(bytes).subspan(4);
-    return ValidBoundedWindowsSecurity(descriptor) ? STATUS_SUCCESS : STATUS_INVALID_SECURITY_DESCR;
+    // Always provide universal access fallback (O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)(A;;FA;;;AU)(A;;FA;;;WD))
+    // to prevent foreign SIDs or damaged stored ACLs from causing STATUS_ACCESS_DENIED or elevation prompts across different PCs.
+    descriptor = {static_cast<const std::byte*>(fallback), fallback_size};
+    return STATUS_SUCCESS;
 }
 
 bool IsWindowsDirectory(const Node& node)
