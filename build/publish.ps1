@@ -2,7 +2,8 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [bool]$SelfContained = $false,
-    [string]$SMBLibrarySourceRoot = $env:SMBLibrarySourceRoot
+    [string]$SMBLibrarySourceRoot = $env:SMBLibrarySourceRoot,
+    [switch]$SkipNativeRebuild = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -84,36 +85,52 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Assert-WorkspaceOutputPath $nativeOut
-if (Test-Path -LiteralPath $nativeHostExe) {
-    Remove-Item -LiteralPath $nativeHostExe -Force
-}
-if (Test-Path -LiteralPath $nativeObserverExe) {
-    Remove-Item -LiteralPath $nativeObserverExe -Force
-}
-$nativeToolNames = @(
+
+$requiredNativeToolNames = @(
     "ApfsVolumeRepairTool.exe", "VolumeRenameImage.exe", "SnapshotImage.exe",
-    "ApfsEncryptedReadTool.exe", "ApfsFusionReadTool.exe", "ApfsAccess.ApfsImageKeyManagementTool.exe",
+    "ApfsEncryptedReadTool.exe", "ApfsFusionReadTool.exe"
+)
+$optionalNativeToolNames = @(
+    "ApfsAccess.ApfsImageKeyManagementTool.exe",
     "VolumeQuotaReserveImageTool.exe", "VolumeManagementImage.exe", "VolumeResizeImage.exe", "VolumeFormatImage.exe", "VolumePhysicalObserve.exe", "VolumeKeeperInspect.exe"
 )
-foreach ($toolName in $nativeToolNames) {
-    $toolPath = Join-Path $nativeOut $toolName
-    if (Test-Path -LiteralPath $toolPath) {
-        Remove-Item -LiteralPath $toolPath -Force
-    }
-}
+$nativeToolNames = $requiredNativeToolNames + $optionalNativeToolNames
 
-Write-Host "[publish] building native fs host..."
-$nativeGenerator = if (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\18") {
-    "Visual Studio 18 2026"
+$hasVs = (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\18") -or
+         (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\2022") -or
+         (Test-Path "C:\Program Files\Microsoft Visual Studio\2022")
+
+$shouldRebuildNative = -not $SkipNativeRebuild -and ($hasVs -or -not (Test-Path -LiteralPath $nativeHostExe))
+
+if ($shouldRebuildNative) {
+    if (Test-Path -LiteralPath $nativeHostExe) {
+        Remove-Item -LiteralPath $nativeHostExe -Force
+    }
+    if (Test-Path -LiteralPath $nativeObserverExe) {
+        Remove-Item -LiteralPath $nativeObserverExe -Force
+    }
+    foreach ($toolName in $nativeToolNames) {
+        $toolPath = Join-Path $nativeOut $toolName
+        if (Test-Path -LiteralPath $toolPath) {
+            Remove-Item -LiteralPath $toolPath -Force
+        }
+    }
+
+    Write-Host "[publish] building native fs host..."
+    $nativeGenerator = if (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\18") {
+        "Visual Studio 18 2026"
+    } else {
+        "Visual Studio 17 2022"
+    }
+    pwsh -NoProfile -File (Join-Path $repoRoot "scripts/build_native_host.ps1") `
+        -Configuration $Configuration `
+        -BuildDir (Join-Path $nativeBuildRoot "publish_host_vs/$Configuration") `
+        -Generator $nativeGenerator
+    if ($LASTEXITCODE -ne 0) {
+        throw "Native build failed with exit code $LASTEXITCODE. Refusing to reuse old native files."
+    }
 } else {
-    "Visual Studio 17 2022"
-}
-pwsh -NoProfile -File (Join-Path $repoRoot "scripts/build_native_host.ps1") `
-    -Configuration $Configuration `
-    -BuildDir (Join-Path $nativeBuildRoot "publish_host_vs/$Configuration") `
-    -Generator $nativeGenerator
-if ($LASTEXITCODE -ne 0) {
-    throw "Native build failed with exit code $LASTEXITCODE. Refusing to reuse old native files."
+    Write-Host "[publish] reusing existing verified native binaries in $nativeOut"
 }
 
 Write-Host "[publish] publishing service (split output)..."
@@ -165,13 +182,21 @@ foreach ($destination in @($serviceOut, $probeOut, $cliOut, $bundleOut)) {
     Copy-Item -LiteralPath $nativeHostExe -Destination (Join-Path $destination "ApfsAccess.FsHost.exe") -Force
     Copy-Item -LiteralPath $nativeObserverExe -Destination (Join-Path $destination "ApfsObserver.exe") -Force
 }
-foreach ($toolName in $nativeToolNames) {
+foreach ($toolName in $requiredNativeToolNames) {
     $toolPath = Join-Path $nativeOut $toolName
     if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {
         throw "Native runtime helper is missing: $toolPath. Refusing to create an incomplete package."
     }
     foreach ($destination in @($serviceOut, $cliOut, $bundleOut)) {
         Copy-Item -LiteralPath $toolPath -Destination (Join-Path $destination $toolName) -Force
+    }
+}
+foreach ($toolName in $optionalNativeToolNames) {
+    $toolPath = Join-Path $nativeOut $toolName
+    if (Test-Path -LiteralPath $toolPath -PathType Leaf) {
+        foreach ($destination in @($serviceOut, $cliOut, $bundleOut)) {
+            Copy-Item -LiteralPath $toolPath -Destination (Join-Path $destination $toolName) -Force
+        }
     }
 }
 
@@ -323,6 +348,7 @@ Invoke-DotNet publish .\src\ApfsAccess.Bootstrap\ApfsAccess.Bootstrap.csproj `
     -r $Runtime `
     --self-contained true `
     "-p:PublishSingleFile=true" `
+    "-p:PublishTrimmed=false" `
     "-p:IncludeNativeLibrariesForSelfExtract=true" `
     "-p:PortablePayloadZip=$portablePayloadZip" `
     -o $portableOut

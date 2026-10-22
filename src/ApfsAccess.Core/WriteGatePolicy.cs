@@ -106,7 +106,7 @@ public static class WriteGatePolicy
             return new WriteGateDecision(
                 false,
                 "RawPhysicalWriteBlocked",
-                "Raw physical APFS write is disabled; set Service.NativeWriteAllowRawPhysicalDevices=true for pilot testing."
+                "Raw physical APFS write is disabled in service configuration."
             );
         }
 

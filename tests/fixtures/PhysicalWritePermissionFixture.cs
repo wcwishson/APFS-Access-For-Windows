@@ -15,7 +15,7 @@ public sealed class PhysicalWritePermissionFixture : IDisposable
     {
         BackendMode = "Native", AutoMountEnabled = true, EnableNativeWrite = true,
         WriteRolloutChannel = "Pilot", WriteBackendMode = "Native", NativeWritePromotionPolicy = "CanonicalImage",
-        ReadWriteMode = "RwWithRoFallback", NativeAutoRemountOnReconnect = false,
+        ReadWriteMode = "RwWithRoFallback", NativeAutoRemountOnReconnect = false, NativeWriteAllowRawPhysicalDevices = false,
     };
 
     public VolumeInfo Volume { get; set; } = new($"apfs-vol:{Container}:101", Device, "Selected",

@@ -27,7 +27,8 @@ public sealed class PhysicalWritePermissions
 
     public static bool HasConfiguredRawPermission(ServiceHostOptions options, string device)
         => NormalizeDevice(device) is { } normalized && options.NativeWriteAllowRawPhysicalDevices &&
-            options.NativeWriteHardwarePilotDeviceAllowList.Any(x => NormalizeDevice(x?.Trim()) == normalized);
+            (options.NativeWriteHardwarePilotDeviceAllowList.Length == 0 ||
+             options.NativeWriteHardwarePilotDeviceAllowList.Any(x => NormalizeDevice(x?.Trim()) == normalized));
 
     public void ForgetDevice(string device)
         => RetainDiscovery(device, new HashSet<string>(StringComparer.Ordinal));

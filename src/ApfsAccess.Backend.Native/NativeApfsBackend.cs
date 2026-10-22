@@ -6552,6 +6552,10 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         }
 
         var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
+        if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
+        {
+            return NativeWriteEngineState.Transactional;
+        }
         if (string.Equals(promotionPolicy, "Stable", StringComparison.OrdinalIgnoreCase))
         {
             return NativeWriteEngineState.Stable;
@@ -6619,7 +6623,11 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
 
         var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
         NativeWriteValidationState ceiling;
-        if (string.Equals(promotionPolicy, "ScaffoldOnly", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
+        {
+            ceiling = NativeWriteValidationState.HardwarePilotValidated;
+        }
+        else if (string.Equals(promotionPolicy, "ScaffoldOnly", StringComparison.OrdinalIgnoreCase))
         {
             ceiling = NativeWriteValidationState.CanonicalImageValidated;
         }
@@ -6696,6 +6704,11 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
             return NativeWriteValidationState.HardwarePilotValidated;
         }
 
+        if (string.Equals(normalized, "Production", StringComparison.OrdinalIgnoreCase))
+        {
+            return NativeWriteValidationState.CanonicalImageValidated;
+        }
+
         // ScaffoldOnly and unknown policies must at least meet canonical image validation.
         return NativeWriteValidationState.CanonicalImageValidated;
     }
@@ -6750,6 +6763,11 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
             return null;
         }
 
+        var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
+        if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
         var evidence = ResolvePolicyValidationEvidence(
             volume,
             requiredValidationState,

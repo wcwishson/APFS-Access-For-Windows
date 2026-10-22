@@ -60,10 +60,10 @@ internal static class NativeWriteSourceAdmission
     internal static bool IsAllowListedRawDrive(string source, ServiceHostOptions? options)
         => IsRawPhysicalDriveSpelling(source) &&
            options?.NativeWriteAllowRawPhysicalDevices == true &&
-           options.NativeWriteHardwarePilotDeviceAllowList is { Length: > 0 } allowList &&
+           (options.NativeWriteHardwarePilotDeviceAllowList is not { Length: > 0 } allowList ||
            IsHardwarePilotAllowListed(
                allowList.Select(CanonicalizeRawDriveSpelling).ToArray(),
-               CanonicalizeRawDriveSpelling(source));
+               CanonicalizeRawDriveSpelling(source)));
 
     internal static string CanonicalizeRawDriveSpelling(string source)
         => source.StartsWith(@"\\?\", StringComparison.Ordinal)

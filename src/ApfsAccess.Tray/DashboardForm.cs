@@ -36,6 +36,7 @@ public sealed class DashboardForm : Form
     private readonly ContextMenuStrip _treeContextMenu;
     private readonly Button _copyDetailsButton;
     private readonly Button _copyJsonButton;
+    private readonly Button _copyReportButton;
     private readonly Button _memberButton;
     private readonly Button _containerMountButton;
     private readonly Button _containerUnmountButton;
@@ -496,6 +497,17 @@ public sealed class DashboardForm : Form
         _inspectorToolbar.Controls.Add(_inspectorTitle);
         _inspectorToolbar.Controls.Add(_copyDetailsButton);
         _inspectorToolbar.Controls.Add(_copyJsonButton);
+        _copyReportButton = new Button
+        {
+            Text = "Copy GitHub Report",
+            AutoSize = true,
+            Margin = new Padding(0, 0, ScaleDpi(4), 0),
+            Padding = new Padding(ScaleDpi(8), ScaleDpi(2), ScaleDpi(8), ScaleDpi(2)),
+            Font = new Font("Segoe UI", 8F),
+        };
+        StyleToolbarButton(_copyReportButton);
+        _copyReportButton.Click += (_, _) => CopyIssueReportToClipboard();
+        _inspectorToolbar.Controls.Add(_copyReportButton);
 
         _detailsContainer = new Panel
         {
@@ -1052,6 +1064,21 @@ public sealed class DashboardForm : Form
         catch (Exception ex)
         {
             SetFooter($"JSON copy failed: {ex.Message}");
+        }
+    }
+
+    private void CopyIssueReportToClipboard()
+    {
+        try
+        {
+            var selectedVolumeId = (_topologyTree.SelectedNode?.Tag as TopologyDashboardNode)?.Row?.VolumeId;
+            var report = IssueDiagnosticReport.Generate(_lastAppliedStatus, _lastTopology, selectedVolumeId);
+            _copyText(report);
+            SetFooter("Copied GitHub Issue Diagnostic Report to clipboard!");
+        }
+        catch (Exception ex)
+        {
+            SetFooter($"Report copy failed: {ex.Message}");
         }
     }
 

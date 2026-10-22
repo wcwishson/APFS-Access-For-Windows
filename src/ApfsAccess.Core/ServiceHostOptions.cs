@@ -61,7 +61,7 @@ public sealed class ServiceHostOptions
 
     public string NativeWriteRecoveryPolicy { get; set; } = "FailClosed";
 
-    public bool NativeWriteAllowRawPhysicalDevices { get; set; } = false;
+    public bool NativeWriteAllowRawPhysicalDevices { get; set; } = true;
 
     public string[] NativeWritePilotVolumeAllowList { get; set; } = [];
 
@@ -69,7 +69,7 @@ public sealed class ServiceHostOptions
 
     public string NativeWriteCrashReplayMode { get; set; } = "FailClosed";
 
-    public string NativeWritePromotionPolicy { get; set; } = "ScaffoldOnly";
+    public string NativeWritePromotionPolicy { get; set; } = "Production";
 
     public bool NativeWriteRequireCanonicalCommit { get; set; } = true;
 

@@ -937,6 +937,8 @@ public static partial class DriveDashboardPresenter
             $"Volume: {FirstNonBlank(volume.VolumeName, "APFS volume")}",
             $"Drive: {FirstNonBlank(NormalizeDriveLabel(volume.MountPoint), "not mounted")}",
             $"State: {ToStateText(state)}",
+            $"Access mode: {(volume.AccessMode == MountAccessMode.ReadWrite ? "Read & Write" : "Read-Only")}",
+            $"Write status: {(volume.WriteEnabled ? "Enabled (Read & Write)" : ExplainWriteDisabled(payload, volume))}",
             $"Backend: {payload.WriteBackend}",
             $"Commit model: {payload.CommitModel}",
             $"Readiness: {payload.NativeWriteReadiness}",
@@ -988,6 +990,21 @@ public static partial class DriveDashboardPresenter
 
     internal static string FormatByteSize(long bytes)
         => FormatSpaceBytes(bytes < 0 ? 0UL : (ulong)bytes);
+
+    private static string ExplainWriteDisabled(StatusChangedPayload payload, MountedVolumeDisplay volume)
+    {
+        if (volume.WriteUnsupportedFeatures is { Count: > 0 } unsupp)
+            return $"Blocked (unsupported features: {string.Join(", ", unsupp)})";
+        if (volume.WriteIncompatibilities is { Count: > 0 } incomp)
+            return $"Blocked (incompatibilities: {string.Join(", ", incomp)})";
+        if (payload.RecoveryActive || volume.RecoveryActive)
+            return $"Blocked (filesystem recovery: {payload.RecoveryReason ?? "unclean unmount"})";
+        if (volume.NativeWriteSafetyState == NativeWriteSafetyState.ReadOnlyFallback)
+            return "Safeguard active (Read-only)";
+        if (volume.CatalogReasons is { Count: > 0 } reasons)
+            return $"Blocked by APFS catalog ({string.Join(", ", reasons)})";
+        return "Safeguard active (Read-only)";
+    }
 
     private static IReadOnlyList<string> BuildIdleDetails(StatusChangedPayload payload)
     {
