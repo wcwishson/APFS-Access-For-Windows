@@ -2358,7 +2358,7 @@ public sealed class DashboardForm : Form
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UserFacingMessageFormatter.Format(ex), "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -2377,7 +2377,7 @@ public sealed class DashboardForm : Form
         catch (Exception ex)
         {
             SetUpdateStatus(ex.Message, "Check for updates", enabled: true);
-            MessageBox.Show(this, ex.Message, "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UserFacingMessageFormatter.Format(ex), "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 
@@ -2431,7 +2431,7 @@ public sealed class DashboardForm : Form
                 _updatingStartupPreferences = false;
             }
 
-            MessageBox.Show(this, ex.Message, "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, UserFacingMessageFormatter.Format(ex), "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -2472,8 +2472,8 @@ public sealed class DashboardForm : Form
         }
         catch (Exception ex)
         {
-            SetFooter(ex.Message);
-            MessageBox.Show(this, ex.Message, "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            SetFooter(UserFacingMessageFormatter.FormatShortSummary(ex.Message));
+            MessageBox.Show(this, UserFacingMessageFormatter.Format(ex), "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally
         {
@@ -2673,7 +2673,7 @@ public sealed class DashboardForm : Form
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, ex.Message, "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, UserFacingMessageFormatter.Format(ex), "APFS Access", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
     }
