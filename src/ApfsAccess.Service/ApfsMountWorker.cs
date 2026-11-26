@@ -1107,20 +1107,26 @@ public sealed partial class ApfsMountWorker : BackgroundService
                 {
                     _userEjectedVolumeIds.Remove(volumeId);
                     _unsafeUnmountedVolumeIds.Remove(volumeId);
+                    _mountRetryStates.Remove(volumeId);
                     if (discovery.VolumeById.TryGetValue(volumeId, out var vTarget) && !string.IsNullOrWhiteSpace(vTarget.CatalogContainerUuid))
                     {
                         var currentMounts = refreshedMounted ?? await _backend.GetMountStateAsync(cancellationToken).ConfigureAwait(false);
                         var containerActive = currentMounts.Any(m =>
                             string.Equals(m.CatalogContainerUuid, vTarget.CatalogContainerUuid, StringComparison.OrdinalIgnoreCase) &&
                             string.Equals(m.DeviceId, vTarget.DeviceId, StringComparison.OrdinalIgnoreCase));
-                        if (!containerActive && discovery.Options.AutoMountEnabled)
+                        if (!containerActive)
                         {
                             foreach (var peer in discovery.VolumeById.Values.Where(p =>
                                 string.Equals(p.CatalogContainerUuid, vTarget.CatalogContainerUuid, StringComparison.OrdinalIgnoreCase) &&
                                 string.Equals(p.DeviceId, vTarget.DeviceId, StringComparison.OrdinalIgnoreCase)))
                             {
-                                _userEjectedVolumeIds.Remove(peer.VolumeId);
-                                _unsafeUnmountedVolumeIds.Remove(peer.VolumeId);
+                                _incompleteAccessModeVolumeIds.Remove(peer.VolumeId);
+                                if (discovery.Options.AutoMountEnabled)
+                                {
+                                    _userEjectedVolumeIds.Remove(peer.VolumeId);
+                                    _unsafeUnmountedVolumeIds.Remove(peer.VolumeId);
+                                    _mountRetryStates.Remove(peer.VolumeId);
+                                }
                             }
                         }
                     }
@@ -1714,6 +1720,7 @@ public sealed partial class ApfsMountWorker : BackgroundService
                 {
                     _userEjectedVolumeIds.Remove(member.VolumeId);
                     _unsafeUnmountedVolumeIds.Remove(member.VolumeId);
+                    _incompleteAccessModeVolumeIds.Remove(member.VolumeId);
                 }
                 _mountRetryStates.Remove(member.VolumeId);
             }
@@ -3074,7 +3081,21 @@ public sealed partial class ApfsMountWorker : BackgroundService
                 {
                     warnings.Add($"Stale unmount failed for '{mount.MountPoint}': {result.Error}");
                 }
-                remaining.Add(mount);
+                var liveAfterFailure = await _backend.GetMountStateAsync(cancellationToken).ConfigureAwait(false);
+                var stillTracked = liveAfterFailure.Any(candidate =>
+                    string.Equals(candidate.MountPoint, mount.MountPoint, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(candidate.VolumeId, mount.VolumeId, StringComparison.OrdinalIgnoreCase));
+                if (stillTracked)
+                {
+                    remaining.Add(mount);
+                }
+                else
+                {
+                    changed = true;
+                    _missingVolumeProbeCounts.Remove(mount.VolumeId);
+                    _unsafeUnmountedVolumeIds.Add(mount.VolumeId);
+                    warnings.Add(BuildUnsafeUnmountWarning(mount));
+                }
             }
             else
             {

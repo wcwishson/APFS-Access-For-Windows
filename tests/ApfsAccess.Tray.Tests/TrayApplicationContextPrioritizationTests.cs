@@ -1322,7 +1322,7 @@ public sealed class TrayApplicationContextPrioritizationTests
     {
         var timeout = InvokeFixRequestTimeout();
 
-        Assert.True(timeout >= TimeSpan.FromSeconds(60));
+        Assert.True(timeout >= TimeSpan.FromSeconds(135));
     }
 
     [Fact]

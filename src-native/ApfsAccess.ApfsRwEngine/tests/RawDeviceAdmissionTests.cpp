@@ -3,7 +3,10 @@
 // only device paths used are malformed spellings (rejected before any open)
 // or a nonexistent unit number (open fails fast, fail-closed).
 #include "BlockDevice.h"
+#include "ApfsContainerCatalog.h"
 #include "MetadataStore.h"
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -105,6 +108,72 @@ void StoreGateFailsClosedOnMissingDevice() {
     Check(store.RecoveryReason() == L"ContainerStateLoadFailed",
         "missing device fails at container load, never at admission");
 }
+
+void TryLoadDevicePreservesOpenErrorsAndDistinguishesEmptyMedia() {
+    Check(BlockDevice::IsTransientDiscoveryError(ERROR_SHARING_VIOLATION), "sharing violation is transient");
+    Check(BlockDevice::IsTransientDiscoveryError(ERROR_NOT_READY), "not ready is transient");
+    Check(BlockDevice::IsTransientDiscoveryError(ERROR_BUSY), "busy is transient");
+    Check(!BlockDevice::IsTransientDiscoveryError(ERROR_FILE_NOT_FOUND), "file not found is not transient");
+    Check(BlockDevice::FormatWin32Error(ERROR_SHARING_VIOLATION) == "32:SharingViolation", "formats sharing violation");
+    Check(BlockDevice::FormatWin32Error(ERROR_ACCESS_DENIED) == "5:AccessDenied", "formats access denied");
+
+    {
+        BlockDevice missing(LR"(\\.\PhysicalDrive4294967295)", 0);
+        apfsaccess::catalog::ApfsContainerCatalog catalog;
+        std::wstring error;
+        Check(!apfsaccess::catalog::ApfsContainerCatalog::TryLoadDevice(missing, catalog, error),
+            "missing physical drive fails catalog load");
+        Check(missing.LastIoError() == ERROR_FILE_NOT_FOUND || missing.LastIoError() == ERROR_PATH_NOT_FOUND,
+            "missing device preserves Win32 open error");
+        Check(error.rfind(L"CatalogDeviceOpenFailed:Win32=", 0) == 0,
+            "missing device emits CatalogDeviceOpenFailed instead of CatalogDeviceEmpty");
+    }
+
+    const auto scratch_root = std::filesystem::path(R"(D:\ApfsAccessScratch\native-discovery-tests)");
+    std::filesystem::create_directories(scratch_root);
+    const auto empty_path = scratch_root / L"empty-media.apfs.img";
+    {
+        std::ofstream out(empty_path, std::ios::binary | std::ios::trunc);
+    }
+    {
+        BlockDevice empty_device(empty_path.wstring(), 0);
+        apfsaccess::catalog::ApfsContainerCatalog catalog;
+        std::wstring error;
+        Check(!apfsaccess::catalog::ApfsContainerCatalog::TryLoadDevice(empty_device, catalog, error),
+            "zero-byte image fails catalog load");
+        Check(error == L"CatalogDeviceEmpty", "true zero-byte regular file reports CatalogDeviceEmpty");
+    }
+
+    const auto locked_path = scratch_root / L"locked-media.apfs.img";
+    {
+        std::ofstream out(locked_path, std::ios::binary | std::ios::trunc);
+        out << "stub";
+    }
+    HANDLE exclusive = CreateFileW(
+        locked_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0, // Deny all sharing to force ERROR_SHARING_VIOLATION cleanly.
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    Check(exclusive != INVALID_HANDLE_VALUE, "opened exclusive lock holder");
+    {
+        BlockDevice locked_device(locked_path.wstring(), 0);
+        apfsaccess::catalog::ApfsContainerCatalog catalog;
+        std::wstring error;
+        Check(!apfsaccess::catalog::ApfsContainerCatalog::TryLoadDevice(locked_device, catalog, error),
+            "locked image fails catalog load");
+        Check(locked_device.LastIoError() == ERROR_SHARING_VIOLATION,
+            "locked file preserves ERROR_SHARING_VIOLATION");
+        Check(error == L"CatalogDeviceOpenFailed:Win32=32:SharingViolation",
+            "locked file reports sharing violation detail");
+    }
+    CloseHandle(exclusive);
+    std::error_code remove_ec;
+    std::filesystem::remove(empty_path, remove_ec);
+    std::filesystem::remove(locked_path, remove_ec);
+}
 } // namespace
 
 int main() {
@@ -115,6 +184,7 @@ int main() {
         {"DefaultClosedOnRawPaths", DefaultClosedOnRawPaths},
         {"StoreGateRefusesWithoutOptIn", StoreGateRefusesWithoutOptIn},
         {"StoreGateFailsClosedOnMissingDevice", StoreGateFailsClosedOnMissingDevice},
+        {"TryLoadDevicePreservesOpenErrorsAndDistinguishesEmptyMedia", TryLoadDevicePreservesOpenErrorsAndDistinguishesEmptyMedia},
     };
     std::size_t failed = 0;
     for (const auto& [name, test] : tests) {

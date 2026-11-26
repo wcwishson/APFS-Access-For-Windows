@@ -1371,6 +1371,67 @@ bool BlockDevice::IsDeviceUnavailableError(std::uint32_t error) noexcept
     }
 }
 
+bool BlockDevice::IsTransientDiscoveryError(std::uint32_t error) noexcept
+{
+    switch (error)
+    {
+    case ERROR_NOT_READY:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+    case ERROR_SEM_TIMEOUT:
+    case ERROR_BUSY:
+    case ERROR_MEDIA_CHANGED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string BlockDevice::FormatWin32Error(std::uint32_t error)
+{
+    switch (error)
+    {
+    case ERROR_SUCCESS:
+        return "0:Success";
+    case ERROR_FILE_NOT_FOUND:
+        return "2:FileNotFound";
+    case ERROR_PATH_NOT_FOUND:
+        return "3:PathNotFound";
+    case ERROR_ACCESS_DENIED:
+        return "5:AccessDenied";
+    case ERROR_INVALID_HANDLE:
+        return "6:InvalidHandle";
+    case ERROR_INVALID_PARAMETER:
+        return "87:InvalidParameter";
+    case ERROR_INVALID_FUNCTION:
+        return "1:InvalidFunction";
+    case ERROR_NOT_READY:
+        return "21:NotReady";
+    case ERROR_GEN_FAILURE:
+        return "31:GenFailure";
+    case ERROR_SHARING_VIOLATION:
+        return "32:SharingViolation";
+    case ERROR_LOCK_VIOLATION:
+        return "33:LockViolation";
+    case ERROR_NOT_SUPPORTED:
+        return "50:NotSupported";
+    case ERROR_SEM_TIMEOUT:
+        return "121:SemTimeout";
+    case ERROR_BUSY:
+        return "170:Busy";
+    case ERROR_MEDIA_CHANGED:
+        return "1110:MediaChanged";
+    case ERROR_IO_DEVICE:
+        return "1117:IoDevice";
+    case ERROR_DEVICE_NOT_CONNECTED:
+        return "1167:DeviceNotConnected";
+    case ERROR_NO_SUCH_DEVICE:
+        return "433:NoSuchDevice";
+    default:
+        return std::to_string(error);
+    }
+}
+
 bool BlockDevice::ProbeUnderlyingDevice(bool force) const
 {
     if (!raw_writer_accepted_.load(std::memory_order_acquire))
@@ -1589,16 +1650,28 @@ BlockDevice::Geometry BlockDevice::GetGeometry() const
     HANDLE handle = EnsureReadHandle();
     if (handle == INVALID_HANDLE_VALUE)
     {
+        last_geometry_error_.store(0, std::memory_order_relaxed);
         return geometry;
     }
 
-    if (QueryGeometryLocked(handle, geometry))
+    constexpr std::array<DWORD, 4> kRetryDelaysMs = {25u, 50u, 100u, 150u};
+    for (std::size_t attempt = 0;; ++attempt)
     {
-        geometry_cache_ = geometry;
-        geometry_cached_ = true;
-        logical_block_size_cache_.store(
-            (std::max)(std::uint32_t{512}, geometry.logical_block_size),
-            std::memory_order_release);
+        if (QueryGeometryLocked(handle, geometry))
+        {
+            geometry_cache_ = geometry;
+            geometry_cached_ = true;
+            logical_block_size_cache_.store(
+                (std::max)(std::uint32_t{512}, geometry.logical_block_size),
+                std::memory_order_release);
+            break;
+        }
+        const DWORD geom_error = last_geometry_error_.load(std::memory_order_relaxed);
+        if (attempt >= kRetryDelaysMs.size() || !IsTransientDiscoveryError(geom_error))
+        {
+            break;
+        }
+        ::Sleep(kRetryDelaysMs[attempt]);
     }
 
     return geometry_cache_;
@@ -3907,14 +3980,35 @@ HANDLE BlockDevice::EnsureReadHandle() const
         last_io_error_.store(ERROR_INVALID_HANDLE, std::memory_order_relaxed);
         return INVALID_HANDLE_VALUE;
     }
-    handle = CreateFileW(
-        path_.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-        nullptr);
+    constexpr std::array<DWORD, 4> kRetryDelaysMs = {25u, 50u, 100u, 150u};
+    DWORD open_error = ERROR_SUCCESS;
+    for (std::size_t attempt = 0;; ++attempt)
+    {
+        handle = CreateFileW(
+            path_.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            open_error = ERROR_SUCCESS;
+            break;
+        }
+        open_error = ::GetLastError();
+        if (attempt >= kRetryDelaysMs.size() || !IsTransientDiscoveryError(open_error))
+        {
+            break;
+        }
+        ::Sleep(kRetryDelaysMs[attempt]);
+    }
+    last_io_error_.store(
+        handle == INVALID_HANDLE_VALUE
+            ? (open_error != ERROR_SUCCESS ? open_error : ERROR_OPEN_FAILED)
+            : ERROR_SUCCESS,
+        std::memory_order_relaxed);
     FILE_ID_INFO identity{};
     InvalidateWriteSourceHandlesLocked();
     regular_file_.store(QueryRegularFileIdentity(handle, identity), std::memory_order_release);
@@ -4010,15 +4104,24 @@ void BlockDevice::CloseHandlesLocked() const
 bool BlockDevice::QueryGeometryLocked(HANDLE handle, Geometry& geometry) const
 {
     geometry = Geometry{};
+    last_geometry_error_.store(ERROR_SUCCESS, std::memory_order_relaxed);
 
     LARGE_INTEGER file_size{};
+    bool has_file_size = false;
+    DWORD file_size_error = ERROR_SUCCESS;
     if (GetFileSizeEx(handle, &file_size))
     {
+        has_file_size = true;
         geometry.total_bytes = static_cast<std::uint64_t>(file_size.QuadPart);
+    }
+    else
+    {
+        file_size_error = ::GetLastError();
     }
 
     DWORD bytes_returned = 0;
     DISK_GEOMETRY_EX disk_geometry{};
+    DWORD geom_ex_error = ERROR_SUCCESS;
     if (DeviceIoControl(
         handle,
         IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
@@ -4040,10 +4143,13 @@ bool BlockDevice::QueryGeometryLocked(HANDLE handle, Geometry& geometry) const
         {
             geometry.total_bytes = 0;
         }
+        last_io_error_.store(ERROR_SUCCESS, std::memory_order_relaxed);
         return geometry.total_bytes > 0;
     }
+    geom_ex_error = ::GetLastError();
 
     GET_LENGTH_INFORMATION length_info{};
+    DWORD len_error = ERROR_SUCCESS;
     if (DeviceIoControl(
         handle,
         IOCTL_DISK_GET_LENGTH_INFO,
@@ -4063,19 +4169,50 @@ bool BlockDevice::QueryGeometryLocked(HANDLE handle, Geometry& geometry) const
         {
             geometry.total_bytes = 0;
         }
+        last_io_error_.store(ERROR_SUCCESS, std::memory_order_relaxed);
+        return geometry.total_bytes > 0;
+    }
+    len_error = ::GetLastError();
+
+    if (has_file_size)
+    {
+        if (geometry.total_bytes > base_offset_bytes_)
+        {
+            geometry.total_bytes -= base_offset_bytes_;
+        }
+        else
+        {
+            geometry.total_bytes = 0;
+        }
+        last_io_error_.store(ERROR_SUCCESS, std::memory_order_relaxed);
         return geometry.total_bytes > 0;
     }
 
-    if (geometry.total_bytes > base_offset_bytes_)
+    DWORD reported_error = ERROR_GEN_FAILURE;
+    if (len_error != ERROR_SUCCESS && len_error != ERROR_INVALID_FUNCTION)
     {
-        geometry.total_bytes -= base_offset_bytes_;
+        reported_error = len_error;
     }
-    else
+    else if (geom_ex_error != ERROR_SUCCESS && geom_ex_error != ERROR_INVALID_FUNCTION)
     {
-        geometry.total_bytes = 0;
+        reported_error = geom_ex_error;
+    }
+    else if (len_error != ERROR_SUCCESS)
+    {
+        reported_error = len_error;
+    }
+    else if (geom_ex_error != ERROR_SUCCESS)
+    {
+        reported_error = geom_ex_error;
+    }
+    else if (file_size_error != ERROR_SUCCESS)
+    {
+        reported_error = file_size_error;
     }
 
-    return geometry.total_bytes > 0;
+    last_geometry_error_.store(reported_error, std::memory_order_relaxed);
+    last_io_error_.store(reported_error, std::memory_order_relaxed);
+    return false;
 }
 
 std::uint32_t BlockDevice::LogicalBlockSize() const

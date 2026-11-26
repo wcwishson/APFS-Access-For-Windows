@@ -703,4 +703,62 @@ public sealed class DriveDashboardPresenterTests
             DeviceDisplayName: deviceDisplayName,
             AccessMode: accessMode);
     }
+
+    [Fact]
+    public void BuildRow_AndBuildConnectedRow_ExplainSystemEncryptedAndFusionProfilesInPlainEnglish()
+    {
+        var systemMount = NewMountedVolume(MountAccessMode.ReadOnly, volumeName: "Macintosh HD") with
+        {
+            VolumeId = "vol-sys",
+            CatalogDecision = ApfsCapabilityDecision.Readable,
+            CatalogReasons = ["special-role:system"],
+            NativeWriteSafetyState = NativeWriteSafetyState.ReadOnlyFallback,
+        };
+        var systemOffline = new VolumeInfo("vol-sys", @"\\.\PhysicalDrive2", "Macintosh HD",
+            SupportsReadWrite: false, IsEncrypted: false, SupportsExplorerMount: true,
+            CatalogDecision: ApfsCapabilityDecision.Readable, CatalogReasons: ["special-role:system"],
+            CatalogAutoMountAllowed: false);
+        var encryptedOffline = new VolumeInfo("vol-enc", @"\\.\PhysicalDrive2", "Secret",
+            SupportsReadWrite: false, IsEncrypted: true, SupportsExplorerMount: false,
+            CatalogDecision: ApfsCapabilityDecision.Locked, CatalogReasons: ["locked-encrypted"],
+            CatalogAutoMountAllowed: false);
+        var fusionOffline = new VolumeInfo("vol-fus", @"\\.\PhysicalDrive2", "FusionMain",
+            SupportsReadWrite: false, IsEncrypted: false, SupportsExplorerMount: true,
+            CatalogDecision: ApfsCapabilityDecision.Writable, CatalogReasons: [],
+            WriteUnsupportedFeatures: ["FusionBacked"]);
+
+        var mountedPayload = NewPayload(RuntimeState.MountedRo, writeEnabled: false, mountedVolumes: [systemMount]);
+        var mountedRow = Assert.Single(DriveDashboardPresenter.BuildRows(mountedPayload));
+        Assert.Contains(mountedRow.Details, d => d.Contains("macOS System volume", StringComparison.OrdinalIgnoreCase));
+
+        var offlinePayload = NewPayload(RuntimeState.Idle, writeEnabled: false, mountedVolumes: []) with
+        {
+            ConnectedInventory = [new(new(@"\\.\PhysicalDrive2", "Samsung USB", true), [systemOffline, encryptedOffline, fusionOffline])],
+        };
+        var rows = DriveDashboardPresenter.BuildRows(offlinePayload);
+        Assert.Contains("macOS System volume", Assert.Single(rows, r => r.VolumeId == "vol-sys").Summary);
+        Assert.Contains("FileVault", Assert.Single(rows, r => r.VolumeId == "vol-enc").Summary);
+        Assert.Contains("Fusion", Assert.Single(rows, r => r.VolumeId == "vol-fus").Summary);
+
+        using var menuItem = TrayApplicationContext.CreateSelectedActionItem(
+            Assert.Single(rows, r => r.VolumeId == "vol-sys"),
+            ApfsControlCommands.Mount,
+            (_, _) => Task.CompletedTask,
+            _ => { });
+        Assert.Equal("Inspect read-only Samsung USB (Macintosh HD)", menuItem.Text);
+    }
+
+    [Fact]
+    public void CreateRequests_HonorHostStartupExpiryMarginBeyond135Seconds()
+    {
+        var physical = ContainerVerificationFixture.Status(live: false, raw: true);
+        var rows = ContainerVerificationFixture.Rows(physical);
+        var before = DateTime.UtcNow;
+
+        var singleMount = DriveDashboardPresenter.CreateMountRequest(physical, rows[0]);
+        var containerMount = DriveDashboardPresenter.CreateContainerRequest(physical, rows, ApfsControlCommands.ContainerMount);
+
+        Assert.True(singleMount.ExpiresAtUtc >= before.AddSeconds(145));
+        Assert.True(containerMount.ExpiresAtUtc >= before.AddSeconds(145));
+    }
 }

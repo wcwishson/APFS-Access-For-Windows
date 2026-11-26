@@ -188,6 +188,12 @@ public:
     {
         return last_io_error_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] std::uint32_t LastGeometryError() const noexcept
+    {
+        return last_geometry_error_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] static bool IsTransientDiscoveryError(std::uint32_t error) noexcept;
+    [[nodiscard]] static std::string FormatWin32Error(std::uint32_t error);
 
 private:
     friend class VolumePhysicalSource;
@@ -299,6 +305,7 @@ private:
     mutable PerfCounter flush_queue_wait_perf_;
     mutable std::atomic<std::uint64_t> batch_sort_count_{0};
     mutable std::atomic<std::uint32_t> last_io_error_{0};
+    mutable std::atomic<std::uint32_t> last_geometry_error_{0};
     mutable std::mutex raw_presence_probe_mutex_;
     struct RawPresenceIdentity;
     std::unique_ptr<const RawPresenceIdentity> raw_presence_identity_;

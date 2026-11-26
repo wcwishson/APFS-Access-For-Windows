@@ -41,6 +41,26 @@ public sealed class UserFacingMessageFormatterTests
     }
 
     [Fact]
+    public void Format_DiscoveryAndDetachErrors_ReturnEverydayPlainEnglish()
+    {
+        Assert.Contains("exclusive access",
+            UserFacingMessageFormatter.Format("ApfsObserver.exe failed with exit code 2 for '\\\\.\\PhysicalDrive2': error: device catalog failed: CatalogDeviceOpenFailed:Win32=32:SharingViolation"));
+        Assert.Contains("background driver did not confirm clean write-drain status",
+            UserFacingMessageFormatter.Format("FsHost detach status did not prove the original owner, exact target, and cleared durability for 'F:\\'; Detach:ContainerMemberDetachUnproven"));
+        Assert.Contains("size or layout",
+            UserFacingMessageFormatter.Format("error: device catalog failed: CatalogDeviceGeometryFailed:Win32=21:NotReady"));
+        Assert.Contains("Read-Only mode",
+            UserFacingMessageFormatter.Format("ValidationHardwarePilotEvidenceInsufficient: Hardware pilot checks incomplete"));
+
+        Assert.Contains("in use by another Windows app",
+            UserFacingMessageFormatter.FormatShortSummary("CatalogDeviceOpenFailed:Win32=32:SharingViolation"));
+        Assert.Contains("Mount or Rescan",
+            UserFacingMessageFormatter.FormatShortSummary("Detach:ContainerMemberDetachUnproven"));
+        Assert.Contains("Read-Only mode",
+            UserFacingMessageFormatter.FormatShortSummary("ValidationEvidenceInsufficient"));
+    }
+
+    [Fact]
     public void FormatShortSummary_ExtractsCleanFooterText()
     {
         var raw = "vol:apfs-vol:e7111d79c84a4107a1eefd9143c0c220:1024=failed (code: unsafe-ownership, diagnostic: Container owner is quarantined (ContainerStartupExit))";

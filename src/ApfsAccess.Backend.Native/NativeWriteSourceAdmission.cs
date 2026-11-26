@@ -35,7 +35,7 @@ internal static class NativeWriteSourceAdmission
         // readiness are still enforced downstream.
         if (IsRawPhysicalDriveSpelling(source))
         {
-            if (!IsAllowListedRawDrive(source, options))
+            if (!IsAdmittedRawDriveSpelling(source, options))
             {
                 return UnverifiedSource;
             }
@@ -53,6 +53,12 @@ internal static class NativeWriteSourceAdmission
         return GetImageBlockReason(source);
     }
 
+    internal static bool IsAdmittedRawDriveSpelling(string source, ServiceHostOptions? options)
+        => IsRawPhysicalDriveSpelling(source) &&
+           options?.NativeWriteAllowRawPhysicalDevices == true &&
+           (options.NativeWriteHardwarePilotDeviceAllowList is not { Length: > 0 } ||
+            IsAllowListedRawDrive(source, options));
+
     // Pure spelling + allow-list match for the raw-physical pilot path. No
     // handle is opened here, so this is safe to unit test without hardware.
     // Both \\.\ and \\?\ spellings denote the same device, so matching
@@ -60,10 +66,10 @@ internal static class NativeWriteSourceAdmission
     internal static bool IsAllowListedRawDrive(string source, ServiceHostOptions? options)
         => IsRawPhysicalDriveSpelling(source) &&
            options?.NativeWriteAllowRawPhysicalDevices == true &&
-           (options.NativeWriteHardwarePilotDeviceAllowList is not { Length: > 0 } allowList ||
+           options.NativeWriteHardwarePilotDeviceAllowList is { Length: > 0 } allowList &&
            IsHardwarePilotAllowListed(
                allowList.Select(CanonicalizeRawDriveSpelling).ToArray(),
-               CanonicalizeRawDriveSpelling(source)));
+               CanonicalizeRawDriveSpelling(source));
 
     internal static string CanonicalizeRawDriveSpelling(string source)
         => source.StartsWith(@"\\?\", StringComparison.Ordinal)

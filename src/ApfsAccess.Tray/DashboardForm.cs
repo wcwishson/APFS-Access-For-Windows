@@ -1317,7 +1317,8 @@ public sealed class DashboardForm : Form
             {
                 if (canAct && _actionsEnabled)
                 {
-                    await RunActionAsync("Refreshing APFS drive...", () =>
+                    var statusText = row.IsMounted ? "Refreshing APFS drive..." : $"Mounting {row.VolumeName}...";
+                    await RunActionAsync(statusText, () =>
                     {
                         if (row.RegisteredImage is not null) return _encryptionVolumeAsync?.Invoke(row) ?? Task.CompletedTask;
                         return row.IsMounted ? (_fixVolumeAsync is not null ? _fixVolumeAsync(row) : _fixAsync(row.VolumeId)) :

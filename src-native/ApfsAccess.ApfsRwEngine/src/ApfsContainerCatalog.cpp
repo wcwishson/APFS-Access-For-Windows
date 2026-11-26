@@ -609,7 +609,22 @@ bool ApfsContainerCatalog::TryLoadDevice(
     const std::uint64_t total = source.SizeBytes();
     if (total == 0)
     {
-        out_error = L"CatalogDeviceEmpty";
+        const auto geom_err = device.LastGeometryError();
+        const auto io_err = device.LastIoError();
+        if (geom_err != 0)
+        {
+            const std::string detail = ::apfsaccess::rw::BlockDevice::FormatWin32Error(geom_err);
+            out_error = L"CatalogDeviceGeometryFailed:Win32=" + std::wstring(detail.begin(), detail.end());
+        }
+        else if (io_err != 0)
+        {
+            const std::string detail = ::apfsaccess::rw::BlockDevice::FormatWin32Error(io_err);
+            out_error = L"CatalogDeviceOpenFailed:Win32=" + std::wstring(detail.begin(), detail.end());
+        }
+        else
+        {
+            out_error = L"CatalogDeviceEmpty";
+        }
         return false;
     }
     std::string error;
@@ -631,6 +646,11 @@ bool ApfsContainerCatalog::TryLoadDevice(
     }
     if (!TryLoadImage(source, slug, narrow, out_catalog, error, policy))
     {
+        const auto io_err = device.LastIoError();
+        if (io_err != 0 && error.find("Win32=") == std::string::npos)
+        {
+            error += ":Win32=" + ::apfsaccess::rw::BlockDevice::FormatWin32Error(io_err);
+        }
         out_error.assign(error.begin(), error.end());
         return false;
     }

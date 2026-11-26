@@ -16,7 +16,7 @@ public sealed partial class TrayApplicationContext : ApplicationContext
     private static readonly TimeSpan AutoUpdatePollInterval = TimeSpan.FromHours(6);
     private static readonly TimeSpan ServiceStartThrottle = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan EjectRequestTimeout = TimeSpan.FromSeconds(130);
-    private static readonly TimeSpan FixRequestTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan FixRequestTimeout = TimeSpan.FromSeconds(150);
     private static readonly TimeSpan UpdateShutdownTimeout = TimeSpan.FromSeconds(150);
     private static readonly Uri LatestReleasePage = new("https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest");
     private static readonly object DiagnosticLogSync = new();
@@ -2360,7 +2360,10 @@ private void HandleServiceStopping()
     {
         var label = command == ApfsControlCommands.Fix ? "Fix" : command == ApfsControlCommands.Eject ? "Eject" :
             row.CanMountBackupReadWrite ? "Mount backup read/write" : row.CanInspectReadOnly ? "Inspect read-only" : "Mount";
-        var item = new ToolStripMenuItem($"{label} {row.DeviceName} ({row.MountPoint}, {row.VolumeName})") { Tag = row };
+        var locationSuffix = string.IsNullOrWhiteSpace(row.MountPoint)
+            ? row.VolumeName
+            : $"{row.MountPoint}, {row.VolumeName}";
+        var item = new ToolStripMenuItem($"{label} {row.DeviceName} ({locationSuffix})") { Tag = row };
         item.Click += async (sender, _) => {
             if (sender is not ToolStripMenuItem { Tag: DriveDashboardRow selected }) return;
             try { await send(selected, command).ConfigureAwait(false); }

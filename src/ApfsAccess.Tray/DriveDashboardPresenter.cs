@@ -197,22 +197,36 @@ public static partial class DriveDashboardPresenter
             observedDevices[0].Topology is { } topology && TopologyAdmission.Validate(observedDevices[0]) &&
             BackupImageMountPolicy.Observe(v, topology) == v.BackupImageWrite;
         var inspect = !ordinary && CatalogMountPolicy.AllowsReadOnlyInspection(v);
-        var reason = v.IsEncrypted || v.CatalogDecision == ApfsCapabilityDecision.Locked ? "Locked."
-            : !v.SupportsExplorerMount ? "Explorer mounting is unsupported for this volume."
+        var profileDecision = RwProfilePolicy.Evaluate(RwProfilePolicy.ProductionEvaluationDefaults, v);
+        var matchingWarning = payload.Warnings
+            .Concat(payload.CompatibilityWarnings)
+            .FirstOrDefault(w => !string.IsNullOrWhiteSpace(w) &&
+                (w.Contains(v.VolumeId, StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrWhiteSpace(v.VolumeName) &&
+                  w.Contains($"'{v.VolumeName}'", StringComparison.OrdinalIgnoreCase))));
+        var reason = v.IsEncrypted || v.CatalogDecision == ApfsCapabilityDecision.Locked ? profileDecision.PlainLanguageReason
+            : !v.SupportsExplorerMount ? profileDecision.PlainLanguageReason
             : backup ? v.BackupImageWrite?.PartitionUuid is null
                 ? "Backup image. Native write admission required."
                 : "Backup volume. Held source and recovery admission required."
+            : ordinary && matchingWarning is not null ? UserFacingMessageFormatter.FormatShortSummary(matchingWarning)
             : ordinary ? "Not mounted."
-            : inspect ? "Read-only."
-            : "Unavailable.";
+            : inspect ? profileDecision.PlainLanguageReason
+            : profileDecision.PlainLanguageReason;
         if (!unique) reason = "Unavailable.";
         var display = new MountedVolumeDisplay(v.VolumeId, "", v.VolumeName, v.DeviceId, device.DisplayName,
             MountAccessMode.ReadOnly, CatalogVolumeId: v.CatalogVolumeId, CatalogContainerUuid: v.CatalogContainerUuid,
             CatalogVolumeObjectId: v.CatalogVolumeObjectId, CatalogSpace: v.CatalogSpace);
+        var profileLines = new List<string> { $"Access profile: {profileDecision.PlainLanguageReason}" };
+        if (!string.IsNullOrWhiteSpace(profileDecision.FixAction))
+        {
+            profileLines.Add($"Suggested action: {profileDecision.FixAction}");
+        }
         var details = BuildDetails(payload with { State = RuntimeState.Idle }, display, DriveDashboardState.Idle)
             .Where(line => line.StartsWith("Device:") || line.StartsWith("Volume:") || line.StartsWith("Catalog ") ||
                 line.Contains("space", StringComparison.OrdinalIgnoreCase) || line.StartsWith("Shared container") ||
                 line.StartsWith("Volume ") || line.StartsWith("Reserved for") || line.StartsWith("Purgeable"))
+            .Concat(profileLines)
             .Concat(new[] { $"Device identity: {v.DeviceId}", $"Routing identity: {v.VolumeId}",
                 $"Catalog decision: {v.CatalogDecision?.ToString() ?? "Legacy / unspecified"}",
                 $"Catalog reasons: {string.Join(", ", v.CatalogReasons ?? [])}", reason,
@@ -276,7 +290,7 @@ public static partial class DriveDashboardPresenter
         var request = new ControlOperationRequestPayload(Guid.NewGuid().ToString("D"), command, target,
             command != ApfsControlCommands.Mount ? null : row.CanMountBackupReadWrite ? ApfsControlModes.ReadWrite :
                 row.CanInspectReadOnly ? ApfsControlModes.ReadOnly : ApfsControlModes.ReadWrite,
-            DateTime.UtcNow.AddSeconds(90));
+            DateTime.UtcNow.AddSeconds(150));
         var validation = PipeMessageCodec.Validate(PipeMessageCodec.Create(ApfsMessageTypes.ControlOperationRequest,
             request, request.OperationId, PipeSchemaVersions.Schema2));
         if (!validation.IsValid) throw new InvalidOperationException(validation.Diagnostic ?? "Invalid volume identity.");
@@ -305,7 +319,7 @@ public static partial class DriveDashboardPresenter
         var device = (current.ConnectedInventory ?? []).Single(d => d.Device.DeviceId == row.DeviceId);
         var volume = device.Volumes.Single(v => v.VolumeId == row.VolumeId);
         var request = new ControlOperationRequestPayload(Guid.NewGuid().ToString("D"), command,
-            SelectedControlTarget.Create(device, volume), ExpiresAtUtc: DateTime.UtcNow.AddSeconds(90),
+            SelectedControlTarget.Create(device, volume), ExpiresAtUtc: DateTime.UtcNow.AddSeconds(150),
             SnapshotName: name, SnapshotIdentity: identity?.ToArray());
         var validation = PipeMessageCodec.Validate(PipeMessageCodec.Create(ApfsMessageTypes.ControlOperationRequest,
             request, request.OperationId, PipeSchemaVersions.Schema2));
@@ -381,7 +395,7 @@ public static partial class DriveDashboardPresenter
             target = new(row.DeviceId!, row.VolumeId, row.RecoveryIdentity); // Explicit older status contract only.
         else throw new InvalidOperationException("Current selected topology evidence is unavailable.");
         var request = new ControlOperationRequestPayload(Guid.NewGuid().ToString("D"), command, target,
-            ExpiresAtUtc: DateTime.UtcNow.AddSeconds(90),
+            ExpiresAtUtc: DateTime.UtcNow.AddSeconds(150),
             ManagementOperation: operation,
             ManagementToken: token,
             ManagementName: name,
@@ -646,7 +660,7 @@ public static partial class DriveDashboardPresenter
             : fresh.Any(static r => r.CanFix || r.CanMountBackupReadWrite) ? ApfsControlModes.ReadWrite : ApfsControlModes.ReadOnly;
         var target = new ApfsControlTarget(deviceId, string.Empty, null, null, containerUuid.Trim().ToLowerInvariant());
         var request = new ControlOperationRequestPayload(Guid.NewGuid().ToString("D"), command, target,
-            mode, DateTime.UtcNow.AddSeconds(90));
+            mode, DateTime.UtcNow.AddSeconds(150));
         var validation = PipeMessageCodec.Validate(PipeMessageCodec.Create(ApfsMessageTypes.ControlOperationRequest,
             request, request.OperationId, PipeSchemaVersions.Schema2));
         if (!validation.IsValid) throw new InvalidOperationException(validation.Diagnostic ?? "Invalid container identity.");
@@ -909,12 +923,12 @@ public static partial class DriveDashboardPresenter
     {
         if (!string.IsNullOrWhiteSpace(payload.RecoveryReason))
         {
-            return $"Writes are blocked by recovery state: {payload.RecoveryReason}.";
+            return UserFacingMessageFormatter.FormatShortSummary($"Writes are blocked by recovery state: {payload.RecoveryReason}.");
         }
 
         if (!string.IsNullOrWhiteSpace(payload.LastError))
         {
-            return payload.LastError;
+            return UserFacingMessageFormatter.FormatShortSummary(payload.LastError);
         }
 
         return "APFS Access detected a problem that needs attention.";
@@ -993,17 +1007,44 @@ public static partial class DriveDashboardPresenter
 
     private static string ExplainWriteDisabled(StatusChangedPayload payload, MountedVolumeDisplay volume)
     {
-        if (volume.WriteUnsupportedFeatures is { Count: > 0 } unsupp)
-            return $"Blocked (unsupported features: {string.Join(", ", unsupp)})";
-        if (volume.WriteIncompatibilities is { Count: > 0 } incomp)
-            return $"Blocked (incompatibilities: {string.Join(", ", incomp)})";
         if (payload.RecoveryActive || volume.RecoveryActive)
-            return $"Blocked (filesystem recovery: {payload.RecoveryReason ?? "unclean unmount"})";
-        if (volume.NativeWriteSafetyState == NativeWriteSafetyState.ReadOnlyFallback)
-            return "Safeguard active (Read-only)";
-        if (volume.CatalogReasons is { Count: > 0 } reasons)
-            return $"Blocked by APFS catalog ({string.Join(", ", reasons)})";
-        return "Safeguard active (Read-only)";
+        {
+            return string.IsNullOrWhiteSpace(payload.RecoveryReason)
+                ? "Read-Only safeguard is active because the drive was not cleanly disconnected last time."
+                : UserFacingMessageFormatter.FormatShortSummary($"Read-Only safeguard active: {payload.RecoveryReason}");
+        }
+
+        var inventoryVolume = (payload.ConnectedInventory ?? [])
+            .SelectMany(static d => d.Volumes)
+            .FirstOrDefault(v => string.Equals(v.VolumeId, volume.VolumeId, StringComparison.OrdinalIgnoreCase));
+        var effectiveVolume = inventoryVolume ?? new VolumeInfo(
+            volume.VolumeId,
+            volume.DeviceId,
+            volume.VolumeName,
+            SupportsReadWrite: false,
+            IsEncrypted: false,
+            SupportsExplorerMount: true,
+            CatalogVolumeId: volume.CatalogVolumeId,
+            CatalogContainerUuid: volume.CatalogContainerUuid,
+            CatalogVolumeObjectId: volume.CatalogVolumeObjectId,
+            CatalogDecision: volume.WriteUnsupportedFeatures is { Count: > 0 }
+                ? ApfsCapabilityDecision.ReadOnlyFeature
+                : volume.CatalogReasons is { Count: > 0 }
+                    ? ApfsCapabilityDecision.Readable
+                    : ApfsCapabilityDecision.Writable,
+            CatalogReasons: volume.CatalogReasons,
+            WriteIncompatibilities: volume.WriteIncompatibilities,
+            WriteUnsupportedFeatures: volume.WriteUnsupportedFeatures);
+
+        var decision = RwProfilePolicy.Evaluate(RwProfilePolicy.ProductionEvaluationDefaults, effectiveVolume);
+        if (!decision.ReadWriteSupported)
+        {
+            return string.IsNullOrWhiteSpace(decision.FixAction)
+                ? decision.PlainLanguageReason
+                : $"{decision.PlainLanguageReason} {decision.FixAction}";
+        }
+
+        return "Read-Only safeguard active to protect your files.";
     }
 
     private static IReadOnlyList<string> BuildIdleDetails(StatusChangedPayload payload)
@@ -1099,7 +1140,9 @@ public static partial class DriveDashboardPresenter
         {
             RuntimeState.Starting => "Waiting for the APFS Access service.",
             RuntimeState.Stopping => "APFS Access is shutting down.",
-            RuntimeState.Error => FirstNonBlank(payload.LastError, "The service reported an error."),
+            RuntimeState.Error => string.IsNullOrWhiteSpace(payload.LastError)
+                ? "The service reported an error."
+                : UserFacingMessageFormatter.FormatShortSummary(payload.LastError),
             _ => "Plug in an APFS drive or refresh after reconnecting one.",
         };
     }

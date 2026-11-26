@@ -74,6 +74,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
     // filesystem search; first observer-backed discovery pays once.
     private readonly Lazy<string?> _nativeObserverPath;
     private readonly IObserverRunner _observerRunner;
+    private readonly Func<IReadOnlyList<string>>? _physicalDriveEnumerator;
     private readonly IReadOnlyList<string> _deviceCandidates;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly SemaphoreSlim _discoveryGate = new(1, 1);
@@ -142,7 +143,8 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         HostProcessLifecycleTestHooks? lifecycleTestHooks,
         IObserverRunner? observerRunner,
         string? observerPathOverride,
-        PhysicalWritePermissions? physicalWritePermissions = null)
+        PhysicalWritePermissions? physicalWritePermissions = null,
+        Func<IReadOnlyList<string>>? physicalDriveEnumerator = null)
     {
         ArgumentNullException.ThrowIfNull(options);
 
@@ -154,7 +156,8 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         _nativeObserverPath = new Lazy<string?>(
             () => observerPathOverride ?? NativeApfsObserver.ResolveNativeObserverPath(_options));
         _observerRunner = observerRunner ?? new ProcessObserverRunner();
-        _deviceCandidates = BuildDeviceCandidates(options);
+        _physicalDriveEnumerator = physicalDriveEnumerator;
+        _deviceCandidates = BuildDeviceCandidates(options, physicalDriveEnumerator);
         Directory.CreateDirectory(_writeDiagnosticsRoot);
         LoadValidationEvidenceFromDisk();
     }
@@ -183,7 +186,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         {
             var inventory = new List<DeviceInventory>();
             EnsureOrdinaryImageRegistrations(probeToken);
-            foreach (var candidate in _deviceCandidates)
+            foreach (var candidate in GetEffectiveDeviceCandidates())
             {
                 probeToken.ThrowIfCancellationRequested();
                 var discovered = DiscoverDevice(candidate, authoritative, probeToken);
@@ -281,7 +284,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         }
 
         var mountPoint = NormalizeMountPoint(request.DriveLetter);
-        var startupTimeout = TimeSpan.FromSeconds(Math.Clamp(_options.NativeHostStartupTimeoutSeconds, 2, 60));
+        var startupTimeout = TimeSpan.FromSeconds(Math.Clamp(_options.NativeHostStartupTimeoutSeconds, 2, 300));
         var resolvedVolume = await ResolveVolumeAsync(request.VolumeId, cancellationToken).ConfigureAwait(false);
         if (resolvedVolume is not null && resolvedVolume.RegisteredImage is null &&
             !(request.AccessMode == MountAccessMode.ReadWrite && BackupImageMountPolicy.CanRequest(_options, resolvedVolume)) &&
@@ -4280,7 +4283,31 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
             }
 
             CleanupDetachedMounts_NoLock();
+            ReapDrainedPoisonedContainerGroups_NoLock();
             CompleteDisposeIfNoHosts_NoLock();
+        }
+    }
+
+    private void ReapDrainedPoisonedContainerGroups_NoLock()
+    {
+        foreach (var group in _containerGroups.Values.ToArray())
+        {
+            if (group.IsPoisoned &&
+                TryProveProcessExited(group.Owner, out _) &&
+                AreContainerMountNamespacesAbsent(group))
+            {
+                var trackedMountPoints = group.Members.Keys
+                    .Where(_mounts.ContainsKey)
+                    .ToArray();
+                if (ReapContainerGroup_NoLock(group, "poisoned-owner-contained-cleanup"))
+                {
+                    var stopResult = CaptureHostStopResult(group.Owner);
+                    foreach (var memberMountPoint in trackedMountPoints)
+                    {
+                        _completedHostStops[memberMountPoint] = stopResult;
+                    }
+                }
+            }
         }
     }
 
@@ -4835,7 +4862,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
                 }
             }
 
-            foreach (var candidate in _deviceCandidates)
+            foreach (var candidate in GetEffectiveDeviceCandidates())
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 IReadOnlyList<VolumeInfo> probed;
@@ -6412,28 +6439,27 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         }
     }
 
-    private static IReadOnlyList<string> BuildDeviceCandidates(ServiceHostOptions options)
+    private IReadOnlyList<string> GetEffectiveDeviceCandidates()
+        => _options.NativeAutoDiscoverPhysicalDrives
+            ? BuildDeviceCandidates(_options, _physicalDriveEnumerator)
+            : _deviceCandidates;
+
+    internal static IReadOnlyList<string> BuildDeviceCandidates(
+        ServiceHostOptions options,
+        Func<IReadOnlyList<string>>? physicalDriveEnumerator = null)
     {
-        var values = new List<string>();
+        var configured = options.NativeDeviceCandidates is { Length: > 0 }
+            ? options.NativeDeviceCandidates
+            : Array.Empty<string>();
+        var images = options.OrdinaryManagementImages.Select(static r => r.DestinationImage);
+        var physicalDrives = options.NativeAutoDiscoverPhysicalDrives
+            ? (physicalDriveEnumerator ?? Win32PhysicalDriveEnumerator.EnumeratePhysicalDrives)()
+            : Array.Empty<string>();
 
-        if (options.NativeDeviceCandidates is { Length: > 0 })
-        {
-            values.AddRange(options.NativeDeviceCandidates.Where(x => !string.IsNullOrWhiteSpace(x)));
-        }
-        values.AddRange(options.OrdinaryManagementImages.Select(r => r.DestinationImage));
-
-        if (options.NativeAutoDiscoverPhysicalDrives)
-        {
-            var maxIndex = Math.Clamp(options.NativeMaxPhysicalDriveIndex, 0, 128);
-            for (var i = 0; i <= maxIndex; i++)
-            {
-                values.Add($@"\\.\PhysicalDrive{i}");
-            }
-        }
-
-        return values
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        return Win32PhysicalDriveEnumerator.MergeAndDeduplicateCandidates(
+            configured,
+            images,
+            physicalDrives);
     }
 
     private string GetWriteGateState()
@@ -6538,41 +6564,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         string writeBackend,
         NativeWriteReadiness readiness,
         bool recoveryActive
-    )
-    {
-        if (accessMode != MountAccessMode.ReadWrite ||
-            !string.Equals(writeBackend, "Native", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteEngineState.Scaffold;
-        }
-
-        if (recoveryActive || readiness is NativeWriteReadiness.Degraded or NativeWriteReadiness.RecoveryMode)
-        {
-            return NativeWriteEngineState.Transactional;
-        }
-
-        var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
-        if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteEngineState.Transactional;
-        }
-        if (string.Equals(promotionPolicy, "Stable", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteEngineState.Stable;
-        }
-
-        if (string.Equals(promotionPolicy, "PilotHardware", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteEngineState.HardwareValidated;
-        }
-
-        return readiness switch
-        {
-            NativeWriteReadiness.CommitReady => NativeWriteEngineState.Transactional,
-            NativeWriteReadiness.MutationReady => NativeWriteEngineState.Transactional,
-            _ => NativeWriteEngineState.Scaffold,
-        };
-    }
+    ) => RwProfilePolicy.ResolveEngineState(_options, accessMode, writeBackend, readiness, recoveryActive);
 
     private NativeWriteValidationState ResolveNativeWriteValidationState(
         MountAccessMode accessMode,
@@ -6621,53 +6613,12 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         var meetsPowerLossThreshold = !_options.NativeWriteStableRequiresPowerLossPass ||
                                       evidence.PowerLossPassVerified;
 
-        var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
-        NativeWriteValidationState ceiling;
-        if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
-        {
-            ceiling = NativeWriteValidationState.HardwarePilotValidated;
-        }
-        else if (string.Equals(promotionPolicy, "ScaffoldOnly", StringComparison.OrdinalIgnoreCase))
-        {
-            ceiling = NativeWriteValidationState.CanonicalImageValidated;
-        }
-        else if (string.Equals(promotionPolicy, "PilotHardware", StringComparison.OrdinalIgnoreCase))
-        {
-            ceiling = meetsCrashFaultThreshold &&
-                      meetsCrashStageMatrixThreshold &&
-                      meetsHardwarePilotThreshold &&
-                      meetsHotUnplugThreshold
-                ? NativeWriteValidationState.HardwarePilotValidated
-                : NativeWriteValidationState.CanonicalImageValidated;
-        }
-        else if (string.Equals(promotionPolicy, "Stable", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!meetsCrashFaultThreshold ||
-                !meetsCrashStageMatrixThreshold ||
-                !meetsHardwarePilotThreshold ||
-                !meetsHotUnplugThreshold)
-            {
-                ceiling = NativeWriteValidationState.CanonicalImageValidated;
-            }
-            else if (!meetsCrossOsThreshold ||
-                     !meetsMacOsStableThreshold ||
-                     !meetsMacOsConsistencyThreshold)
-            {
-                ceiling = NativeWriteValidationState.HardwarePilotValidated;
-            }
-            else
-            {
-                ceiling = (meetsPowerLossThreshold && meetsPowerLossReplayThreshold)
-                    ? NativeWriteValidationState.Stable
-                    : NativeWriteValidationState.CrossOsValidated;
-            }
-        }
-        else
-        {
-            ceiling = NativeWriteValidationState.CanonicalImageValidated;
-        }
-
-        return (NativeWriteValidationState)Math.Min((int)effective, (int)ceiling);
+        return RwProfilePolicy.ClampValidationCeiling(
+            _options,
+            effective,
+            meetsCrashFaultThreshold && meetsCrashStageMatrixThreshold && meetsHardwarePilotThreshold && meetsHotUnplugThreshold,
+            meetsCrossOsThreshold && meetsMacOsStableThreshold && meetsMacOsConsistencyThreshold,
+            meetsPowerLossThreshold && meetsPowerLossReplayThreshold);
     }
 
     private static NativeWriteValidationEvidence NormalizeValidationEvidence(NativeWriteValidationEvidence? value)
@@ -6692,26 +6643,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
     }
 
     private static NativeWriteValidationState ResolveRequiredValidationStateForPromotionPolicy(string? promotionPolicy)
-    {
-        var normalized = promotionPolicy?.Trim();
-        if (string.Equals(normalized, "Stable", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteValidationState.Stable;
-        }
-
-        if (string.Equals(normalized, "PilotHardware", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteValidationState.HardwarePilotValidated;
-        }
-
-        if (string.Equals(normalized, "Production", StringComparison.OrdinalIgnoreCase))
-        {
-            return NativeWriteValidationState.CanonicalImageValidated;
-        }
-
-        // ScaffoldOnly and unknown policies must at least meet canonical image validation.
-        return NativeWriteValidationState.CanonicalImageValidated;
-    }
+        => RwProfilePolicy.ResolveRequiredValidationState(promotionPolicy);
 
     private static string BuildNativeValidationGateState(NativeWriteValidationState requiredState)
     {
@@ -6766,7 +6698,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
         var promotionPolicy = (_options.NativeWritePromotionPolicy ?? string.Empty).Trim();
         if (string.Equals(promotionPolicy, "Production", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return RwProfilePolicy.EvaluateProductionEligibilityFailClosedReason(_options, volume);
         }
         var evidence = ResolvePolicyValidationEvidence(
             volume,
@@ -10894,6 +10826,13 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
                 return;
             }
 
+            // Clear any poisoned owner that finished draining before checking live ownership.
+            ReapDrainedPoisonedContainerGroups_NoLock();
+            foreach (var entry in active)
+            {
+                _completedHostStops.TryRemove(entry.Planned.MountPoint, out _);
+            }
+
             // An owner that appeared concurrently absorbs the survivors.
             if (TryGetLiveContainerGroup_NoLock(plan.ContainerUuid!, out var liveGroup) &&
                 liveGroup is not null)
@@ -10971,7 +10910,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
                     return;
                 }
 
-                var startupTimeout = TimeSpan.FromSeconds(Math.Clamp(_options.NativeHostStartupTimeoutSeconds, 2, 60));
+                var startupTimeout = TimeSpan.FromSeconds(Math.Clamp(_options.NativeHostStartupTimeoutSeconds, 2, 300));
                 (HostStartupOutcome Outcome, ContainerMountStatus? Status) startupWait;
                 try
                 {
@@ -11484,7 +11423,7 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
                 Marker: null);
         }
         var startupTimeout = TimeSpan.FromSeconds(Math.Clamp(
-            _options.NativeHostStartupTimeoutSeconds, 2, 60));
+            _options.NativeHostStartupTimeoutSeconds, 2, 300));
         if (!await WaitForContainerMountVisibilityAsync(
                 mountPoint,
                 expectedVisible: true,
@@ -12061,24 +12000,89 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
                     $"Mount point '{mountPoint}' remained visible after FsHost acknowledged detach; the shared owner was quarantined and contained.");
             }
 
-            var status = ContainerStatusReader.TryRead(group.StatusFilePath, group.ContainerUuid);
-            var detached = status.IsKnown
+            var owner = group.Owner;
+            var namespaceAbsent = ProbeMountNamespaceForCleanup(mountPoint) == MountNamespaceObservation.Absent;
+            ContainerMountStatus status;
+            ContainerVolumeStatus? detached;
+            bool IsDetachProven(
+                ContainerMountStatus currentStatus,
+                ContainerVolumeStatus? currentDetached,
+                out bool permanentFailure)
+            {
+                permanentFailure = false;
+                if (group.IsPoisoned || owner.StopRequestedTimestamp != 0 ||
+                    owner.ProcessId <= 0 || owner.ProcessCreationTimeFileTimeUtc is not > 0 ||
+                    TryProveProcessExited(owner, out _) || !namespaceAbsent)
+                {
+                    permanentFailure = true;
+                    return false;
+                }
+
+                if (currentStatus.IsKnown &&
+                    (!currentStatus.LeaseHeld ||
+                     currentStatus.RecoveryRequired ||
+                     currentStatus.OwnerPid != owner.ProcessId ||
+                     currentStatus.OwnerStartFileTimeUtc != owner.ProcessCreationTimeFileTimeUtc ||
+                     string.IsNullOrWhiteSpace(member.RecoveryIdentity)))
+                {
+                    permanentFailure = true;
+                    return false;
+                }
+
+                if (currentDetached is not null &&
+                    !string.Equals(currentDetached.RecoveryIdentity, member.RecoveryIdentity, StringComparison.Ordinal))
+                {
+                    permanentFailure = true;
+                    return false;
+                }
+
+                if (!currentStatus.IsKnown || currentDetached is null)
+                {
+                    return false;
+                }
+
+                var siblingProofOk = group.Members.Values.Any(sibling =>
+                    sibling.Attached &&
+                    sibling.ObjectId != member.ObjectId &&
+                    currentStatus.Volumes.Any(row =>
+                        row.ObjectId == sibling.ObjectId &&
+                        row.Mounted &&
+                        row.Ready &&
+                        row.RecoveryIdentity == sibling.RecoveryIdentity) &&
+                    IsContainerMountVisible(sibling.MountPoint));
+
+                return siblingProofOk &&
+                    currentDetached is { Mounted: false, Ready: false, Writable: false, RecoveryActive: false, WriteDegraded: false,
+                        RecoveryReason.Length: 0, Drain: { Pending: false, DirtyTransactions: 0, InFlightCallbacks: 0, ShutdownDrain: false } } &&
+                    currentDetached.Drain.Accepted == currentDetached.Drain.Durable &&
+                    currentDetached.Drain.Durable == currentDetached.Drain.Cleanup;
+            }
+
+            status = ContainerStatusReader.TryRead(group.StatusFilePath, group.ContainerUuid);
+            detached = status.IsKnown
                 ? status.Volumes.SingleOrDefault(volume => volume.ObjectId == member.ObjectId)
                 : null;
-            var owner = group.Owner;
-            if (group.IsPoisoned || owner.StopRequestedTimestamp != 0 ||
-                owner.ProcessId <= 0 || owner.ProcessCreationTimeFileTimeUtc is not > 0 ||
-                !status.IsKnown || !status.LeaseHeld || status.RecoveryRequired ||
-                !group.Members.Values.Any(sibling => sibling.Attached && sibling.ObjectId != member.ObjectId &&
-                    status.Volumes.Any(row => row.ObjectId == sibling.ObjectId && row.Mounted && row.Ready &&
-                        row.RecoveryIdentity == sibling.RecoveryIdentity) && IsContainerMountVisible(sibling.MountPoint)) ||
-                status.OwnerPid != owner.ProcessId || status.OwnerStartFileTimeUtc != owner.ProcessCreationTimeFileTimeUtc ||
-                string.IsNullOrWhiteSpace(member.RecoveryIdentity) ||
-                detached is not { Mounted: false, Ready: false, Writable: false, RecoveryActive: false, WriteDegraded: false,
-                    RecoveryReason.Length: 0, Drain: { Pending: false, DirtyTransactions: 0, InFlightCallbacks: 0, ShutdownDrain: false } } ||
-                !string.Equals(detached.RecoveryIdentity, member.RecoveryIdentity, StringComparison.Ordinal) ||
-                detached.Drain.Accepted != detached.Drain.Durable || detached.Drain.Durable != detached.Drain.Cleanup ||
-                ProbeMountNamespaceForCleanup(mountPoint) != MountNamespaceObservation.Absent)
+            var detachProven = IsDetachProven(status, detached, out var permanentDetachFailure);
+            if (!detachProven && !permanentDetachFailure)
+            {
+                var settleBudget = TimeSpan.FromMilliseconds(Math.Clamp(_options.NativeHostStopTimeoutSeconds * 100, 350, 750));
+                var settleDeadline = DateTime.UtcNow + settleBudget;
+                while (DateTime.UtcNow < settleDeadline)
+                {
+                    await Task.Delay(25, CancellationToken.None).ConfigureAwait(false);
+                    status = ContainerStatusReader.TryRead(group.StatusFilePath, group.ContainerUuid);
+                    detached = status.IsKnown
+                        ? status.Volumes.SingleOrDefault(volume => volume.ObjectId == member.ObjectId)
+                        : null;
+                    detachProven = IsDetachProven(status, detached, out permanentDetachFailure);
+                    if (detachProven || permanentDetachFailure)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            if (!detachProven)
             {
                 await ContainContainerGroupAfterControlFailureAsync(
                     group,
