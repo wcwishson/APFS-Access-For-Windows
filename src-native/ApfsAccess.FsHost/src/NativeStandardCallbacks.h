@@ -516,7 +516,8 @@ class Callbacks
         std::uint32_t information = 0;
         if (!reader.U32(information)) return STATUS_INVALID_PARAMETER;
         constexpr DWORD known = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
-            SACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION |
+            SACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION |
+            PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION |
             PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION;
         if (!information || (information & ~known)) return STATUS_NOT_SUPPORTED;
         if (set)
@@ -526,7 +527,9 @@ class Callbacks
                 !ValidBoundedWindowsSecurity(bytes)) return STATUS_INVALID_SECURITY_DESCR;
             return CB_SetSecurity(&fs_, entry.open, information, const_cast<std::byte*>(bytes.data()));
         }
-        if (!reader.Done() || ((information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)) &&
+        if (!reader.Done() ||
+            ((information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
+                DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) &&
                 !(entry.open->granted_access & READ_CONTROL)) ||
             ((information & SACL_SECURITY_INFORMATION) && !(entry.open->granted_access & ACCESS_SYSTEM_SECURITY)))
             return STATUS_ACCESS_DENIED;

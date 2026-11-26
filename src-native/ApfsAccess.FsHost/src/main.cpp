@@ -328,6 +328,7 @@ struct Arguments
     bool readonly = false;
     bool readwrite = false;
     bool standard_stdio = false;
+    bool session_drive = false;
 };
 
 struct DirEntry
@@ -2486,6 +2487,7 @@ struct MountContext
     PerfCounter perf_cleanup_stage;
     PerfCounter perf_post_checkpoint_hydration;
     PerfCounter perf_recovery_marker;
+    PerfCounter perf_preflight_direct;
     std::atomic<std::uint64_t> post_checkpoint_hydration_candidate_count{0};
     std::atomic<std::uint64_t> post_checkpoint_hydration_promoted_count{0};
     std::atomic<std::uint64_t> post_checkpoint_hydration_failure_count{0};
@@ -2499,6 +2501,9 @@ struct MountContext
     NativeCommitOriginCounter perf_commit_origin_close_deferred;
     NativeCommitOriginCounter perf_commit_origin_shutdown;
     NativeCommitOriginCounter perf_commit_origin_dirty_limit;
+    NativeCommitOriginCounter perf_commit_origin_create_security;
+    NativeCommitOriginCounter perf_commit_origin_set_security;
+    NativeCommitOriginCounter perf_commit_origin_open;
     NativeCommitOriginCounter perf_commit_origin_other;
 #ifdef APFSACCESS_HAS_RW_ENGINE
     mutable std::mutex metadata_mutex;
@@ -4524,8 +4529,6 @@ NTSTATUS EncodeWindowsSecurity(PSECURITY_DESCRIPTOR descriptor, std::vector<std:
     if (length > kWindowsSecurityPayloadLimit - 4) return STATUS_NOT_SUPPORTED;
     const std::span<const std::byte> bytes(static_cast<const std::byte*>(descriptor), length);
     if (!ValidBoundedWindowsSecurity(bytes)) return STATUS_INVALID_SECURITY_DESCR;
-    SECURITY_DESCRIPTOR_RELATIVE header{};
-    std::memcpy(&header, bytes.data(), sizeof(header));
     // Shell recycle directories carry an integrity label, which is not an audit ACE.
     if (!HasSupportedWindowsCreationSacl(descriptor)) return STATUS_NOT_SUPPORTED;
     payload = {std::byte{'W'}, std::byte{'S'}, std::byte{'D'}, std::byte{1}};
@@ -4533,11 +4536,331 @@ NTSTATUS EncodeWindowsSecurity(PSECURITY_DESCRIPTOR descriptor, std::vector<std:
     return STATUS_SUCCESS;
 }
 
-NTSTATUS ResolveWindowsSecurity(const NativeInodeSecurity* security, PSECURITY_DESCRIPTOR fallback,
-    SIZE_T fallback_size, std::span<const std::byte>& descriptor)
+const std::vector<std::byte>& CachedLocalAccountDomainSid()
 {
-    // Always provide universal access fallback (O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)(A;;FA;;;AU)(A;;FA;;;WD))
-    // to prevent foreign SIDs or damaged stored ACLs from causing STATUS_ACCESS_DENIED or elevation prompts across different PCs.
+    static const std::vector<std::byte> domain_sid = []() -> std::vector<std::byte>
+    {
+        WCHAR computer_name[MAX_COMPUTERNAME_LENGTH + 1]{};
+        DWORD computer_len = MAX_COMPUTERNAME_LENGTH + 1;
+        if (GetComputerNameW(computer_name, &computer_len))
+        {
+            std::array<std::byte, SECURITY_MAX_SID_SIZE> comp_sid{};
+            DWORD comp_sid_len = static_cast<DWORD>(comp_sid.size());
+            WCHAR domain_name[256]{};
+            DWORD domain_len = static_cast<DWORD>(std::size(domain_name));
+            SID_NAME_USE use{};
+            if (LookupAccountNameW(nullptr, computer_name, comp_sid.data(), &comp_sid_len,
+                    domain_name, &domain_len, &use) && IsValidSid(comp_sid.data()))
+            {
+                std::vector<std::byte> out(SECURITY_MAX_SID_SIZE);
+                DWORD out_len = static_cast<DWORD>(out.size());
+                if (GetWindowsAccountDomainSid(comp_sid.data(), out.data(), &out_len) &&
+                    out_len > 0 && IsValidSid(out.data()))
+                {
+                    out.resize(out_len);
+                    return out;
+                }
+                out.assign(comp_sid.begin(), comp_sid.begin() + comp_sid_len);
+                return out;
+            }
+        }
+        return {};
+    }();
+    return domain_sid;
+}
+
+const std::vector<std::byte>& CachedCurrentProcessUserDomainSid()
+{
+    static const std::vector<std::byte> domain_sid = []() -> std::vector<std::byte>
+    {
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return {};
+        ScopeExit close_token{[&] { CloseHandle(token); }};
+        DWORD needed = 0;
+        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+        if (needed == 0 || needed > 4096) return {};
+        std::vector<std::byte> buffer(needed);
+        if (!GetTokenInformation(token, TokenUser, buffer.data(), needed, &needed)) return {};
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+        if (!user->User.Sid || !IsValidSid(user->User.Sid)) return {};
+        std::vector<std::byte> out(SECURITY_MAX_SID_SIZE);
+        DWORD out_len = static_cast<DWORD>(out.size());
+        if (GetWindowsAccountDomainSid(user->User.Sid, out.data(), &out_len) &&
+            out_len > 0 && IsValidSid(out.data()))
+        {
+            out.resize(out_len);
+            return out;
+        }
+        return {};
+    }();
+    return domain_sid;
+}
+
+bool IsRecognizedLocalAccountSidCached(PSID sid)
+{
+    if (!sid || !IsValidSid(sid)) return false;
+    const DWORD length = GetLengthSid(sid);
+    if (length == 0 || length > SECURITY_MAX_SID_SIZE) return false;
+    std::string key(reinterpret_cast<const char*>(sid), length);
+    static std::mutex cache_mutex;
+    static std::unordered_map<std::string, bool> cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+    WCHAR name[256]{};
+    WCHAR domain[256]{};
+    DWORD name_len = static_cast<DWORD>(std::size(name));
+    DWORD domain_len = static_cast<DWORD>(std::size(domain));
+    SID_NAME_USE use{};
+    const bool recognized = LookupAccountSidW(nullptr, sid, name, &name_len, domain, &domain_len, &use) != FALSE ||
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER;
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        if (cache.size() >= 512) cache.clear();
+        cache.emplace(std::move(key), recognized);
+    }
+    return recognized;
+}
+
+bool IsUniversalOrLocalSid(PSID sid)
+{
+    if (!sid || !IsValidSid(sid)) return false;
+    const auto* auth = GetSidIdentifierAuthority(sid);
+    if (!auth) return false;
+    constexpr SID_IDENTIFIER_AUTHORITY kNullAuth = SECURITY_NULL_SID_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kWorldAuth = SECURITY_WORLD_SID_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kLocalAuth = SECURITY_LOCAL_SID_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kCreatorAuth = SECURITY_CREATOR_SID_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kNtAuth = SECURITY_NT_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kAppPkgAuth = SECURITY_APP_PACKAGE_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kLabelAuth = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    constexpr SID_IDENTIFIER_AUTHORITY kScopedAuth = SECURITY_AUTHENTICATION_AUTHORITY;
+    const auto eq_auth = [&](const SID_IDENTIFIER_AUTHORITY& other)
+    {
+        return std::memcmp(auth, &other, sizeof(SID_IDENTIFIER_AUTHORITY)) == 0;
+    };
+    if (eq_auth(kNullAuth) || eq_auth(kWorldAuth) || eq_auth(kLocalAuth) ||
+        eq_auth(kCreatorAuth) || eq_auth(kAppPkgAuth) || eq_auth(kLabelAuth) || eq_auth(kScopedAuth))
+        return true;
+    if (eq_auth(kNtAuth))
+    {
+        const BYTE count = *GetSidSubAuthorityCount(sid);
+        if (count == 0) return false;
+        const DWORD sub0 = *GetSidSubAuthority(sid, 0);
+        if (sub0 != SECURITY_NT_NON_UNIQUE && sub0 != SECURITY_LOGON_IDS_RID) return true;
+        if (sub0 == SECURITY_NT_NON_UNIQUE)
+        {
+            const auto& machine_dom = CachedLocalAccountDomainSid();
+            BOOL same_domain = FALSE;
+            if (!machine_dom.empty() &&
+                EqualDomainSid(sid, const_cast<std::byte*>(machine_dom.data()), &same_domain) && same_domain)
+                return true;
+            const auto& user_dom = CachedCurrentProcessUserDomainSid();
+            same_domain = FALSE;
+            if (!user_dom.empty() &&
+                EqualDomainSid(sid, const_cast<std::byte*>(user_dom.data()), &same_domain) && same_domain)
+                return true;
+        }
+        return IsRecognizedLocalAccountSidCached(sid);
+    }
+    return IsRecognizedLocalAccountSidCached(sid);
+}
+
+PSID ExtractDaclAceSid(const ACE_HEADER* header)
+{
+    if (!header || header->AceSize < sizeof(ACE_HEADER)) return nullptr;
+    std::size_t sid_offset = 0;
+    switch (header->AceType)
+    {
+    case ACCESS_ALLOWED_ACE_TYPE:
+    case ACCESS_DENIED_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_ACE_TYPE:
+        sid_offset = offsetof(ACCESS_ALLOWED_ACE, SidStart);
+        break;
+    case ACCESS_ALLOWED_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_OBJECT_ACE_TYPE:
+    case ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE:
+    case ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE:
+    {
+        if (header->AceSize < offsetof(ACCESS_ALLOWED_OBJECT_ACE, ObjectType)) return nullptr;
+        const auto* obj = reinterpret_cast<const ACCESS_ALLOWED_OBJECT_ACE*>(header);
+        sid_offset = offsetof(ACCESS_ALLOWED_OBJECT_ACE, ObjectType);
+        if (obj->Flags & ACE_OBJECT_TYPE_PRESENT) sid_offset += sizeof(GUID);
+        if (obj->Flags & ACE_INHERITED_OBJECT_TYPE_PRESENT) sid_offset += sizeof(GUID);
+        break;
+    }
+    default:
+        return nullptr;
+    }
+    if (sid_offset + sizeof(DWORD) > header->AceSize) return nullptr;
+    auto* sid = reinterpret_cast<PSID>(const_cast<std::byte*>(
+        reinterpret_cast<const std::byte*>(header) + sid_offset));
+    if (!IsValidSid(sid) || sid_offset + GetLengthSid(sid) > header->AceSize) return nullptr;
+    return sid;
+}
+
+bool HasOnlyUniversalOrLocalSids(PSECURITY_DESCRIPTOR descriptor)
+{
+    PSID owner = nullptr;
+    PSID group = nullptr;
+    BOOL defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(descriptor, &owner, &defaulted)) return false;
+    if (owner && !IsUniversalOrLocalSid(owner)) return false;
+    if (!GetSecurityDescriptorGroup(descriptor, &group, &defaulted)) return false;
+    if (group && !IsUniversalOrLocalSid(group)) return false;
+    BOOL present = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted)) return false;
+    if (present && dacl)
+    {
+        for (DWORD i = 0; i < dacl->AceCount; ++i)
+        {
+            void* entry = nullptr;
+            if (!GetAce(dacl, i, &entry) || !entry) return false;
+            PSID sid = ExtractDaclAceSid(static_cast<const ACE_HEADER*>(entry));
+            if (!sid || !IsUniversalOrLocalSid(sid)) return false;
+        }
+    }
+    return true;
+}
+
+bool BuildFallbackWithIntegrityLabel(
+    PSECURITY_DESCRIPTOR fallback,
+    SIZE_T fallback_size,
+    PSECURITY_DESCRIPTOR stored,
+    std::vector<std::byte>& out)
+{
+    out.clear();
+    if (!fallback || fallback_size < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+        !ValidBoundedWindowsSecurity({static_cast<const std::byte*>(fallback), fallback_size}))
+        return false;
+    BOOL sacl_present = FALSE;
+    BOOL sacl_defaulted = FALSE;
+    PACL sacl = nullptr;
+    if (!GetSecurityDescriptorSacl(stored, &sacl_present, &sacl, &sacl_defaulted) ||
+        !sacl_present || !sacl || sacl->AceCount == 0 || !HasSupportedWindowsCreationSacl(stored))
+        return false;
+    SECURITY_DESCRIPTOR abs{};
+    if (!InitializeSecurityDescriptor(&abs, SECURITY_DESCRIPTOR_REVISION)) return false;
+    PSID owner = nullptr;
+    PSID group = nullptr;
+    BOOL owner_defaulted = FALSE;
+    BOOL group_defaulted = FALSE;
+    if (!GetSecurityDescriptorOwner(fallback, &owner, &owner_defaulted) ||
+        !SetSecurityDescriptorOwner(&abs, owner, owner_defaulted)) return false;
+    if (!GetSecurityDescriptorGroup(fallback, &group, &group_defaulted) ||
+        !SetSecurityDescriptorGroup(&abs, group, group_defaulted)) return false;
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(fallback, &dacl_present, &dacl, &dacl_defaulted) ||
+        !SetSecurityDescriptorDacl(&abs, dacl_present, dacl, dacl_defaulted)) return false;
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision = 0;
+    if (!GetSecurityDescriptorControl(fallback, &control, &revision)) return false;
+    constexpr SECURITY_DESCRIPTOR_CONTROL kDaclControlMask =
+        SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+    if (control & kDaclControlMask)
+        (void)SetSecurityDescriptorControl(&abs, kDaclControlMask, control & kDaclControlMask);
+    if (!SetSecurityDescriptorSacl(&abs, TRUE, sacl, sacl_defaulted)) return false;
+    constexpr SECURITY_DESCRIPTOR_CONTROL kSaclControlMask =
+        SE_SACL_PROTECTED | SE_SACL_AUTO_INHERITED | SE_SACL_AUTO_INHERIT_REQ;
+    SECURITY_DESCRIPTOR_CONTROL stored_control{};
+    DWORD stored_revision = 0;
+    if (GetSecurityDescriptorControl(stored, &stored_control, &stored_revision) && (stored_control & kSaclControlMask))
+        (void)SetSecurityDescriptorControl(&abs, kSaclControlMask, stored_control & kSaclControlMask);
+    DWORD rel_size = 0;
+    MakeSelfRelativeSD(&abs, nullptr, &rel_size);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || rel_size == 0 || rel_size > kWindowsSecurityPayloadLimit - 4)
+        return false;
+    out.resize(rel_size);
+    if (!MakeSelfRelativeSD(&abs, out.data(), &rel_size))
+    {
+        out.clear();
+        return false;
+    }
+    out.resize(rel_size);
+    if (!ValidBoundedWindowsSecurity(out))
+    {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+NTSTATUS ResolveWindowsSecurity(const Node* node, const NativeInodeSecurity* security, PSECURITY_DESCRIPTOR fallback,
+    SIZE_T fallback_size, std::span<const std::byte>& descriptor, std::vector<std::byte>& owned_buffer)
+{
+    owned_buffer.clear();
+    if (security && security->windows_security)
+    {
+        const auto& bytes = *security->windows_security;
+        // Unsupported or damaged stored permissions must never become permissive defaults.
+        if (security->windows_security_flags != 2 || bytes.size() < 4 ||
+            bytes.size() > kWindowsSecurityPayloadLimit || bytes[0] != std::byte{'W'} ||
+            bytes[1] != std::byte{'S'} || bytes[2] != std::byte{'D'} || bytes[3] != std::byte{1})
+            return STATUS_INVALID_SECURITY_DESCR;
+        const auto stored = std::span<const std::byte>(bytes).subspan(4);
+        if (!ValidBoundedWindowsSecurity(stored))
+            return STATUS_INVALID_SECURITY_DESCR;
+        auto* stored_ptr = const_cast<std::byte*>(stored.data());
+        if (HasOnlyUniversalOrLocalSids(stored_ptr))
+        {
+            descriptor = stored;
+            return STATUS_SUCCESS;
+        }
+        // Foreign/unrecognized cross-PC SIDs would cause STATUS_ACCESS_DENIED or UAC prompts
+        // on another machine; project universal local access while preserving any valid label.
+        if (BuildFallbackWithIntegrityLabel(fallback, fallback_size, stored_ptr, owned_buffer))
+        {
+            descriptor = owned_buffer;
+            return STATUS_SUCCESS;
+        }
+        descriptor = {static_cast<const std::byte*>(fallback), fallback_size};
+        return STATUS_SUCCESS;
+    }
+    if (node && IsRecycleBinPathNormalized(node->path) &&
+        fallback && fallback_size >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
+        ValidBoundedWindowsSecurity({static_cast<const std::byte*>(fallback), fallback_size}))
+    {
+        const auto& path = node->path;
+        const auto key = LowerPathKey(path);
+        constexpr const wchar_t* kRecycleBinPrefix = L"\\$recycle.bin\\";
+        if (key.rfind(kRecycleBinPrefix, 0) == 0)
+        {
+            auto rest = path.substr(wcslen(kRecycleBinPrefix));
+            auto slash = rest.find(L'\\');
+            auto sid_part = slash == std::wstring::npos ? rest : rest.substr(0, slash);
+            PSID parsed_sid = nullptr;
+            if (!sid_part.empty() && ConvertStringSidToSidW(sid_part.c_str(), &parsed_sid) && parsed_sid)
+            {
+                ScopeExit free_sid{[&] { LocalFree(parsed_sid); }};
+                if (IsUniversalOrLocalSid(parsed_sid))
+                {
+                    const std::wstring sddl = L"O:" + sid_part + L"G:" + sid_part +
+                        L"D:P(A;;FA;;;" + sid_part + L")(A;;FA;;;SY)(A;;FA;;;BA)";
+                    PSECURITY_DESCRIPTOR synth_sd = nullptr;
+                    ULONG synth_size = 0;
+                    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                            sddl.c_str(), SDDL_REVISION_1, &synth_sd, &synth_size) && synth_sd)
+                    {
+                        ScopeExit free_synth{[&] { LocalFree(synth_sd); }};
+                        if (synth_size >= sizeof(SECURITY_DESCRIPTOR_RELATIVE) &&
+                            synth_size <= kWindowsSecurityPayloadLimit - 4 &&
+                            ValidBoundedWindowsSecurity({static_cast<const std::byte*>(synth_sd), synth_size}))
+                        {
+                            owned_buffer.resize(synth_size);
+                            std::memcpy(owned_buffer.data(), synth_sd, synth_size);
+                            descriptor = owned_buffer;
+                            return STATUS_SUCCESS;
+                        }
+                    }
+                }
+            }
+        }
+    }
     descriptor = {static_cast<const std::byte*>(fallback), fallback_size};
     return STATUS_SUCCESS;
 }
@@ -5724,6 +6047,18 @@ NativeCommitOriginCounter& ResolveNativeCommitOriginCounter(MountContext& contex
     if (origin && !_wcsicmp(origin, L"DirtyLimit"))
     {
         return context.perf_commit_origin_dirty_limit;
+    }
+    if (origin && !_wcsicmp(origin, L"CreateSecurity"))
+    {
+        return context.perf_commit_origin_create_security;
+    }
+    if (origin && !_wcsicmp(origin, L"SetSecurity"))
+    {
+        return context.perf_commit_origin_set_security;
+    }
+    if (origin && !_wcsicmp(origin, L"Open"))
+    {
+        return context.perf_commit_origin_open;
     }
     return context.perf_commit_origin_other;
 }
@@ -7468,6 +7803,8 @@ bool WriteHostStatusFileLocked(
              AppendPerfCounterJson(buffer, "postCheckpointHydration", context.perf_post_checkpoint_hydration);
              buffer << ",";
              AppendPerfCounterJson(buffer, "recoveryMarker", context.perf_recovery_marker);
+             buffer << ",";
+             AppendPerfCounterJson(buffer, "preflightDirect", context.perf_preflight_direct);
              buffer << "},\"commitOrigins\":{";
             AppendNativeCommitOriginCounterJson(buffer, "Close", context.perf_commit_origin_close);
             buffer << ",";
@@ -7480,6 +7817,12 @@ bool WriteHostStatusFileLocked(
             AppendNativeCommitOriginCounterJson(buffer, "Shutdown", context.perf_commit_origin_shutdown);
             buffer << ",";
             AppendNativeCommitOriginCounterJson(buffer, "DirtyLimit", context.perf_commit_origin_dirty_limit);
+            buffer << ",";
+            AppendNativeCommitOriginCounterJson(buffer, "CreateSecurity", context.perf_commit_origin_create_security);
+            buffer << ",";
+            AppendNativeCommitOriginCounterJson(buffer, "SetSecurity", context.perf_commit_origin_set_security);
+            buffer << ",";
+            AppendNativeCommitOriginCounterJson(buffer, "Open", context.perf_commit_origin_open);
             buffer << ",";
             AppendNativeCommitOriginCounterJson(buffer, "Other", context.perf_commit_origin_other);
             buffer << "}";
@@ -13014,6 +13357,7 @@ bool ShouldRunNativeShutdownFinalDrain(const MountContext& context)
 }
 void DiscardDeferredDeleteRollbackPlans(MountContext* c);
 void RestoreDeferredDeleteRollbackPlans(MountContext* c);
+
 NTSTATUS DrainNativeMutationsByPolicy(
     MountContext* c,
     const wchar_t* origin,
@@ -21757,6 +22101,56 @@ NTSTATUS LatchDeferredWalAcceptanceFailureBeforeApfsCommit(
     return STATUS_MEDIA_WRITE_PROTECTED;
 }
 
+bool HasUncommittedNativeMetadataWork(MountContext* c)
+{
+    if (!c || !IsNativeWriteEnabled(c))
+    {
+        return false;
+    }
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+    if (c->test_force_native_mutation_staging_success &&
+        c->test_forced_native_commit_status.has_value())
+    {
+        return true;
+    }
+#endif
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    if (c->args.backup_held.enabled || c->recovery_active)
+    {
+        return true;
+    }
+    if (IsManifestSession(c) && ManifestQueuedRequestCount(c) != 0)
+    {
+        return true;
+    }
+    if (c->metadata_store)
+    {
+        std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
+        if (c->metadata_store->PendingMutationCount() != 0)
+        {
+            return true;
+        }
+    }
+    if (c->tx_manager)
+    {
+        std::lock_guard<std::mutex> tx_lock(c->tx_mutex);
+        if (c->tx_manager->PendingMutationCount() != 0 ||
+            c->tx_manager->HasUnappliedAcceptedWork())
+        {
+            return true;
+        }
+    }
+    if (c->payload_spool &&
+        c->payload_spool->SnapshotCounters().dirty_object_count != 0)
+    {
+        return true;
+    }
+    return false;
+#else
+    return true;
+#endif
+}
+
 NTSTATUS DrainNativeMutationsByPolicy(
     MountContext* c,
     const wchar_t* origin,
@@ -21864,7 +22258,14 @@ NTSTATUS DrainNativeMutationsByPolicy(
         return LatchDeferredWalAcceptanceFailureBeforeApfsCommit(c, origin);
     }
 
-    auto status = CommitNativeMutationsBestEffort(c, origin);
+    const bool need_commit = HasUncommittedNativeMetadataWork(c);
+    auto status = need_commit
+        ? CommitNativeMutationsBestEffort(c, origin)
+        : STATUS_SUCCESS;
+    if (!need_commit)
+    {
+        (void)ClearStaleNativeDirtyMarkerIfClean(c);
+    }
     if (status == STATUS_DEVICE_BUSY && c)
     {
         bool cleaned = false;
@@ -23272,6 +23673,14 @@ NTSTATUS CB_SetVolumeLabel(FSP_FILE_SYSTEM* fs, PWSTR requested_label, FSP_FSCTL
 }
 
 #include "NativeCapacityAdmission.h"
+#ifdef APFSACCESS_HAS_RW_ENGINE
+NTSTATUS PreflightDirectCallbackObserved(MountContext* c,
+    std::span<const apfsaccess::rw::MetadataStore::MutationRequest> requests)
+{
+    ScopedPerfTimer perf_scope(c ? &c->perf_preflight_direct : nullptr);
+    return PreflightDirectCallback(c, requests);
+}
+#endif
 #include "NativeXattrStreams.h"
 
 NTSTATUS CB_GetStreamInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buffer, ULONG length, PULONG transferred)
@@ -23734,7 +24143,7 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
                 request.timestamp_utc = scalar_time;
                 requests.push_back(std::move(request));
             }
-            const auto status = PreflightDirectCallback(c, requests);
+            const auto status = PreflightDirectCallbackObserved(c, requests);
             if (!NT_SUCCESS(status)) return status;
         }
         const auto batch_limit = WindowsAttributeBatchLimit(c, (attributes_changed ? 1 : 0) + (has_times ? 1 : 0));
@@ -24143,7 +24552,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                 requests.push_back(NativeCallbackRequest(Op::SetInodeMetadata, path,
                     creation_times_payload.size(), 0, L"", creation_times_payload));
             if (reserve_allocation) requests.push_back(NativeCallbackRequest(Op::SetAllocationSize, path, allocation_size));
-            const auto status = PreflightDirectCallback(c, requests);
+            const auto status = PreflightDirectCallbackObserved(c, requests);
             if (!NT_SUCCESS(status)) return status;
         }
 #endif
@@ -24347,7 +24756,14 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                     apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
                     path, kWindowsSecurityNameWide, 0, creation_security.size(), false, 0, 0,
                     &security_identity, nullptr, creation_security);
-            if (native_create_journaled && !creation_security.empty() && !fresh_create_accepted)
+            const bool defer_regular_file_create_security =
+                !request_directory &&
+                !IsManifestSession(c) &&
+                IsDeferCloseCommitsEnabled() &&
+                c->tx_manager != nullptr &&
+                (create_options & FILE_WRITE_THROUGH) == 0;
+            if (native_create_journaled && !creation_security.empty() && !fresh_create_accepted &&
+                !defer_regular_file_create_security)
                 native_create_journaled = NT_SUCCESS(DrainNativeMutationsByPolicy(c, L"CreateSecurity", false, true)) &&
                     FinalizeMutationJournalBestEffort(c, L"CreateSecurity");
         }
@@ -24590,7 +25006,7 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
             windows_attributes, ShouldCaptureNativeContentTimes(c), content_timestamp);
         requests.push_back(NativeCallbackRequest(Op::SetFileSize, mutation_path, 0));
         if (reserve_allocation) requests.push_back(NativeCallbackRequest(Op::SetAllocationSize, mutation_path, allocation_size));
-        const auto status = PreflightDirectCallback(c, requests);
+        const auto status = PreflightDirectCallbackObserved(c, requests);
         if (!NT_SUCCESS(status)) return status;
     }
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_overwrite_identity{};
@@ -24955,7 +25371,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             archive_attributes, capture_content_times, content_timestamp);
         requests.push_back(NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::Write,
             mutation_path, write_len, off));
-        const auto status = PreflightDirectCallback(c, requests);
+        const auto status = PreflightDirectCallbackObserved(c, requests);
         if (!NT_SUCCESS(status)) { *done = 0; return status; }
     }
 
@@ -25348,7 +25764,7 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
             archive_attributes, capture_content_times, content_timestamp);
         requests.push_back(NativeCallbackRequest(allocation_request ? Op::SetAllocationSize : Op::SetFileSize,
             mutation_path, size));
-        const auto status = PreflightDirectCallback(c, requests);
+        const auto status = PreflightDirectCallbackObserved(c, requests);
         if (!NT_SUCCESS(status)) return status;
     }
     bool native_file_size_metadata_staged = false;
@@ -26584,7 +27000,8 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
     if (!o || !o->node || !modification) return STATUS_INVALID_PARAMETER;
     constexpr SECURITY_INFORMATION supported = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION |
-        SACL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION;
+        SACL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION |
+        LABEL_SECURITY_INFORMATION;
     if (!information || (information & ~supported))
     {
         TraceMove(c, L"SetSecurity refused unsupported information");
@@ -26594,7 +27011,8 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         (PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION)) return STATUS_INVALID_PARAMETER;
     if ((information & (PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION)) ==
         (PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION)) return STATUS_INVALID_PARAMETER;
-    if (((information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) && !(o->granted_access & WRITE_OWNER)) ||
+    if (((information & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION)) &&
+            !(o->granted_access & WRITE_OWNER)) ||
         ((information & (DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION |
             UNPROTECTED_DACL_SECURITY_INFORMATION)) && !(o->granted_access & WRITE_DAC)) ||
         ((information & (SACL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION |
@@ -26611,14 +27029,17 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         previous = VisibleNativeSecurity(*o->node);
     }
     std::span<const std::byte> descriptor;
-    auto status = ResolveWindowsSecurity(previous.get(), c->sd, c->sd_size, descriptor);
+    std::vector<std::byte> resolved_storage;
+    auto status = ResolveWindowsSecurity(o->node.get(), previous.get(), c->sd, c->sd_size, descriptor, resolved_storage);
     if (!NT_SUCCESS(status)) return status;
     // PowerShell sends an empty audit section with ordinary permission changes.
     // Keep an existing integrity label while refusing unsupported audit entries.
     if ((information & (SACL_SECURITY_INFORMATION | PROTECTED_SACL_SECURITY_INFORMATION |
             UNPROTECTED_SACL_SECURITY_INFORMATION)) &&
-        (!HasNoWindowsAuditEntries(modification) ||
+        ((!(information & LABEL_SECURITY_INFORMATION) && !HasNoWindowsAuditEntries(modification)) ||
          !HasSupportedWindowsCreationSacl(const_cast<std::byte*>(descriptor.data())))) return STATUS_NOT_SUPPORTED;
+    if ((information & LABEL_SECURITY_INFORMATION) && !HasSupportedWindowsCreationSacl(modification))
+        return STATUS_NOT_SUPPORTED;
     if ((information & (PROTECTED_SACL_SECURITY_INFORMATION | UNPROTECTED_SACL_SECURITY_INFORMATION)) &&
         !HasNoWindowsAuditEntries(const_cast<std::byte*>(descriptor.data())))
     {
@@ -26682,7 +27103,7 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
     }
     const auto request = NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::SetExtendedAttribute,
         path, payload.size(), 0, kWindowsSecurityNameWide, payload);
-    status = PreflightDirectCallback(c, std::span(&request, 1));
+    status = PreflightDirectCallbackObserved(c, std::span(&request, 1));
     if (!NT_SUCCESS(status)) return status;
     apfsaccess::rw::MetadataStore::PayloadIdentity identity{};
     bool staged = false;
@@ -27449,8 +27870,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             HasRecentOpenChildDeleteLocked(o->node) ||
             (o->node->is_directory &&
                 (o->node->delete_requested_after_children ||
-                    o->node->delete_latched ||
-                    HasRecentChildDeleteLocked(o->node)));
+                    o->node->delete_latched));
     }
 
     if (c && o->node && should_probe_deferred_directory_delete)
@@ -28689,7 +29109,8 @@ NTSTATUS CB_GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR file_name, PUINT32 attr
         security = VisibleNativeSecurity(*n);
     }
     std::span<const std::byte> descriptor;
-    const auto status = ResolveWindowsSecurity(security.get(), c->sd, c->sd_size, descriptor);
+    std::vector<std::byte> resolved_storage;
+    const auto status = ResolveWindowsSecurity(n.get(), security.get(), c->sd, c->sd_size, descriptor, resolved_storage);
     if (!NT_SUCCESS(status)) return status;
     if (!sd || *sz < descriptor.size()) { *sz = descriptor.size(); return STATUS_BUFFER_OVERFLOW; }
     std::memcpy(sd, descriptor.data(), descriptor.size());
@@ -28710,7 +29131,8 @@ NTSTATUS CB_GetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, PSECURITY_DESCRIPTOR sd,
         security = VisibleNativeSecurity(*o->node);
     }
     std::span<const std::byte> descriptor;
-    const auto status = ResolveWindowsSecurity(security.get(), c->sd, c->sd_size, descriptor);
+    std::vector<std::byte> resolved_storage;
+    const auto status = ResolveWindowsSecurity(o->node.get(), security.get(), c->sd, c->sd_size, descriptor, resolved_storage);
     if (!NT_SUCCESS(status)) return status;
     if (!sd || *sz < descriptor.size()) { *sz = descriptor.size(); return STATUS_BUFFER_OVERFLOW; }
     std::memcpy(sd, descriptor.data(), descriptor.size());
@@ -28933,16 +29355,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         const auto status = o->allow_delete ? STATUS_CANNOT_DELETE : STATUS_ACCESS_DENIED;
         delete o;
         return trace_return(status, L"stream-delete-on-close-permission");
-    }
-    if (n->is_directory && o->allow_delete)
-    {
-        std::lock_guard<std::mutex> lock(c->mutex);
-        if (TryGetNodeLockedNormalized(c, n->path) == n &&
-            n->children.empty() &&
-            HasRecentChildDeleteLocked(n))
-        {
-            SetDeleteIntentLocked(c, o, true);
-        }
     }
     if (n->node_kind == NodeKind::RegularFile)
     {
@@ -29750,6 +30162,7 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
             else return false;
         }
         else if (IsOption(arg, L"--enable-retained-physical-snapshot-inventory")) a.enable_retained_physical_snapshot_inventory = true;
+        else if (IsOption(arg, L"--session-drive")) a.session_drive = true;
         else unknown_option = true;
     }
     if (a.mount.size() == 2 &&
@@ -29875,6 +30288,73 @@ std::wstring BuildWinFspMountPoint(const std::wstring& mount)
     }
 
     return mount;
+}
+
+bool IsCurrentProcessElevated() noexcept
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+    {
+        return false;
+    }
+    ScopeExit close_token{[&]() { CloseHandle(token); }};
+    TOKEN_ELEVATION elevation{};
+    DWORD needed = 0;
+    if (!GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &needed))
+    {
+        return false;
+    }
+    return elevation.TokenIsElevated != 0;
+}
+
+bool IsSessionDriveRequested(const Arguments& args)
+{
+    if (args.session_drive)
+    {
+        return true;
+    }
+    wchar_t value[8]{};
+    const auto chars = GetEnvironmentVariableW(
+        L"APFSACCESS_SESSION_DRIVE",
+        value,
+        static_cast<DWORD>(std::size(value)));
+    return chars == 1 && value[0] == L'1';
+}
+
+std::wstring BuildWinFspSessionDriveMountPoint(const std::wstring& mount)
+{
+    if (IsDriveLetterMountPoint(mount) || IsDriveLetterRootMountPoint(mount))
+    {
+        return std::wstring(1, static_cast<wchar_t>(std::towupper(mount[0]))) + L":";
+    }
+    return mount;
+}
+
+template <typename SetMountFn>
+NTSTATUS SetWinFspMountPointWithSessionFallback(
+    FSP_FILE_SYSTEM* fs,
+    const Arguments& args,
+    bool elevated,
+    SetMountFn&& set_mount,
+    std::wstring* used_mount_point = nullptr)
+{
+    const bool is_drive =
+        IsDriveLetterMountPoint(args.mount) || IsDriveLetterRootMountPoint(args.mount);
+    const bool prefer_session_drive = is_drive && IsSessionDriveRequested(args);
+    auto target = prefer_session_drive
+        ? BuildWinFspSessionDriveMountPoint(args.mount)
+        : BuildWinFspMountPoint(args.mount);
+    auto status = set_mount(fs, target.data());
+    if (status == STATUS_ACCESS_DENIED && is_drive && !prefer_session_drive && !elevated)
+    {
+        target = BuildWinFspSessionDriveMountPoint(args.mount);
+        status = set_mount(fs, target.data());
+    }
+    if (used_mount_point)
+    {
+        *used_mount_point = target;
+    }
+    return status;
 }
 
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
@@ -30097,7 +30577,7 @@ void PrintUsage()
     std::wcerr << L"Live image snapshots: --enable-image-snapshots with a writable Native container manifest; requires an ordinary local image, canonical writer, complete checkpoint census, and owned journals." << std::endl;
     std::wcerr << L"Encrypted image: --encrypted-image --readonly --device <absolute-local-image> --device-offset <bytes> --encrypted-store-size <bytes> --encrypted-source-id <exact-leased-file-id> --container-id <hex32> --volume-oid <id> --encrypted-volume-uuid <hex32> --encrypted-user-uuid <hex32> --encrypted-checkpoint-xid <xid> --encrypted-container-bag-oid <oid> --encrypted-container-bag-xid <xid> --encrypted-volume-bag-oid <oid> --encrypted-volume-bag-xid <xid> --encrypted-bag-length <includes-header|entries-only> --mount <path> plus parent/lifetime/startup-gate/status controls. Credential: protected parent byte-pipe stdin, APC1 + LE32 length (1..1024) + exact non-NUL bytes + EOF within 5 seconds; no password arguments." << std::endl;
     std::wcerr << L"Snapshot: --snapshot-xid <canonical-nonzero-decimal> --device <absolute-local-image> --container-id <32-lower-hex> --volume-oid <nonzero-id> --readonly --mount <path> (same parent/lifetime/startup-gate controls required). Optional --volume must match exactly. Image lease excludes writers and replacement; historical free capacity is unknown." << std::endl;
-    std::wcerr << L"Usage: ApfsAccess.FsHost --device <path> [--device-offset <bytes>] --volume <name-or-id> [--volume-oid <nonzero-id>] [--recovery-identity <immutable-id>] --mount <X:|directory> (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> [--status-file <file>] [--write-backend <Disabled|Overlay|Native>] [--write-safety-level <mode>] [--write-commit-timeout <seconds>] [--winfsp-teardown-timeout-ms <1..60000>] [--write-max-dirty-transactions <count>] [--write-recovery-policy <mode>] [--write-crash-replay-mode <FailClosed|ReplayIfSafe>] [--write-require-canonical-commit <true|false>] [--write-integrity-check-on-mount <true|false>] [--allow-legacy-scaffold-for-fixtures <true|false>] [--write-disallow-scaffold-commit-on-non-fixture <true|false>] [--write-reject-scaffold-replay-blob-on-non-fixture <true|false>] [--write-require-canonical-replay-candidate-on-non-fixture <true|false>] [--validation-crash-fault-passes <count>] [--validation-crash-stage-matrix-passes <count>] [--validation-hardware-pilot-passes <count>] [--validation-hot-unplug-passes <count>] [--validation-macos-validation-passes <count>] [--validation-macos-consistency-passes <count>] [--validation-power-loss-replay-passes <count>] [--validation-power-loss-pass-verified <true|false>] [--validation-last-validated-utc <iso-8601>] [--validation-last-profile-id <id>] [--allow-raw-physical-write]" << std::endl;
+    std::wcerr << L"Usage: ApfsAccess.FsHost --device <path> [--device-offset <bytes>] --volume <name-or-id> [--volume-oid <nonzero-id>] [--recovery-identity <immutable-id>] --mount <X:|directory> [--session-drive] (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> [--status-file <file>] [--write-backend <Disabled|Overlay|Native>] [--write-safety-level <mode>] [--write-commit-timeout <seconds>] [--winfsp-teardown-timeout-ms <1..60000>] [--write-max-dirty-transactions <count>] [--write-recovery-policy <mode>] [--write-crash-replay-mode <FailClosed|ReplayIfSafe>] [--write-require-canonical-commit <true|false>] [--write-integrity-check-on-mount <true|false>] [--allow-legacy-scaffold-for-fixtures <true|false>] [--write-disallow-scaffold-commit-on-non-fixture <true|false>] [--write-reject-scaffold-replay-blob-on-non-fixture <true|false>] [--write-require-canonical-replay-candidate-on-non-fixture <true|false>] [--validation-crash-fault-passes <count>] [--validation-crash-stage-matrix-passes <count>] [--validation-hardware-pilot-passes <count>] [--validation-hot-unplug-passes <count>] [--validation-macos-validation-passes <count>] [--validation-macos-consistency-passes <count>] [--validation-power-loss-replay-passes <count>] [--validation-power-loss-pass-verified <true|false>] [--validation-last-validated-utc <iso-8601>] [--validation-last-profile-id <id>] [--allow-raw-physical-write]" << std::endl;
     std::wcerr << L"   or: ApfsAccess.FsHost --container-manifest <checksummed-json> --container-manifest-sha256 <sha256> --container-control-file <file> --container-control-token <sha256-token> (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> --status-file <file> [write options as above]" << std::endl;
 }
 
@@ -31722,8 +32202,11 @@ ContainerControlActionResult AttachManifestMountForControl(
         std::memory_order_release);
     context->fs->UserContext = context;
     InstallOperationDiagnostics(context->fs);
-    auto mount = BuildWinFspMountPoint(context->args.mount);
-    status = context->api.SetMount(context->fs, mount.data());
+    status = SetWinFspMountPointWithSessionFallback(
+        context->fs,
+        context->args,
+        IsCurrentProcessElevated(),
+        context->api.SetMount);
     if (!NT_SUCCESS(status))
     {
         TeardownWinFspFileSystemOwned(owner);
@@ -32821,7 +33304,11 @@ int RunManifestServe(
         InstallOperationDiagnostics(ctx.fs);
         auto m = BuildWinFspMountPoint(ctx.args.mount);
         WriteManifestStartupStage(process_args, "before-set-mount", ctx.container_volume_oid);
-        st = ctx.api.SetMount(ctx.fs, m.data());
+        st = SetWinFspMountPointWithSessionFallback(
+            ctx.fs,
+            ctx.args,
+            IsCurrentProcessElevated(),
+            ctx.api.SetMount);
         if (!NT_SUCCESS(st))
         {
             std::wcerr << L"[FsHost] FspFileSystemSetMountPoint failed: 0x" << std::hex << (unsigned long)st << std::endl;
@@ -33961,8 +34448,11 @@ int wmain(int argc, wchar_t** argv)
         std::memory_order_release);
     ctx.fs->UserContext = &ctx;
     InstallOperationDiagnostics(ctx.fs);
-    auto m = BuildWinFspMountPoint(args.mount);
-    st = ctx.api.SetMount(ctx.fs, m.data());
+    st = SetWinFspMountPointWithSessionFallback(
+        ctx.fs,
+        args,
+        IsCurrentProcessElevated(),
+        ctx.api.SetMount);
     if (!NT_SUCCESS(st))
     {
         std::wcerr << L"[FsHost] FspFileSystemSetMountPoint failed: 0x" << std::hex << (unsigned long)st << std::endl;

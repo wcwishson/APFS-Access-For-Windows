@@ -2778,7 +2778,7 @@ bool TestDeleteOnCloseDirectoryDefersUntilChildrenDrain()
     return Require(!HasChildName(root->children, L"delete-me"), "Deferred delete-on-close directory should be removed from parent children");
 }
 
-bool TestDeleteAccessOpenCompletesRecentlyDrainedDirectoryDelete()
+bool TestDeleteAccessOpenDoesNotDeleteRecentlyDrainedDirectory()
 {
     MountContext context{};
     context.overlay_write_enabled = true;
@@ -2844,18 +2844,53 @@ bool TestDeleteAccessOpenCompletesRecentlyDrainedDirectoryDelete()
     }
 
     auto* subdir_context = static_cast<OpenContext*>(subdir_context_raw);
-    if (!Require(subdir_context->delete_on_cleanup && subdir->delete_pending, "Delete-access open should latch recently drained directory delete intent"))
+    if (!Require(!subdir_context->delete_on_cleanup && !subdir->delete_pending,
+            "Delete-access open without delete disposition must not latch recently drained directory delete intent"))
     {
         CB_Close(&fs, subdir_context);
         return false;
     }
 
+    CB_Cleanup(&fs, subdir_context, const_cast<PWSTR>(L"\\delete-me\\subdir"), 0);
     CB_Close(&fs, subdir_context);
-    if (!Require(context.nodes.find(Key(L"\\delete-me\\subdir")) == context.nodes.end(), "Close should remove recently drained delete-access directory"))
+    if (!Require(context.nodes.find(Key(L"\\delete-me\\subdir")) != context.nodes.end(),
+            "Close without delete disposition must keep recently drained delete-access directory"))
     {
         return false;
     }
-    return Require(!HasChildName(directory->children, L"subdir"), "Close should remove recently drained directory from parent children");
+    if (!Require(HasChildName(directory->children, L"subdir"),
+            "Close without delete disposition must keep recently drained directory in parent children"))
+    {
+        return false;
+    }
+
+    PVOID explicit_delete_raw = nullptr;
+    if (!Require(CB_Open(
+            &fs,
+            const_cast<PWSTR>(L"\\delete-me\\subdir"),
+            FILE_DIRECTORY_FILE,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &explicit_delete_raw,
+            &subdir_info) == STATUS_SUCCESS && explicit_delete_raw != nullptr,
+            "Subsequent explicit delete open should still succeed"))
+    {
+        return false;
+    }
+    if (!Require(CB_SetDelete(&fs, explicit_delete_raw, const_cast<PWSTR>(L"\\delete-me\\subdir"), TRUE) == STATUS_SUCCESS,
+            "Explicit SetDelete should succeed on empty recently drained directory"))
+    {
+        CB_Close(&fs, explicit_delete_raw);
+        return false;
+    }
+    CB_Cleanup(&fs, explicit_delete_raw, const_cast<PWSTR>(L"\\delete-me\\subdir"), FspCleanupDelete);
+    CB_Close(&fs, explicit_delete_raw);
+    if (!Require(context.nodes.find(Key(L"\\delete-me\\subdir")) == context.nodes.end(),
+            "Explicit delete disposition should still remove empty directory on Close"))
+    {
+        return false;
+    }
+    return Require(!HasChildName(directory->children, L"subdir"),
+        "Explicit delete disposition should remove directory from parent children");
 }
 
 bool TestDeferredDeleteAncestorSearchStopsAtBlockedInnerCandidate()
@@ -21553,16 +21588,42 @@ bool TestPersistentWindowsSecurity(bool manifest, bool create_fault = false, int
                     std::memcmp(label, original_label.data(), original_label.size()) == 0,
                     "permission update retains every integrity ACE byte")) return false;
             const auto before_refusal = ReadFileBytes(image), wal_before_refusal = ReadFileBytes(root / "accepted.wal");
-            if (!Require(CB_SetSecurity(&fs, label_writer, LABEL_SECURITY_INFORMATION, requested) == STATUS_NOT_SUPPORTED &&
+            if (!Require(CB_SetSecurity(&fs, label_writer, LABEL_SECURITY_INFORMATION, requested) == STATUS_ACCESS_DENIED &&
                     CB_SetSecurity(&fs, label_writer, PROTECTED_SACL_SECURITY_INFORMATION, context.sd) == STATUS_NOT_SUPPORTED &&
                     ReadFileBytes(image) == before_refusal && ReadFileBytes(root / "accepted.wal") == wal_before_refusal,
-                    "unsupported label or protection changes refuse without a false success or mutation")) return false;
+                    "label update requires WRITE_OWNER and unsupported protection changes refuse without mutation")) return false;
+            PVOID owner_writer = nullptr;
+            if (!Require(CB_Open(&fs, const_cast<PWSTR>(L"\\child"), FILE_DIRECTORY_FILE | (FILE_OPEN << 24),
+                    READ_CONTROL | WRITE_OWNER, &owner_writer, &info) == STATUS_SUCCESS && owner_writer,
+                    "labelled directory opens with WRITE_OWNER for label update")) return false;
+            ScopeExit close_owner_writer{[&] { CB_Close(&fs, owner_writer); }};
+            PSECURITY_DESCRIPTOR medium_label = nullptr, bad_label = nullptr;
+            if (!Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;ME)",
+                    SDDL_REVISION_1, &medium_label, nullptr) &&
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)(ML;;NW;;;ME)",
+                    SDDL_REVISION_1, &bad_label, nullptr),
+                    "medium and invalid label modification descriptors build")) return false;
+            ScopeExit free_labels{[&] { LocalFree(medium_label); LocalFree(bad_label); }};
+            if (!Require(CB_SetSecurity(&fs, owner_writer, LABEL_SECURITY_INFORMATION, bad_label) == STATUS_NOT_SUPPORTED &&
+                    ReadFileBytes(image) == before_refusal && ReadFileBytes(root / "accepted.wal") == wal_before_refusal,
+                    "unsupported label modification refuses without WAL or image mutation")) return false;
+            if (!Require(CB_SetSecurity(&fs, owner_writer, LABEL_SECURITY_INFORMATION, medium_label) == STATUS_SUCCESS,
+                    "WRITE_OWNER handle updates mandatory integrity label")) return false;
+            if (!query(owner_writer, observed) || !Require(GetSecurityDescriptorSacl(observed.data(), &present, &label, &defaulted) &&
+                    present && label && label->AceCount == 1,
+                    "explicit LABEL_SECURITY_INFORMATION persists updated label")) return false;
+            void* medium_ace = nullptr;
+            if (!Require(GetAce(label, 0, &medium_ace) && medium_ace &&
+                    static_cast<const ACE_HEADER*>(medium_ace)->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE &&
+                    *GetSidSubAuthority(const_cast<DWORD*>(&static_cast<const SYSTEM_MANDATORY_LABEL_ACE*>(medium_ace)->SidStart), 0) ==
+                        SECURITY_MANDATORY_MEDIUM_RID,
+                    "persisted label reflects updated medium mandatory integrity RID")) return false;
             MetadataStore reopened(volume);
             if (!Require(reopened.PrepareNativeWritePath(), "labelled security fresh store prepares")) return false;
             const auto stored = reopened.LookupCommittedExtendedAttribute(created->object_id, kWindowsSecurityName);
             if (!Require(stored && stored->data.size() == observed.size() + 4 &&
                     std::equal(observed.begin(), observed.end(), stored->data.begin() + 4),
-                    "fresh raw metadata preserves the label after an ordinary permission update")) return false;
+                    "fresh raw metadata preserves the updated label and prior DACL")) return false;
         }
         if (!Require(CB_Rename(&fs, opened, const_cast<PWSTR>(L"\\secure"), const_cast<PWSTR>(L"\\renamed"), FALSE) == STATUS_SUCCESS &&
                 CB_SetSecurity(&fs, opened, DACL_SECURITY_INFORMATION, context.sd) == STATUS_SUCCESS,
@@ -21618,6 +21679,551 @@ bool TestPersistentWindowsSecurity(bool manifest, bool create_fault = false, int
     }
 #endif
     return true;
+}
+
+bool TestCrossPcForeignSidSecurityAndRecycleBinLabels()
+{
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    using namespace apfsaccess::rw;
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"apfs-foreign-sid-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(root / "cache", ec);
+    if (!Require(!ec, "foreign SID test creates cache root")) return false;
+    ScopeExit cleanup{[&] { std::filesystem::remove_all(root, ec); }};
+
+    apfsaccess::testfixture::BuilderStore builder;
+    builder.authoritative_checkpoint = true;
+    auto& records = builder.volumes[0].filesystem_records;
+    apfsaccess::catalog::BtreeRecord encoded;
+    std::string error;
+    AppleInodeRecord root_inode;
+    root_inode.object_id = root_inode.parent_id = root_inode.private_id = 2;
+    root_inode.mode = 0040755; root_inode.children_or_links = 2;
+    if (!Require(EncodeAppleInodeRecord(root_inode, encoded, error), "foreign SID root encodes")) return false;
+    records.push_back(encoded);
+    const auto image = root / "volume.img";
+    if (!Require(WriteFileBytes(image, apfsaccess::testfixture::BuildStoreImage(builder)), "foreign SID image writes")) return false;
+
+    MetadataStore::VolumeContext volume;
+    volume.device_path = image.wstring();
+    volume.volume_object_id = 101;
+    volume.allow_legacy_scaffold_for_fixtures = false;
+    MountContext context;
+    context.args.device = image.wstring();
+    context.args.volume = L"Data";
+    context.args.mount = L"E:";
+    context.args.readwrite = true;
+    context.args.write_backend = L"Native";
+    context.args.volume_object_id = 101;
+    context.args.allow_legacy_scaffold_for_fixtures = false;
+    context.native_write_enabled = true;
+    context.owned_metadata_store = std::make_unique<MetadataStore>(volume);
+    context.metadata_store = context.owned_metadata_store.get();
+    context.session_root = root;
+    context.cache_root = root / "cache";
+    context.recovery_marker_file = root / "recovery.marker";
+    context.tx_manager = std::make_unique<TransactionManager>(L"Conservative");
+    context.tx_manager->SetVolumeIdentity(L"foreign-sid-test");
+    context.tx_manager->SetJournalPath((root / "accepted.wal").wstring());
+    context.payload_spool_volume_identity = "foreign-sid-test";
+    context.payload_spool = std::make_unique<PayloadSpool>(PayloadSpool::Options{root / "spool", "foreign-sid-test"});
+    if (!Require(context.metadata_store->PrepareNativeWritePath(), "foreign SID store prepares")) return false;
+    SeedRoot(context);
+    ULONG default_size = 0;
+    context.sd = BuildWritableVolumeSecurityDescriptor(&default_size);
+    context.sd_size = default_size;
+    ScopeExit free_default{[&] { LocalFree(context.sd); }};
+    if (!Require(context.sd != nullptr, "default volume SD builds")) return false;
+
+    HMODULE runtime = nullptr;
+    for (const auto& path : WinFspRuntimeDllCandidates()) if ((runtime = LoadLibraryW(path.c_str()))) break;
+    ScopeExit free_runtime{[&] { if (runtime) FreeLibrary(runtime); }};
+    if (!Require(runtime != nullptr, "WinFsp runtime loads for foreign SID test")) return false;
+    context.api.SetSecurityDescriptor = reinterpret_cast<WinFspApi::PFN_SetSecurityDescriptor>(
+        GetProcAddress(runtime, "FspSetSecurityDescriptor"));
+    context.api.DeleteSecurityDescriptor = reinterpret_cast<WinFspApi::PFN_DeleteSecurityDescriptor>(
+        GetProcAddress(runtime, "FspDeleteSecurityDescriptor"));
+    if (!Require(context.api.SetSecurityDescriptor && context.api.DeleteSecurityDescriptor,
+            "WinFsp security helpers resolve")) return false;
+
+    HANDLE token = nullptr, imp_token = nullptr;
+    if (!Require(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token) != FALSE,
+            "current process token opens")) return false;
+    ScopeExit close_token{[&] { CloseHandle(token); }};
+    if (!Require(DuplicateTokenEx(token, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_DUPLICATE, nullptr,
+            SecurityImpersonation, TokenImpersonation, &imp_token) != FALSE && imp_token,
+            "current process impersonation token duplicates for AccessCheck")) return false;
+    ScopeExit close_imp_token{[&] { CloseHandle(imp_token); }};
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+    std::vector<std::byte> token_buf(needed);
+    if (!Require(GetTokenInformation(token, TokenUser, token_buf.data(), needed, &needed) != FALSE,
+            "current process token user reads")) return false;
+    PSID local_sid = reinterpret_cast<const TOKEN_USER*>(token_buf.data())->User.Sid;
+    LPWSTR local_sid_str_raw = nullptr;
+    if (!Require(ConvertSidToStringSidW(local_sid, &local_sid_str_raw) != FALSE && local_sid_str_raw,
+            "current user SID formats")) return false;
+    std::wstring local_sid_str(local_sid_str_raw);
+    LocalFree(local_sid_str_raw);
+
+    const std::wstring foreign_sid_str = L"S-1-5-21-3141592653-2718281828-1414213562-1001";
+    PSID foreign_sid = nullptr;
+    if (!Require(ConvertStringSidToSidW(foreign_sid_str.c_str(), &foreign_sid) != FALSE && foreign_sid,
+            "foreign SID builds")) return false;
+    ScopeExit free_foreign_sid{[&] { LocalFree(foreign_sid); }};
+    if (!Require(IsUniversalOrLocalSid(local_sid) && !IsUniversalOrLocalSid(foreign_sid),
+            "SID classifier distinguishes local user SID from foreign PC SID")) return false;
+
+    auto fs = BuildFileSystem(&context);
+    const auto query_by_name = [&](const std::wstring& path, std::vector<std::byte>& out) -> bool
+    {
+        SIZE_T sz = 0;
+        const auto probe = CB_GetSecurityByName(&fs, const_cast<PWSTR>(path.c_str()), nullptr, nullptr, &sz);
+        if (probe != STATUS_BUFFER_OVERFLOW || sz == 0) return false;
+        out.resize(sz);
+        return CB_GetSecurityByName(&fs, const_cast<PWSTR>(path.c_str()), nullptr, out.data(), &sz) == STATUS_SUCCESS &&
+            sz == out.size() && ValidBoundedWindowsSecurity(out);
+    };
+
+    // 1. Local SID stored descriptor round-trips verbatim.
+    const std::wstring local_sddl = L"O:" + local_sid_str + L"G:" + local_sid_str +
+        L"D:P(A;;FA;;;" + local_sid_str + L")(A;;FA;;;SY)(A;;FA;;;BA)S:(ML;;NW;;;ME)";
+    PSECURITY_DESCRIPTOR local_sd = nullptr;
+    if (!Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(local_sddl.c_str(), SDDL_REVISION_1, &local_sd, nullptr),
+            "local SID descriptor builds")) return false;
+    ScopeExit free_local_sd{[&] { LocalFree(local_sd); }};
+    PVOID local_handle = nullptr;
+    FSP_FSCTL_FILE_INFO info{};
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\local-secured"), FILE_NON_DIRECTORY_FILE,
+            READ_CONTROL | FILE_WRITE_DATA, 0, local_sd, 0, &local_handle, &info) == STATUS_SUCCESS && local_handle,
+            "local-SID file creates cleanly")) return false;
+    CB_Close(&fs, local_handle);
+    std::vector<std::byte> observed_local;
+    if (!Require(query_by_name(L"\\local-secured", observed_local) &&
+            observed_local.size() == GetSecurityDescriptorLength(local_sd) &&
+            std::memcmp(observed_local.data(), local_sd, observed_local.size()) == 0,
+            "stored local-SID ACL and integrity label round-trip byte-for-byte")) return false;
+
+    // 2. Foreign-PC SID stored descriptors project universal access (preserving label) without mutating disk.
+    const std::wstring foreign_plain_sddl = L"O:" + foreign_sid_str + L"G:" + foreign_sid_str +
+        L"D:P(A;;FA;;;" + foreign_sid_str + L")(A;;FA;;;SY)(A;;FA;;;BA)";
+    const std::wstring foreign_labeled_sddl = foreign_plain_sddl + L"S:(ML;;NW;;;ME)";
+    PSECURITY_DESCRIPTOR foreign_plain_sd = nullptr, foreign_labeled_sd = nullptr;
+    if (!Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(foreign_plain_sddl.c_str(), SDDL_REVISION_1, &foreign_plain_sd, nullptr) &&
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(foreign_labeled_sddl.c_str(), SDDL_REVISION_1, &foreign_labeled_sd, nullptr),
+            "foreign SID descriptors build")) return false;
+    ScopeExit free_foreign_sds{[&] { LocalFree(foreign_plain_sd); LocalFree(foreign_labeled_sd); }};
+
+    auto inject_stored_sd = [&](const std::wstring& path, PSECURITY_DESCRIPTOR sd) -> bool
+    {
+        PVOID h = nullptr;
+        if (CB_Create(&fs, const_cast<PWSTR>(path.c_str()), FILE_NON_DIRECTORY_FILE,
+                READ_CONTROL | FILE_WRITE_DATA, 0, sd, 0, &h, &info) != STATUS_SUCCESS || !h)
+            return false;
+        CB_Close(&fs, h);
+        return true;
+    };
+    if (!Require(inject_stored_sd(L"\\foreign-plain", foreign_plain_sd) &&
+            inject_stored_sd(L"\\foreign-labeled", foreign_labeled_sd),
+            "foreign-SID files persist on synthetic image")) return false;
+
+    std::vector<std::byte> resolved_foreign_plain, resolved_foreign_labeled;
+    if (!Require(query_by_name(L"\\foreign-plain", resolved_foreign_plain) &&
+            resolved_foreign_plain.size() == default_size &&
+            std::memcmp(resolved_foreign_plain.data(), context.sd, default_size) == 0,
+            "foreign-SID descriptor without label falls back to universal local access")) return false;
+    if (!Require(query_by_name(L"\\foreign-labeled", resolved_foreign_labeled),
+            "foreign-SID descriptor with label resolves cleanly")) return false;
+    BOOL has_sacl = FALSE, defaulted = FALSE;
+    PACL sacl = nullptr;
+    PSID resolved_owner = nullptr;
+    if (!Require(GetSecurityDescriptorOwner(resolved_foreign_labeled.data(), &resolved_owner, &defaulted) &&
+            resolved_owner && !EqualSid(resolved_owner, foreign_sid) &&
+            GetSecurityDescriptorSacl(resolved_foreign_labeled.data(), &has_sacl, &sacl, &defaulted) &&
+            has_sacl && sacl && sacl->AceCount == 1 &&
+            HasSupportedWindowsCreationSacl(resolved_foreign_labeled.data()),
+            "foreign-SID fallback strips foreign owner/DACL while preserving mandatory integrity label")) return false;
+    // Confirm on-disk APFS attribute for foreign-plain was not overwritten during read resolution.
+    {
+        MetadataStore fresh(volume);
+        std::vector<std::byte> raw_expected;
+        if (!Require(fresh.PrepareNativeWritePath() && EncodeWindowsSecurity(foreign_plain_sd, raw_expected) == STATUS_SUCCESS,
+                "fresh store opens for foreign preservation check")) return false;
+        const auto inode = fresh.LookupCommittedInodeByPath(L"\\foreign-plain");
+        const auto xattr = inode ? fresh.LookupCommittedExtendedAttribute(inode->object_id, kWindowsSecurityName) : std::nullopt;
+        if (!Require(xattr && xattr->data == raw_expected,
+                "foreign-SID read resolution preserves original APFS xattr untouched on disk")) return false;
+    }
+
+    // 3. $Recycle.Bin: no stale thread_local buffer bug + local vs foreign SID + strict CB_SetSecurity checks.
+    PVOID recycle_h = nullptr, local_bin_h = nullptr, foreign_bin_h = nullptr, invalid_bin_h = nullptr;
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\$RECYCLE.BIN"), FILE_DIRECTORY_FILE,
+            READ_CONTROL | FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &recycle_h, &info) == STATUS_SUCCESS &&
+            CB_Create(&fs, const_cast<PWSTR>((L"\\$RECYCLE.BIN\\" + local_sid_str).c_str()), FILE_DIRECTORY_FILE,
+                READ_CONTROL | WRITE_OWNER | WRITE_DAC | ACCESS_SYSTEM_SECURITY, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &local_bin_h, &info) == STATUS_SUCCESS &&
+            CB_Create(&fs, const_cast<PWSTR>((L"\\$RECYCLE.BIN\\" + foreign_sid_str).c_str()), FILE_DIRECTORY_FILE,
+                READ_CONTROL, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &foreign_bin_h, &info) == STATUS_SUCCESS &&
+            CB_Create(&fs, const_cast<PWSTR>(L"\\$RECYCLE.BIN\\S-invalid-sid-entry"), FILE_DIRECTORY_FILE,
+                READ_CONTROL, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &invalid_bin_h, &info) == STATUS_SUCCESS,
+            "recycle-bin test folders create cleanly")) return false;
+    ScopeExit close_bins{[&] {
+        for (auto h : {recycle_h, local_bin_h, foreign_bin_h, invalid_bin_h})
+            if (h) CB_Close(&fs, h);
+    }};
+
+    std::vector<std::byte> bin_local_sd, bin_invalid_sd, bin_foreign_sd;
+    if (!Require(query_by_name(L"\\$RECYCLE.BIN\\" + local_sid_str, bin_local_sd) &&
+            query_by_name(L"\\$RECYCLE.BIN\\S-invalid-sid-entry", bin_invalid_sd) &&
+            query_by_name(L"\\$RECYCLE.BIN\\" + foreign_sid_str, bin_foreign_sd),
+            "all recycle-bin paths resolve security descriptors")) return false;
+    PSID bin_local_owner = nullptr;
+    if (!Require(GetSecurityDescriptorOwner(bin_local_sd.data(), &bin_local_owner, &defaulted) &&
+            bin_local_owner && EqualSid(bin_local_owner, local_sid),
+            "unstored local $Recycle.Bin\\<LocalSID> synthesizes local-SID owner descriptor")) return false;
+    if (!Require(bin_invalid_sd.size() == default_size &&
+            std::memcmp(bin_invalid_sd.data(), context.sd, default_size) == 0,
+            "invalid $Recycle.Bin SID does not reuse stale cached descriptor from previous local SID")) return false;
+    if (!Require(bin_foreign_sd.size() == default_size &&
+            std::memcmp(bin_foreign_sd.data(), context.sd, default_size) == 0,
+            "unstored foreign $Recycle.Bin\\<ForeignSID> falls back to universal local access")) return false;
+
+    // Verify CB_SetSecurity no longer bypasses access checks or audit rejections on $Recycle.Bin!
+    const std::wstring local_bin_path = L"\\$RECYCLE.BIN\\" + local_sid_str;
+    PVOID bin_no_owner = nullptr, bin_no_dac = nullptr, bin_no_sacl = nullptr;
+    if (!Require(CB_Open(&fs, const_cast<PWSTR>(local_bin_path.c_str()), FILE_DIRECTORY_FILE | (FILE_OPEN << 24),
+                READ_CONTROL | WRITE_DAC, &bin_no_owner, &info) == STATUS_SUCCESS &&
+            CB_Open(&fs, const_cast<PWSTR>(local_bin_path.c_str()), FILE_DIRECTORY_FILE | (FILE_OPEN << 24),
+                READ_CONTROL | WRITE_OWNER, &bin_no_dac, &info) == STATUS_SUCCESS &&
+            CB_Open(&fs, const_cast<PWSTR>(local_bin_path.c_str()), FILE_DIRECTORY_FILE | (FILE_OPEN << 24),
+                READ_CONTROL | WRITE_OWNER | WRITE_DAC, &bin_no_sacl, &info) == STATUS_SUCCESS,
+            "recycle-bin restricted permission handles open")) return false;
+    ScopeExit close_bin_restricted{[&] {
+        for (auto h : {bin_no_owner, bin_no_dac, bin_no_sacl})
+            if (h) CB_Close(&fs, h);
+    }};
+    PSECURITY_DESCRIPTOR med_label_sd = nullptr, low_label_sd = nullptr, audited_sd = nullptr;
+    if (!Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;ME)", SDDL_REVISION_1, &med_label_sd, nullptr) &&
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;NW;;;LW)", SDDL_REVISION_1, &low_label_sd, nullptr) &&
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;FA;;;WD)S:(AU;SAFA;FA;;;WD)", SDDL_REVISION_1, &audited_sd, nullptr),
+            "label and audit test descriptors build")) return false;
+    ScopeExit free_test_sds{[&] { LocalFree(med_label_sd); LocalFree(low_label_sd); LocalFree(audited_sd); }};
+
+    if (!Require(CB_SetSecurity(&fs, bin_no_owner, LABEL_SECURITY_INFORMATION, med_label_sd) == STATUS_ACCESS_DENIED &&
+            CB_SetSecurity(&fs, bin_no_dac, DACL_SECURITY_INFORMATION, context.sd) == STATUS_ACCESS_DENIED &&
+            CB_SetSecurity(&fs, bin_no_sacl, SACL_SECURITY_INFORMATION, audited_sd) == STATUS_ACCESS_DENIED &&
+            CB_SetSecurity(&fs, local_bin_h, SACL_SECURITY_INFORMATION, audited_sd) == STATUS_NOT_SUPPORTED &&
+            CB_SetSecurity(&fs, local_bin_h, ATTRIBUTE_SECURITY_INFORMATION, context.sd) == STATUS_NOT_SUPPORTED,
+            "$Recycle.Bin CB_SetSecurity enforces access rights and refuses audit/unsupported flags")) return false;
+
+    if (!Require(CB_SetSecurity(&fs, local_bin_h, LABEL_SECURITY_INFORMATION, med_label_sd) == STATUS_SUCCESS,
+            "$Recycle.Bin\\<LocalSID> accepts LABEL_SECURITY_INFORMATION with WRITE_OWNER")) return false;
+    std::vector<std::byte> bin_after_label;
+    if (!Require(query_by_name(local_bin_path, bin_after_label) &&
+            GetSecurityDescriptorSacl(bin_after_label.data(), &has_sacl, &sacl, &defaulted) &&
+            has_sacl && sacl && sacl->AceCount == 1,
+            "$Recycle.Bin\\<LocalSID> persists and exposes S:(ML;;NW;;;ME)")) return false;
+
+    // 4. NativeStandardCallbacks RPC forwarding supports LABEL_SECURITY_INFORMATION with READ_CONTROL / WRITE_OWNER checks.
+    namespace wire = apfsaccess::fshost::standard_mount;
+    using Bytes = std::vector<std::byte>;
+    const wire::Epoch server_epoch{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    const wire::Epoch client_epoch{std::byte{9}, std::byte{8}, std::byte{7}, std::byte{6}};
+    native_standard::Callbacks rpc(context, server_epoch, imp_token);
+    const auto push_u32 = [](Bytes& out, std::uint32_t v)
+    {
+        const auto pos = out.size();
+        out.resize(pos + 4);
+        wire::PutLittle(std::span(out).subspan(pos, 4), v);
+    };
+    const auto push_u64 = [](Bytes& out, std::uint64_t v)
+    {
+        const auto pos = out.size();
+        out.resize(pos + 8);
+        wire::PutLittle(std::span(out).subspan(pos, 8), v);
+    };
+    const auto push_str = [&](Bytes& out, std::wstring_view s)
+    {
+        push_u32(out, static_cast<std::uint32_t>(s.size()));
+        for (const wchar_t ch : s)
+        {
+            const auto pos = out.size();
+            out.resize(pos + 2);
+            wire::PutLittle(std::span(out).subspan(pos, 2), static_cast<std::uint16_t>(ch));
+        }
+    };
+    const auto rpc_open = [&](std::uint32_t desired, const std::wstring& path, std::uint64_t& handle_out) -> NTSTATUS
+    {
+        Bytes body;
+        push_u32(body, desired);
+        push_u32(body, 7); // FILE_SHARE_READ|WRITE|DELETE
+        push_u32(body, FILE_ATTRIBUTE_DIRECTORY);
+        push_u32(body, 1); // FILE_OPEN
+        push_u32(body, FILE_DIRECTORY_FILE);
+        push_str(body, path);
+        wire::Header hdr{wire::Operation::Open, static_cast<std::uint32_t>(body.size()), 1, client_epoch};
+        const auto rep = rpc.Invoke(hdr, body);
+        handle_out = rep.handle;
+        return rep.status;
+    };
+    const auto rpc_close = [&](std::uint64_t handle)
+    {
+        Bytes body;
+        body.insert(body.end(), server_epoch.begin(), server_epoch.end());
+        push_u64(body, handle);
+        wire::Header hdr{wire::Operation::Close, static_cast<std::uint32_t>(body.size()), 2, client_epoch};
+        (void)rpc.Invoke(hdr, body);
+    };
+    const auto rpc_query_sec = [&](std::uint64_t handle, std::uint32_t info_mask, Bytes& out) -> NTSTATUS
+    {
+        Bytes body;
+        body.insert(body.end(), server_epoch.begin(), server_epoch.end());
+        push_u64(body, handle);
+        push_u32(body, info_mask);
+        wire::Header hdr{wire::Operation::QuerySecurity, static_cast<std::uint32_t>(body.size()), 3, client_epoch};
+        auto rep = rpc.Invoke(hdr, body);
+        out = std::move(rep.bytes);
+        return rep.status;
+    };
+    const auto rpc_set_sec = [&](std::uint64_t handle, std::uint32_t info_mask, PSECURITY_DESCRIPTOR sd) -> NTSTATUS
+    {
+        Bytes body;
+        body.insert(body.end(), server_epoch.begin(), server_epoch.end());
+        push_u64(body, handle);
+        push_u32(body, info_mask);
+        const auto len = GetSecurityDescriptorLength(sd);
+        push_u32(body, len);
+        const auto* raw = static_cast<const std::byte*>(sd);
+        body.insert(body.end(), raw, raw + len);
+        wire::Header hdr{wire::Operation::SetSecurity, static_cast<std::uint32_t>(body.size()), 4, client_epoch};
+        return rpc.Invoke(hdr, body).status;
+    };
+
+    std::uint64_t rpc_ro = 0, rpc_rw = 0, rpc_attr_only = 0;
+    if (!Require(rpc_open(FILE_READ_ATTRIBUTES, local_bin_path, rpc_attr_only) == STATUS_SUCCESS &&
+            rpc_open(READ_CONTROL, local_bin_path, rpc_ro) == STATUS_SUCCESS &&
+            rpc_open(READ_CONTROL | WRITE_OWNER, local_bin_path, rpc_rw) == STATUS_SUCCESS,
+            "Standard RPC handles open recycle-bin folder")) return false;
+    ScopeExit close_rpc_handles{[&] {
+        rpc_close(rpc_attr_only);
+        rpc_close(rpc_ro);
+        rpc_close(rpc_rw);
+    }};
+    Bytes rpc_label_bytes;
+    if (!Require(rpc_query_sec(rpc_attr_only, LABEL_SECURITY_INFORMATION, rpc_label_bytes) == STATUS_ACCESS_DENIED &&
+            rpc_query_sec(rpc_ro, LABEL_SECURITY_INFORMATION, rpc_label_bytes) == STATUS_SUCCESS &&
+            GetSecurityDescriptorSacl(rpc_label_bytes.data(), &has_sacl, &sacl, &defaulted) &&
+            has_sacl && sacl && sacl->AceCount == 1,
+            "Standard RPC QuerySecurity enforces READ_CONTROL for LABEL_SECURITY_INFORMATION")) return false;
+    if (!Require(rpc_set_sec(rpc_ro, LABEL_SECURITY_INFORMATION, low_label_sd) == STATUS_ACCESS_DENIED &&
+            rpc_set_sec(rpc_rw, LABEL_SECURITY_INFORMATION, low_label_sd) == STATUS_SUCCESS &&
+            rpc_query_sec(rpc_ro, LABEL_SECURITY_INFORMATION, rpc_label_bytes) == STATUS_SUCCESS &&
+            GetSecurityDescriptorSacl(rpc_label_bytes.data(), &has_sacl, &sacl, &defaulted) &&
+            has_sacl && sacl && sacl->AceCount == 1,
+            "Standard RPC SetSecurity enforces WRITE_OWNER and updates LABEL_SECURITY_INFORMATION")) return false;
+    void* low_ace = nullptr;
+    if (!Require(GetAce(sacl, 0, &low_ace) && low_ace &&
+            *GetSidSubAuthority(const_cast<DWORD*>(&static_cast<const SYSTEM_MANDATORY_LABEL_ACE*>(low_ace)->SidStart), 0) ==
+                SECURITY_MANDATORY_LOW_RID,
+            "Standard RPC updated label persists Low integrity RID")) return false;
+
+    return true;
+#else
+    return true;
+#endif
+}
+
+bool TestRegularFileCreateDefersSecurityAndSkipsNoopCommit()
+{
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    using namespace apfsaccess::rw;
+    SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS", L"1");
+    SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", L"1");
+    ScopeExit clear_env{[]()
+    {
+        SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS", nullptr);
+        SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", nullptr);
+    }};
+
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"apfs-reg-sec-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(root / "cache", ec);
+    if (!Require(!ec, "regular-create-defer fixture creates D: cache")) return false;
+    ScopeExit cleanup{[&] { std::filesystem::remove_all(root, ec); }};
+
+    apfsaccess::testfixture::BuilderStore builder;
+    builder.authoritative_checkpoint = true;
+    builder.block_count = 1024;
+    auto& records = builder.volumes[0].filesystem_records;
+    apfsaccess::catalog::BtreeRecord encoded;
+    std::string error;
+    AppleInodeRecord directory;
+    directory.object_id = directory.parent_id = directory.private_id = 2;
+    directory.mode = 0040755;
+    if (!Require(EncodeAppleInodeRecord(directory, encoded, error), "regular-create-defer root encodes")) return false;
+    records.push_back(encoded);
+
+    const auto image = root / "volume.img";
+    if (!Require(WriteFileBytes(image, apfsaccess::testfixture::BuildStoreImage(builder)), "regular-create-defer image writes")) return false;
+
+    MetadataStore::VolumeContext volume;
+    volume.device_path = image.wstring();
+    volume.volume_object_id = 101;
+    volume.allow_legacy_scaffold_for_fixtures = false;
+    MountContext context;
+    context.args.device = image.wstring();
+    context.args.volume = L"Data";
+    context.args.mount = L"E:";
+    context.args.readwrite = true;
+    context.args.write_backend = L"Native";
+    context.args.volume_object_id = 101;
+    context.args.allow_legacy_scaffold_for_fixtures = false;
+    context.native_write_enabled = true;
+    context.owned_metadata_store = std::make_unique<MetadataStore>(volume);
+    context.metadata_store = context.owned_metadata_store.get();
+    context.session_root = root;
+    context.cache_root = root / "cache";
+    context.recovery_marker_file = root / "recovery.marker";
+    context.tx_manager = std::make_unique<TransactionManager>(L"Conservative");
+    context.tx_manager->SetVolumeIdentity(L"regular-create-defer-test");
+    context.tx_manager->SetJournalPath((root / "accepted.wal").wstring());
+    context.payload_spool_volume_identity = "regular-create-defer-test";
+    context.payload_spool = std::make_unique<PayloadSpool>(PayloadSpool::Options{root / "spool", "regular-create-defer-test"});
+    context.metadata_store->SetFilePayloadProvider([&context](const auto& path, auto length) {
+        return LoadHydratedPayloadForPath(&context, path, length, false);
+    });
+    context.metadata_store->SetFilePayloadRangeProvider([&context](const auto& path, auto identity, auto offset, auto destination) {
+        return ReadHydratedPayloadRangeForPath(&context, path, identity, offset, destination);
+    });
+
+    auto& store = *context.metadata_store;
+    if (!Require(store.PrepareNativeWritePath(), "regular-create-defer store prepares")) return false;
+    SeedRoot(context);
+    ULONG default_size = 0;
+    context.sd = BuildWritableVolumeSecurityDescriptor(&default_size);
+    context.sd_size = default_size;
+    ScopeExit free_default{[&] { LocalFree(context.sd); }};
+    if (!Require(context.sd && MergeCommittedInodeStateIntoNodeIndex(&context) &&
+            MergeCommittedDirectoryChildrenIntoNodeIndex(&context, context.nodes.at(Key(&context, L"\\"))),
+            "regular-create-defer root merges")) return false;
+
+    PSECURITY_DESCRIPTOR requested = nullptr;
+    if (!Require(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)S:(ML;OICI;NW;;;LW)", SDDL_REVISION_1, &requested, nullptr),
+            "regular-create-defer descriptor builds")) return false;
+    ScopeExit free_requested{[&] { LocalFree(requested); }};
+
+    auto fs = BuildFileSystem(&context);
+    PVOID file_handle = nullptr, empty_handle = nullptr, dir_handle = nullptr;
+    ScopeExit close_handles{[&]
+    {
+        if (file_handle) CB_Close(&fs, file_handle);
+        if (empty_handle) CB_Close(&fs, empty_handle);
+        if (dir_handle) CB_Close(&fs, dir_handle);
+        StopDeferredCommitWorker(&context);
+    }};
+    StartDeferredCommitWorker(&context);
+
+    FSP_FSCTL_FILE_INFO info{};
+    const auto attempts_before_file = context.test_native_commit_attempt_count;
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\regular-copy.bin"), FILE_NON_DIRECTORY_FILE,
+            GENERIC_READ | GENERIC_WRITE, FILE_ATTRIBUTE_ARCHIVE, requested, 0, &file_handle, &info) == STATUS_SUCCESS && file_handle,
+            "regular-create-defer creates non-directory with security")) return false;
+    if (!Require(context.test_native_commit_attempt_count == attempts_before_file &&
+            store.PendingMutationCount() > 0 &&
+            !PendingNativeMutationsCanDelayClose(&context),
+            "regular file Create with security defers commit cleanly before any payload write")) return false;
+
+    SIZE_T query_size = 0;
+    if (!Require(CB_GetSecurity(&fs, file_handle, nullptr, &query_size) == STATUS_BUFFER_OVERFLOW && query_size == GetSecurityDescriptorLength(requested),
+            "regular file GetSecurity reports exact pending descriptor length")) return false;
+    std::vector<std::byte> queried_sd(query_size);
+    if (!Require(CB_GetSecurity(&fs, file_handle, queried_sd.data(), &query_size) == STATUS_SUCCESS &&
+            std::memcmp(queried_sd.data(), requested, query_size) == 0,
+            "regular file GetSecurity returns exact pending descriptor before close")) return false;
+
+    const auto payload = BuildPatternPayloadForTest(51200, 0x5d);
+    ULONG written = 0;
+    if (!Require(CB_SetFileSize(&fs, file_handle, payload.size(), FALSE, &info) == STATUS_SUCCESS &&
+            CB_Write(&fs, file_handle, const_cast<std::byte*>(payload.data()), 0,
+                static_cast<ULONG>(payload.size()), FALSE, FALSE, &written, &info) == STATUS_SUCCESS &&
+            written == payload.size(),
+            "regular file SetFileSize and Write succeed after deferred security Create")) return false;
+    CB_Cleanup(&fs, file_handle, const_cast<PWSTR>(L"\\regular-copy.bin"), FspCleanupSetArchiveBit | FspCleanupSetLastWriteTime);
+    if (!Require(context.test_native_commit_attempt_count == attempts_before_file &&
+            PendingNativeMutationsCanDelayClose(&context),
+            "regular file write and Cleanup remain batched without synchronous commit")) return false;
+
+    CB_Close(&fs, file_handle);
+    file_handle = nullptr;
+    if (!Require(context.test_native_commit_attempt_count == attempts_before_file &&
+            context.close_commit_deferred.load(std::memory_order_acquire),
+            "regular file Close accepts WAL and defers checkpoint cleanly")) return false;
+
+    if (!Require(CB_Flush(&fs, nullptr, &info) == STATUS_SUCCESS, "volume Flush drains deferred regular file cohort")) return false;
+    if (!Require(context.perf_commit_origin_flush.nothing_to_commit.load(std::memory_order_relaxed) == 0 &&
+            context.perf_commit_origin_create_security.attempts.load(std::memory_order_relaxed) == 0,
+            "drain after deferred commit skips redundant NothingToCommit attempts")) return false;
+
+    {
+        MetadataStore fresh(volume);
+        std::vector<std::byte> observed;
+        if (!Require(fresh.PrepareNativeWritePath() &&
+                fresh.ReadCommittedFileRange(L"\\regular-copy.bin", 0, payload.size() + 1, observed) &&
+                observed == payload,
+                "fresh store verifies deferred regular-copy payload durability")) return false;
+        const auto created = fresh.LookupCommittedInodeByPath(L"\\regular-copy.bin");
+        const auto sec = created ? fresh.LookupCommittedExtendedAttribute(created->object_id, kWindowsSecurityName) : std::nullopt;
+        if (!Require(sec && sec->data.size() == query_size + 4 &&
+                std::equal(queried_sd.begin(), queried_sd.end(), sec->data.begin() + 4),
+                "fresh store verifies deferred regular-copy Windows security durability")) return false;
+    }
+
+    const auto attempts_before_empty = context.test_native_commit_attempt_count;
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\empty-copy.bin"), FILE_NON_DIRECTORY_FILE,
+            GENERIC_READ | GENERIC_WRITE, FILE_ATTRIBUTE_ARCHIVE, requested, 0, &empty_handle, &info) == STATUS_SUCCESS &&
+            context.test_native_commit_attempt_count == attempts_before_empty,
+            "zero-byte regular file Create defers commit until Close")) return false;
+    CB_Close(&fs, empty_handle);
+    empty_handle = nullptr;
+    if (!Require(context.test_native_commit_attempt_count > attempts_before_empty &&
+            store.PendingMutationCount() == 0,
+            "zero-byte regular file commits synchronously on Close")) return false;
+    {
+        MetadataStore fresh_empty(volume);
+        if (!Require(fresh_empty.PrepareNativeWritePath(), "zero-byte reopen succeeds")) return false;
+        const auto empty_inode = fresh_empty.LookupCommittedInodeByPath(L"\\empty-copy.bin");
+        const auto empty_sec = empty_inode ? fresh_empty.LookupCommittedExtendedAttribute(empty_inode->object_id, kWindowsSecurityName) : std::nullopt;
+        if (!Require(empty_sec && empty_sec->data.size() == query_size + 4 &&
+                std::equal(queried_sd.begin(), queried_sd.end(), empty_sec->data.begin() + 4),
+                "zero-byte regular file Close commits its Windows security on disk")) return false;
+    }
+
+    if (!Require(CB_Flush(&fs, nullptr, &info) == STATUS_SUCCESS &&
+            context.perf_commit_origin_flush.nothing_to_commit.load(std::memory_order_relaxed) == 0,
+            "repeated clean Flush produces zero NothingToCommit noops")) return false;
+
+    const auto dir_attempts_before = context.test_native_commit_attempt_count;
+    const auto create_sec_before = context.perf_commit_origin_create_security.committed.load(std::memory_order_relaxed);
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\sync-dir"), FILE_DIRECTORY_FILE,
+            FILE_READ_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY, requested, 0, &dir_handle, &info) == STATUS_SUCCESS && dir_handle,
+            "directory Create with security succeeds")) return false;
+    if (!Require(context.test_native_commit_attempt_count > dir_attempts_before &&
+            context.perf_commit_origin_create_security.committed.load(std::memory_order_relaxed) == create_sec_before + 1,
+            "directory Create with security still commits synchronously under CreateSecurity origin")) return false;
+    {
+        MetadataStore fresh_dir(volume);
+        if (!Require(fresh_dir.PrepareNativeWritePath(), "directory reopen succeeds")) return false;
+        const auto dir_inode = fresh_dir.LookupCommittedInodeByPath(L"\\sync-dir");
+        const auto dir_sec = dir_inode ? fresh_dir.LookupCommittedExtendedAttribute(dir_inode->object_id, kWindowsSecurityName) : std::nullopt;
+        if (!Require(dir_inode && dir_inode->is_directory && dir_sec && dir_sec->data.size() == query_size + 4,
+                "directory Create commits inode and Windows security immediately before Close")) return false;
+    }
+    return true;
+#else
+    return true;
+#endif
 }
 
 bool TestIndependentWindowsTimestamps(bool manifest)
@@ -26634,6 +27240,10 @@ bool TestStatusFileIncludesCommitOriginPerformanceCounters()
         Require(status_json.find("\"setSecurity\":{\"count\":") != std::string::npos, "Status file should include SetSecurity callback latency telemetry") &&
         Require(status_json.find("\"commitOrigins\":") != std::string::npos, "Status file should include commit-origin counters") &&
         Require(status_json.find("\"Flush\"") != std::string::npos, "Commit-origin counters should include Flush origin") &&
+        Require(status_json.find("\"CreateSecurity\"") != std::string::npos, "Commit-origin counters should include CreateSecurity origin") &&
+        Require(status_json.find("\"SetSecurity\"") != std::string::npos, "Commit-origin counters should include SetSecurity origin") &&
+        Require(status_json.find("\"Open\"") != std::string::npos, "Commit-origin counters should include Open origin") &&
+        Require(status_json.find("\"preflightDirect\":{\"count\":") != std::string::npos, "Status file should include preflightDirect latency telemetry") &&
         Require(status_json.find("\"attempts\":1") != std::string::npos, "Flush commit-origin counter should record one attempt") &&
         Require(status_json.find("\"committed\":1") != std::string::npos, "Flush commit-origin counter should record one committed result") &&
         Require(status_json.find("\"recoveryMarker\":{\"count\":") != std::string::npos, "Status file should include recovery-marker latency telemetry") &&
@@ -37384,6 +37994,143 @@ bool TestBuildWinFspMountPointUsesGlobalDriveForExplorer()
         "Directory mount points should not be rewritten as global drives");
 }
 
+bool TestSessionDriveOptionAndUnelevatedFallback()
+{
+    SetEnvironmentVariableW(L"APFSACCESS_SESSION_DRIVE", nullptr);
+    ScopeExit clear_env{[]() { SetEnvironmentVariableW(L"APFSACCESS_SESSION_DRIVE", nullptr); }};
+
+    std::vector<std::wstring> raw_args
+    {
+        L"ApfsAccess.FsHost.exe",
+        L"--device", L"D:\\synthetic.img",
+        L"--volume", L"Main",
+        L"--mount", L"m:",
+        L"--session-drive",
+        L"--readwrite",
+        L"--parent-pid", std::to_wstring(GetCurrentProcessId()),
+        L"--lifetime-file", L"parent.alive",
+        L"--startup-gate-file", L"parent.gate",
+        L"--startup-gate-token", L"authorized-token"
+    };
+    std::vector<wchar_t*> argv;
+    argv.reserve(raw_args.size());
+    for (auto& token : raw_args)
+    {
+        argv.push_back(token.data());
+    }
+    Arguments parsed{};
+    if (!Require(ParseArgs(static_cast<int>(argv.size()), argv.data(), parsed),
+            "ParseArgs should accept --session-drive") ||
+        !Require(parsed.session_drive && parsed.mount == L"M:",
+            "ParseArgs should record --session-drive and normalize drive casing"))
+    {
+        return false;
+    }
+    if (!Require(BuildWinFspSessionDriveMountPoint(L"m:\\") == L"M:" &&
+            BuildWinFspSessionDriveMountPoint(L"D:\\apfs-mount") == L"D:\\apfs-mount",
+            "Session-drive formatter should target bare drive letters only"))
+    {
+        return false;
+    }
+
+    std::vector<std::wstring> attempts;
+    std::wstring used;
+    const auto explicit_status = SetWinFspMountPointWithSessionFallback(
+        nullptr,
+        parsed,
+        true,
+        [&](FSP_FILE_SYSTEM*, PWSTR point) -> NTSTATUS
+        {
+            attempts.emplace_back(point ? point : L"");
+            return STATUS_SUCCESS;
+        },
+        &used);
+    if (!Require(explicit_status == STATUS_SUCCESS &&
+            attempts == std::vector<std::wstring>{L"M:"} &&
+            used == L"M:",
+            "Explicit --session-drive should mount M: directly without Mount Manager syntax"))
+    {
+        return false;
+    }
+
+    Arguments auto_args = parsed;
+    auto_args.session_drive = false;
+    SetEnvironmentVariableW(L"APFSACCESS_SESSION_DRIVE", L"1");
+    attempts.clear();
+    const auto env_status = SetWinFspMountPointWithSessionFallback(
+        nullptr,
+        auto_args,
+        true,
+        [&](FSP_FILE_SYSTEM*, PWSTR point) -> NTSTATUS
+        {
+            attempts.emplace_back(point ? point : L"");
+            return STATUS_SUCCESS;
+        },
+        &used);
+    SetEnvironmentVariableW(L"APFSACCESS_SESSION_DRIVE", nullptr);
+    if (!Require(env_status == STATUS_SUCCESS &&
+            attempts == std::vector<std::wstring>{L"M:"} &&
+            used == L"M:",
+            "APFSACCESS_SESSION_DRIVE=1 should mount M: directly"))
+    {
+        return false;
+    }
+
+    attempts.clear();
+    const auto fallback_status = SetWinFspMountPointWithSessionFallback(
+        nullptr,
+        auto_args,
+        false,
+        [&](FSP_FILE_SYSTEM*, PWSTR point) -> NTSTATUS
+        {
+            attempts.emplace_back(point ? point : L"");
+            return attempts.size() == 1 ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
+        },
+        &used);
+    if (!Require(fallback_status == STATUS_SUCCESS &&
+            attempts == (std::vector<std::wstring>{L"\\\\.\\M:", L"M:"}) &&
+            used == L"M:",
+            "Unelevated drive mount should fall back from \\\\.\\M: to session M: on STATUS_ACCESS_DENIED"))
+    {
+        return false;
+    }
+
+    attempts.clear();
+    const auto elevated_denied = SetWinFspMountPointWithSessionFallback(
+        nullptr,
+        auto_args,
+        true,
+        [&](FSP_FILE_SYSTEM*, PWSTR point) -> NTSTATUS
+        {
+            attempts.emplace_back(point ? point : L"");
+            return STATUS_ACCESS_DENIED;
+        },
+        &used);
+    if (!Require(elevated_denied == STATUS_ACCESS_DENIED &&
+            attempts == std::vector<std::wstring>{L"\\\\.\\M:"},
+            "Elevated global drive mount must fail closed instead of downgrading to a session drive"))
+    {
+        return false;
+    }
+
+    Arguments dir_args = auto_args;
+    dir_args.mount = L"D:\\apfs-mount";
+    attempts.clear();
+    const auto dir_denied = SetWinFspMountPointWithSessionFallback(
+        nullptr,
+        dir_args,
+        false,
+        [&](FSP_FILE_SYSTEM*, PWSTR point) -> NTSTATUS
+        {
+            attempts.emplace_back(point ? point : L"");
+            return STATUS_ACCESS_DENIED;
+        },
+        &used);
+    return Require(dir_denied == STATUS_ACCESS_DENIED &&
+        attempts == std::vector<std::wstring>{L"D:\\apfs-mount"},
+        "Directory mount points must not retry on STATUS_ACCESS_DENIED");
+}
+
 bool TestVolumeParamsUseExplorerFriendlyCleanupFlags()
 {
     MountContext context{};
@@ -48061,6 +48808,8 @@ bool RunSelectedTest(const std::string& name)
     }
     if (name == "windows-security-create-recovery")
         return TestPersistentWindowsSecurity(false, true) && TestPersistentWindowsSecurity(true, true);
+    if (name == "cross-pc-foreign-sid-and-recycle-labels")
+        return TestCrossPcForeignSidSecurityAndRecycleBinLabels();
     if (name == "native-security-snapshot-lifetime" || name == "manifest-security-snapshot-lifetime")
     {
         const bool manifest = name == "manifest-security-snapshot-lifetime";
@@ -48378,6 +49127,14 @@ bool RunSelectedTest(const std::string& name)
     if (name == "build-winfsp-mount-point-directory-path")
     {
         return TestBuildWinFspMountPointUsesGlobalDriveForExplorer();
+    }
+    if (name == "session-drive-mount")
+    {
+        return TestSessionDriveOptionAndUnelevatedFallback();
+    }
+    if (name == "direct-regular-create-security-defer")
+    {
+        return TestRegularFileCreateDefersSecurityAndSkipsNoopCommit();
     }
     if (name == "volume-info-capacity")
     {
@@ -48985,9 +49742,14 @@ return TestCallbackStatusRateLimitSkipsDirtySnapshot();
     {
         return TestDeleteOnCloseDirectoryDefersUntilChildrenDrain();
     }
-    if (name == "delete-access-open-completes-recently-drained-directory-delete")
+    if (name == "audit-delete-disposition" || name == "delete-access-open-does-not-delete-recently-drained-directory")
     {
-        return TestDeleteAccessOpenCompletesRecentlyDrainedDirectoryDelete();
+        return TestDeleteAccessOpenDoesNotDeleteRecentlyDrainedDirectory() &&
+            TestDirectoryCleanupFilenameWithoutDeleteFlagKeepsDirectory() &&
+            TestSetBasicInfoPreservesOpenRecentlyDrainedDirectory() &&
+            TestSetBasicInfoDoesNotDeleteDirectoryOpenedAfterChildDelete() &&
+            TestCloseWithoutDeleteLatchPreservesNode() &&
+            TestDirectoryDeleteStaysSynchronousAndRestoresSubtreeOnFailure();
     }
     if (name == "set-delete-toggle-reuses-normalized-path")
     {
@@ -49714,7 +50476,7 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestDirectoryCleanupDeleteDispositionWorksAfterMetadataOnlyOpen())TRACE", [&]() { return TestDirectoryCleanupDeleteDispositionWorksAfterMetadataOnlyOpen(); });
     ok &= trace_case(R"TRACE(TestDirectoryCleanupFilenameWithoutDeleteFlagKeepsDirectory())TRACE", [&]() { return TestDirectoryCleanupFilenameWithoutDeleteFlagKeepsDirectory(); });
     ok &= trace_case(R"TRACE(TestDeleteOnCloseDirectoryDefersUntilChildrenDrain())TRACE", [&]() { return TestDeleteOnCloseDirectoryDefersUntilChildrenDrain(); });
-    ok &= trace_case(R"TRACE(TestDeleteAccessOpenCompletesRecentlyDrainedDirectoryDelete())TRACE", [&]() { return TestDeleteAccessOpenCompletesRecentlyDrainedDirectoryDelete(); });
+    ok &= trace_case(R"TRACE(TestDeleteAccessOpenDoesNotDeleteRecentlyDrainedDirectory())TRACE", [&]() { return TestDeleteAccessOpenDoesNotDeleteRecentlyDrainedDirectory(); });
     ok &= trace_case(R"TRACE(TestSetBasicInfoPreservesOpenRecentlyDrainedDirectory())TRACE", [&]() { return TestSetBasicInfoPreservesOpenRecentlyDrainedDirectory(); });
     ok &= trace_case(R"TRACE(TestSetBasicInfoDoesNotDeleteDirectoryOpenedAfterChildDelete())TRACE", [&]() { return TestSetBasicInfoDoesNotDeleteDirectoryOpenedAfterChildDelete(); });
     ok &= trace_case(R"TRACE(TestRecursiveCallerCanDeleteDrainedDirectoryAfterMetadataTouch())TRACE", [&]() { return TestRecursiveCallerCanDeleteDrainedDirectoryAfterMetadataTouch(); });
@@ -49901,6 +50663,7 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestPersistentWindowsSecurity(true, false, 0, true))TRACE", [&]() { return TestPersistentWindowsSecurity(true, false, 0, true); });
     ok &= trace_case(R"TRACE(TestPersistentWindowsSecurity(false, true))TRACE", [&]() { return TestPersistentWindowsSecurity(false, true); });
     ok &= trace_case(R"TRACE(TestPersistentWindowsSecurity(true, true))TRACE", [&]() { return TestPersistentWindowsSecurity(true, true); });
+    ok &= trace_case(R"TRACE(TestCrossPcForeignSidSecurityAndRecycleBinLabels())TRACE", [&]() { return TestCrossPcForeignSidSecurityAndRecycleBinLabels(); });
     ok &= trace_case(R"TRACE(TestIndependentWindowsTimestamps(true))TRACE", [&]() { return TestIndependentWindowsTimestamps(true); });
     ok &= trace_case(R"TRACE(TestNativeOverwritePreservesAliasIdentity(false, true, false, false, false, false, true))TRACE", [&]() { return TestNativeOverwritePreservesAliasIdentity(false, true, false, false, false, false, true); });
     ok &= trace_case(R"TRACE(TestNativeOverwritePreservesAliasIdentity(false, false, false, false, false, false, false, true))TRACE", [&]() { return TestNativeOverwritePreservesAliasIdentity(false, false, false, false, false, false, false, true); });
@@ -50060,6 +50823,8 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestParseArgsPreservesDirectoryMountPath())TRACE", [&]() { return TestParseArgsPreservesDirectoryMountPath(); });
     ok &= trace_case(R"TRACE(TestRecoveryRootOverrideSurvivesTempChange())TRACE", [&]() { return TestRecoveryRootOverrideSurvivesTempChange(); });
     ok &= trace_case(R"TRACE(TestBuildWinFspMountPointUsesGlobalDriveForExplorer())TRACE", [&]() { return TestBuildWinFspMountPointUsesGlobalDriveForExplorer(); });
+    ok &= trace_case(R"TRACE(TestSessionDriveOptionAndUnelevatedFallback())TRACE", [&]() { return TestSessionDriveOptionAndUnelevatedFallback(); });
+    ok &= trace_case(R"TRACE(TestRegularFileCreateDefersSecurityAndSkipsNoopCommit())TRACE", [&]() { return TestRegularFileCreateDefersSecurityAndSkipsNoopCommit(); });
     ok &= trace_case(R"TRACE(TestShellDriveNotificationsDoNotWaitForExplorer())TRACE", [&]() { return TestShellDriveNotificationsDoNotWaitForExplorer(); });
     ok &= trace_case(R"TRACE(TestRootDirectoryDeferredAccessTimes())TRACE", [&]() { return TestRootDirectoryDeferredAccessTimes(); });
     ok &= trace_case(R"TRACE(TestOrdinaryDirectoryDeferredAccessTimes())TRACE", [&]() { return TestOrdinaryDirectoryDeferredAccessTimes(); });
