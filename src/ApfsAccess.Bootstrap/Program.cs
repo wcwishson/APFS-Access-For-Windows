@@ -749,34 +749,51 @@ internal static class Program
         return null;
     }
 
-    private static string ExtractPayload(byte[] payloadBytes)
+    internal static string ExtractPayload(byte[] payloadBytes)
     {
         var payloadHash = ComputeSha256(payloadBytes)[..16];
+        var expectedManifest = PayloadManifest.ReadFromPayloadZip(payloadBytes);
         Exception? lastError = null;
+        string? failedRoot = null;
         foreach (var rootPath in ResolvePortableRootCandidates())
         {
             try
             {
-                var existingPayload = TryFindExistingPayloadDirectory(rootPath, payloadHash);
+                var existingPayload = TryFindExistingPayloadDirectory(rootPath, payloadHash, expectedManifest);
                 if (!string.IsNullOrWhiteSpace(existingPayload))
                 {
                     return existingPayload;
                 }
 
-                return ExtractPayloadToRoot(payloadBytes, payloadHash, rootPath);
+                return ExtractPayloadToRoot(payloadBytes, payloadHash, expectedManifest, rootPath);
             }
             catch (Exception ex) when (IsRecoverableExtractionError(ex))
             {
                 lastError = ex;
+                failedRoot = rootPath;
             }
         }
 
-        throw new InvalidOperationException("APFS Access could not prepare its portable app files.", lastError);
+        throw new InvalidOperationException(
+            FormatExtractionFailureMessage(failedRoot, lastError),
+            lastError);
     }
 
-    private static string ExtractPayloadToRoot(byte[] payloadBytes, string payloadHash, string rootPath)
+    internal static string ExtractPayloadToRoot(byte[] payloadBytes, string payloadHash, string rootPath)
+    {
+        var expectedManifest = PayloadManifest.ReadFromPayloadZip(payloadBytes);
+        return ExtractPayloadToRoot(payloadBytes, payloadHash, expectedManifest, rootPath);
+    }
+
+    internal static string ExtractPayloadToRoot(
+        byte[] payloadBytes,
+        string payloadHash,
+        PayloadManifest expectedManifest,
+        string rootPath,
+        int lockRetryTimeoutMs = 2000)
     {
         Directory.CreateDirectory(rootPath);
+        CleanupStaleDirectoriesBestEffort(rootPath);
 
         var targetPath = Path.Combine(rootPath, $"payload-{payloadHash}");
         var stagingPath = Path.Combine(rootPath, $"staging-{Guid.NewGuid():N}");
@@ -784,16 +801,58 @@ internal static class Program
 
         try
         {
-            using var memory = new MemoryStream(payloadBytes);
-            using var archive = new ZipArchive(memory, ZipArchiveMode.Read, leaveOpen: false);
-            archive.ExtractToDirectory(stagingPath, overwriteFiles: true);
-            File.WriteAllText(Path.Combine(stagingPath, ".payload.sha256"), payloadHash, Encoding.UTF8);
+            using (var memory = new MemoryStream(payloadBytes, writable: false))
+            using (var archive = new ZipArchive(memory, ZipArchiveMode.Read, leaveOpen: false))
+            {
+                PayloadManifest.ExtractZipSafely(archive, stagingPath);
+            }
 
-            var finalPath = Directory.Exists(targetPath)
-                ? Path.Combine(rootPath, $"payload-{payloadHash}-{Guid.NewGuid():N}")
-                : targetPath;
-            MovePortablePayload(stagingPath, finalPath);
-            return finalPath;
+            File.WriteAllText(
+                Path.Combine(stagingPath, PayloadManifest.MarkerFileName),
+                payloadHash,
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            if (!PayloadManifest.TryValidateDirectory(
+                    stagingPath,
+                    payloadHash,
+                    expectedManifest,
+                    out var stagingValidationError))
+            {
+                throw new InvalidDataException(
+                    $"Extracted portable payload failed integrity verification: {stagingValidationError}");
+            }
+
+            if (!Directory.Exists(targetPath))
+            {
+                MovePortablePayload(stagingPath, targetPath, lockRetryTimeoutMs);
+                return targetPath;
+            }
+
+            var quarantinePath = Path.Combine(rootPath, $"stale-{Guid.NewGuid():N}");
+            if (TryMovePortablePayload(targetPath, quarantinePath, lockRetryTimeoutMs, out var quarantineError))
+            {
+                try
+                {
+                    MovePortablePayload(stagingPath, targetPath, lockRetryTimeoutMs);
+                }
+                catch
+                {
+                    TryMovePortablePayload(quarantinePath, targetPath, 500, out _);
+                    throw;
+                }
+
+                DeleteDirectoryBestEffort(quarantinePath);
+                return targetPath;
+            }
+
+            if (!IsInUseError(quarantineError!))
+            {
+                throw quarantineError!;
+            }
+
+            var fallbackPath = Path.Combine(rootPath, $"payload-{payloadHash}-{Guid.NewGuid():N}");
+            MovePortablePayload(stagingPath, fallbackPath, lockRetryTimeoutMs);
+            return fallbackPath;
         }
         finally
         {
@@ -801,43 +860,71 @@ internal static class Program
         }
     }
 
-    private static void MovePortablePayload(string stagingPath, string finalPath)
+    private static void MovePortablePayload(string stagingPath, string finalPath, int retryTimeoutMs = 2000)
     {
-        // Fresh executable scans can briefly hold files without delete sharing.
-        var deadline = Environment.TickCount64 + 2000;
+        if (!TryMovePortablePayload(stagingPath, finalPath, retryTimeoutMs, out var error))
+        {
+            throw error!;
+        }
+    }
+
+    private static bool TryMovePortablePayload(
+        string sourcePath,
+        string destinationPath,
+        int retryTimeoutMs,
+        out Exception? error)
+    {
+        // Fresh executable scans or running processes can briefly hold files without delete sharing.
+        var deadline = Environment.TickCount64 + Math.Max(0, retryTimeoutMs);
         while (true)
         {
             try
             {
-                Directory.Move(stagingPath, finalPath);
-                return;
+                Directory.Move(sourcePath, destinationPath);
+                error = null;
+                return true;
             }
-            catch (IOException ex) when (
-                (ex.HResult & 0xffff) is 5 or 32 or 33 && Environment.TickCount64 < deadline)
+            catch (Exception ex) when (IsInUseError(ex) && Environment.TickCount64 < deadline)
             {
                 Thread.Sleep(50);
             }
-            catch (UnauthorizedAccessException) when (Environment.TickCount64 < deadline)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                Thread.Sleep(50);
+                error = ex;
+                return false;
             }
         }
     }
 
-    private static string? TryFindExistingPayloadDirectory(string rootPath, string payloadHash)
+    internal static string? TryFindExistingPayloadDirectory(string rootPath, string payloadHash)
+        => TryFindExistingPayloadDirectory(rootPath, payloadHash, expectedManifest: null);
+
+    internal static string? TryFindExistingPayloadDirectory(
+        string rootPath,
+        string payloadHash,
+        PayloadManifest? expectedManifest)
     {
         if (!Directory.Exists(rootPath))
         {
             return null;
         }
 
-        foreach (var candidate in Directory.EnumerateDirectories(rootPath, $"payload-{payloadHash}*"))
+        var canonicalName = $"payload-{payloadHash}";
+        var candidates = Directory.EnumerateDirectories(rootPath, $"payload-{payloadHash}*")
+            .OrderBy(path => string.Equals(Path.GetFileName(path), canonicalName, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ThenByDescending(Directory.GetLastWriteTimeUtc)
+            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var candidate in candidates)
         {
-            var markerPath = Path.Combine(candidate, ".payload.sha256");
-            var trayPath = Path.Combine(candidate, "ApfsAccess.Tray.exe");
-            if (File.Exists(markerPath) &&
-                File.Exists(trayPath) &&
-                string.Equals(File.ReadAllText(markerPath).Trim(), payloadHash, StringComparison.OrdinalIgnoreCase))
+            var dirName = Path.GetFileName(candidate);
+            if (!string.Equals(dirName, canonicalName, StringComparison.OrdinalIgnoreCase) &&
+                !dirName.StartsWith(canonicalName + "-", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (PayloadManifest.TryValidateDirectory(candidate, payloadHash, expectedManifest, out _))
             {
                 return candidate;
             }
@@ -848,6 +935,13 @@ internal static class Program
 
     private static IEnumerable<string> ResolvePortableRootCandidates()
     {
+        var overrideRoot = Environment.GetEnvironmentVariable("APFSACCESS_PORTABLE_ROOT");
+        if (!string.IsNullOrWhiteSpace(overrideRoot))
+        {
+            yield return Path.GetFullPath(overrideRoot);
+            yield break;
+        }
+
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var candidate in new[]
         {
@@ -881,7 +975,50 @@ internal static class Program
     }
 
     private static bool IsRecoverableExtractionError(Exception ex)
-        => ex is IOException or UnauthorizedAccessException or InvalidDataException;
+        => ex is IOException or UnauthorizedAccessException;
+
+    internal static bool IsInUseError(Exception ex)
+        => ex is UnauthorizedAccessException ||
+           (ex is IOException io && (io.HResult & 0xffff) is 5 or 32 or 33);
+
+    internal static string FormatExtractionFailureMessage(string? failedRoot, Exception? lastError)
+    {
+        if (lastError is not null && IsInUseError(lastError))
+        {
+            var locationDetail = string.IsNullOrWhiteSpace(failedRoot)
+                ? string.Empty
+                : $" in '{failedRoot}'";
+            return $"APFS Access could not prepare or update its portable app files{locationDetail} because one or more files are currently in use. Close APFS Access (including any background tray or service processes) and try again.";
+        }
+
+        return lastError is null
+            ? "APFS Access could not prepare its portable app files."
+            : $"APFS Access could not prepare its portable app files: {lastError.Message}";
+    }
+
+    private static void CleanupStaleDirectoriesBestEffort(string rootPath)
+    {
+        try
+        {
+            foreach (var staleDir in Directory.EnumerateDirectories(rootPath, "stale-*"))
+            {
+                DeleteDirectoryBestEffort(staleDir);
+            }
+
+            var abandonedCutoffUtc = DateTime.UtcNow.AddMinutes(-15);
+            foreach (var stagingDir in Directory.EnumerateDirectories(rootPath, "staging-*"))
+            {
+                if (Directory.GetCreationTimeUtc(stagingDir) <= abandonedCutoffUtc)
+                {
+                    DeleteDirectoryBestEffort(stagingDir);
+                }
+            }
+        }
+        catch
+        {
+            // Best effort cleanup only.
+        }
+    }
 
     private static void DeleteDirectoryBestEffort(string path)
     {

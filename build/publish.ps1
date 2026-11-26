@@ -3,12 +3,46 @@ param(
     [string]$Runtime = "win-x64",
     [bool]$SelfContained = $false,
     [string]$SMBLibrarySourceRoot = $env:SMBLibrarySourceRoot,
-    [switch]$SkipNativeRebuild = $false
+    [switch]$SkipNativeRebuild = $false,
+    [string]$OutputRoot = "",
+    [string]$NativeOutDir = "",
+    [switch]$SkipRootLauncherCopy = $false,
+    [string]$DotNetExe = "",
+    [switch]$DisableBuildServers = $false
 )
 
 $ErrorActionPreference = "Stop"
+function Resolve-DotNetExecutable {
+    param([string]$RequestedPath)
+    if (-not [string]::IsNullOrWhiteSpace($RequestedPath)) {
+        return $RequestedPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:DOTNET_ROOT)) {
+        $rooted = Join-Path $env:DOTNET_ROOT "dotnet.exe"
+        if (Test-Path -LiteralPath $rooted -PathType Leaf) {
+            return $rooted
+        }
+    }
+    $pathCmd = Get-Command dotnet -ErrorAction SilentlyContinue
+    if ($null -ne $pathCmd) {
+        $sdks = & $pathCmd.Source --list-sdks 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($sdks -join ""))) {
+            return $pathCmd.Source
+        }
+    }
+    if (Test-Path -LiteralPath "D:\dotnet\dotnet.exe" -PathType Leaf) {
+        return "D:\dotnet\dotnet.exe"
+    }
+    return "dotnet"
+}
+
+$resolvedDotNetExe = Resolve-DotNetExecutable -RequestedPath $DotNetExe
 function Invoke-DotNet {
-    & dotnet @args "-p:SMBLibrarySourceRoot=$SMBLibrarySourceRoot" "-p:DebugType=None" "-p:DebugSymbols=false"
+    $extraArgs = @("-p:SMBLibrarySourceRoot=$SMBLibrarySourceRoot", "-p:DebugType=None", "-p:DebugSymbols=false")
+    if ($DisableBuildServers) {
+        $extraArgs += "--disable-build-servers"
+    }
+    & $resolvedDotNetExe @args @extraArgs
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet $($args -join ' ') failed with exit code $LASTEXITCODE."
     }
@@ -28,14 +62,29 @@ if ($Runtime -ne 'win-x64') {
     throw 'The normal native package supports win-x64 only.'
 }
 
+$resolvedOutputRoot = if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
+    Join-Path $repoRoot "artifacts"
+} else {
+    [System.IO.Path]::GetFullPath($OutputRoot)
+}
+$allowedClearBase = if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $repoRoot } else { $resolvedOutputRoot }
+if (-not (Test-Path -LiteralPath $resolvedOutputRoot)) {
+    New-Item -ItemType Directory -Force -Path $resolvedOutputRoot | Out-Null
+}
+
 function Assert-WorkspaceOutputPath {
-    param([string]$Path)
+    param(
+        [string]$Path,
+        [string]$BaseDirectory = $allowedClearBase
+    )
     $fullPath = [System.IO.Path]::GetFullPath($Path)
-    if (-not $fullPath.StartsWith($repoRoot + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Refusing to clear output outside the workspace: $fullPath"
+    $normalizedBase = [System.IO.Path]::GetFullPath($BaseDirectory).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    if (-not $fullPath.Equals($normalizedBase, [StringComparison]::OrdinalIgnoreCase) -and
+        -not $fullPath.StartsWith($normalizedBase + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clear output outside the allowed output root ($normalizedBase): $fullPath"
     }
     $entry = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
-    while ($null -ne $entry -and $entry.FullName -ne $repoRoot) {
+    while ($null -ne $entry -and -not $entry.FullName.Equals($normalizedBase, [StringComparison]::OrdinalIgnoreCase)) {
         if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
             throw "Refusing to clear linked output: $($entry.FullName)"
         }
@@ -43,18 +92,23 @@ function Assert-WorkspaceOutputPath {
     }
 }
 
-$serviceOut = Join-Path $repoRoot "artifacts/publish/service"
-$trayOut = Join-Path $repoRoot "artifacts/publish/tray"
-$probeOut = Join-Path $repoRoot "artifacts/publish/native-probe"
-$cliOut = Join-Path $repoRoot "artifacts/publish/cli"
-$updaterOut = Join-Path $repoRoot "artifacts/publish/updater"
-$probeDebugSmokeOut = Join-Path $repoRoot "artifacts/publish/native-probe-debug-smoke"
-$bundleOut = Join-Path $repoRoot "artifacts/publish/click-run"
-$portableOut = Join-Path $repoRoot "artifacts/publish/portable"
+$publishOutputRoot = Join-Path $resolvedOutputRoot "publish"
+$serviceOut = Join-Path $publishOutputRoot "service"
+$trayOut = Join-Path $publishOutputRoot "tray"
+$probeOut = Join-Path $publishOutputRoot "native-probe"
+$cliOut = Join-Path $publishOutputRoot "cli"
+$updaterOut = Join-Path $publishOutputRoot "updater"
+$probeDebugSmokeOut = Join-Path $publishOutputRoot "native-probe-debug-smoke"
+$bundleOut = Join-Path $publishOutputRoot "click-run"
+$portableOut = Join-Path $publishOutputRoot "portable"
 $portableExeName = "APFS Access.exe"
 $legacyPortableExeNames = @("APFSAccess_Portable.exe", "APFSAccess.Portable.exe")
-$portablePayloadZip = Join-Path $repoRoot "artifacts/publish/click-run-payload.zip"
-$nativeOut = Join-Path $repoRoot "artifacts/native/$Configuration"
+$portablePayloadZip = Join-Path $publishOutputRoot "click-run-payload.zip"
+$nativeOut = if ([string]::IsNullOrWhiteSpace($NativeOutDir)) {
+    Join-Path $resolvedOutputRoot "native/$Configuration"
+} else {
+    [System.IO.Path]::GetFullPath($NativeOutDir)
+}
 $nativeHostExe = Join-Path $nativeOut "ApfsAccess.FsHost.exe"
 $nativeObserverExe = Join-Path $nativeOut "ApfsObserver.exe"
 $bundleSelfContained = $true
@@ -76,15 +130,13 @@ if (Test-Path -LiteralPath $probeDebugSmokeOut) {
     Assert-WorkspaceOutputPath $probeDebugSmokeOut
     Remove-Item -LiteralPath $probeDebugSmokeOut -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $serviceOut, $trayOut, $probeOut, $cliOut, $bundleOut, $portableOut | Out-Null
+New-Item -ItemType Directory -Force -Path $serviceOut, $trayOut, $probeOut, $cliOut, $updaterOut, $bundleOut, $portableOut | Out-Null
 
 Write-Host "[publish] generating tray icons..."
 pwsh -NoProfile -File (Join-Path $repoRoot "scripts/create_tray_icons.ps1")
 if ($LASTEXITCODE -ne 0) {
     throw "Tray icon generation failed with exit code $LASTEXITCODE."
 }
-
-Assert-WorkspaceOutputPath $nativeOut
 
 $requiredNativeToolNames = @(
     "ApfsVolumeRepairTool.exe", "VolumeRenameImage.exe", "SnapshotImage.exe",
@@ -100,9 +152,10 @@ $hasVs = (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\18") -or
          (Test-Path "C:\Program Files (x86)\Microsoft Visual Studio\2022") -or
          (Test-Path "C:\Program Files\Microsoft Visual Studio\2022")
 
-$shouldRebuildNative = -not $SkipNativeRebuild -and ($hasVs -or -not (Test-Path -LiteralPath $nativeHostExe))
+$shouldRebuildNative = [string]::IsNullOrWhiteSpace($NativeOutDir) -and -not $SkipNativeRebuild -and ($hasVs -or -not (Test-Path -LiteralPath $nativeHostExe))
 
 if ($shouldRebuildNative) {
+    Assert-WorkspaceOutputPath $nativeOut
     if (Test-Path -LiteralPath $nativeHostExe) {
         Remove-Item -LiteralPath $nativeHostExe -Force
     }
@@ -125,6 +178,7 @@ if ($shouldRebuildNative) {
     pwsh -NoProfile -File (Join-Path $repoRoot "scripts/build_native_host.ps1") `
         -Configuration $Configuration `
         -BuildDir (Join-Path $nativeBuildRoot "publish_host_vs/$Configuration") `
+        -OutputDir $nativeOut `
         -Generator $nativeGenerator
     if ($LASTEXITCODE -ne 0) {
         throw "Native build failed with exit code $LASTEXITCODE. Refusing to reuse old native files."
@@ -266,7 +320,7 @@ if /I not "%APFSACCESS_VISIBLE_CONSOLE%"=="1" if /I not "%APFSACCESS_LAUNCHED_MI
   exit /b
 )
 cd /d "%~dp0"
-start "" /min "ApfsAccess.Tray.exe"
+start "" "ApfsAccess.Tray.exe"
 '@ | Set-Content -Path (Join-Path $bundleOut "Run_APFS_Access.bat") -Encoding ascii
  
 @'
@@ -298,12 +352,63 @@ Command-line control
 - Exit code 0 means success; 2 invalid arguments; 3 service unavailable; 4 timeout; 5 operation failure; 6 elevation required.
 '@ | Set-Content -Path (Join-Path $bundleOut "README_RUN.txt") -Encoding utf8
 
+function Write-PayloadManifest {
+    param(
+        [Parameter(Mandatory)][string]$RootDirectory,
+        [Parameter(Mandatory)][string]$DestinationPath,
+        [Parameter(Mandatory)][string]$Configuration,
+        [Parameter(Mandatory)][string]$Runtime
+    )
+    $fullRoot = [System.IO.Path]::GetFullPath($RootDirectory).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $excludedNames = @(".payload-manifest.json", ".payload.sha256")
+    $excludedRootSegments = @(".apfsaccess-portable", "runtime", "logs", "temp", "pilot-feedback", "rw-journal")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $entries = [System.Collections.Generic.List[object]]::new()
+        $files = Get-ChildItem -LiteralPath $fullRoot -Recurse -File -Force | Sort-Object FullName
+        foreach ($file in $files) {
+            $relative = [System.IO.Path]::GetRelativePath($fullRoot, $file.FullName).Replace('\', '/')
+            $topSegment = ($relative -split '/')[0]
+            if (($excludedNames -contains $relative) -or ($excludedRootSegments -contains $topSegment)) {
+                continue
+            }
+            $stream = [System.IO.File]::OpenRead($file.FullName)
+            try {
+                $hashHex = [Convert]::ToHexString($sha.ComputeHash($stream))
+            } finally {
+                $stream.Dispose()
+            }
+            $entries.Add([ordered]@{
+                relativePath = $relative
+                length = [int64]$file.Length
+                sha256 = $hashHex
+            })
+        }
+        $sortedEntries = @($entries | Sort-Object -Property { $_.relativePath })
+        $manifest = [ordered]@{
+            schemaVersion = 1
+            format = "apfs-access-payload-manifest"
+            generatedUtc = [DateTime]::UtcNow.ToString("o")
+            algorithm = "SHA256"
+            configuration = $Configuration
+            runtime = $Runtime
+            fileCount = $sortedEntries.Count
+            files = $sortedEntries
+        }
+        $json = $manifest | ConvertTo-Json -Depth 6
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::WriteAllText($DestinationPath, $json + "`n", $utf8NoBom)
+    } finally {
+        $sha.Dispose()
+    }
+}
+
 if (Test-Path -LiteralPath $portablePayloadZip) {
     Remove-Item -LiteralPath $portablePayloadZip -Force
 }
 
-Write-Host "[publish] creating portable payload zip..."
-$portablePayloadStaging = Join-Path $repoRoot "artifacts/publish/click-run-portable-payload"
+Write-Host "[publish] creating portable payload manifest and zip..."
+$portablePayloadStaging = Join-Path $publishOutputRoot "click-run-portable-payload"
 if (Test-Path -LiteralPath $portablePayloadStaging) {
     Assert-WorkspaceOutputPath $portablePayloadStaging
     Remove-Item -LiteralPath $portablePayloadStaging -Recurse -Force
@@ -313,14 +418,33 @@ $portablePayloadExcludes = @(
     "pilot-feedback",
     "logs",
     "temp",
-    "rw-journal"
+    "rw-journal",
+    "runtime",
+    ".apfsaccess-portable",
+    ".payload.sha256",
+    ".payload-manifest.json"
 )
 Get-ChildItem -LiteralPath $bundleOut -Force |
     Where-Object { $portablePayloadExcludes -notcontains $_.Name } |
     ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $portablePayloadStaging -Recurse -Force
     }
-Compress-Archive -Path (Join-Path $portablePayloadStaging "*") -DestinationPath $portablePayloadZip -Force
+Get-ChildItem -LiteralPath $portablePayloadStaging -Include "*.pdb", "appsettings.Development.json", "*.runtimeconfig.dev.json" -File -Recurse -Force |
+    Remove-Item -Force
+
+$stagedManifestPath = Join-Path $portablePayloadStaging ".payload-manifest.json"
+Write-PayloadManifest -RootDirectory $portablePayloadStaging -DestinationPath $stagedManifestPath -Configuration $Configuration -Runtime $Runtime
+Copy-Item -LiteralPath $stagedManifestPath -Destination (Join-Path $bundleOut ".payload-manifest.json") -Force
+Copy-Item -LiteralPath $stagedManifestPath -Destination (Join-Path $portableOut ".payload-manifest.json") -Force
+Copy-Item -LiteralPath $stagedManifestPath -Destination (Join-Path $publishOutputRoot ".payload-manifest.json") -Force
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $portablePayloadStaging,
+    $portablePayloadZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
 Remove-Item -LiteralPath $portablePayloadStaging -Recurse -Force
 
 Write-Host "[publish] publishing portable single-file launcher..."
@@ -338,7 +462,7 @@ $bootstrapCacheDirs = @(
 )
 foreach ($cacheDir in $bootstrapCacheDirs) {
     if (Test-Path -LiteralPath $cacheDir) {
-        Assert-WorkspaceOutputPath $cacheDir
+        Assert-WorkspaceOutputPath -Path $cacheDir -BaseDirectory $repoRoot
         Remove-Item -LiteralPath $cacheDir -Recurse -Force
     }
 }
@@ -355,14 +479,16 @@ Invoke-DotNet publish .\src\ApfsAccess.Bootstrap\ApfsAccess.Bootstrap.csproj `
 
 $portableExe = Join-Path $portableOut $portableExeName
 if (Test-Path -LiteralPath $portableExe) {
-    foreach ($legacyPortableExeName in $legacyPortableExeNames) {
-        $legacyRootPortableExe = Join-Path $repoRoot $legacyPortableExeName
-        if (Test-Path -LiteralPath $legacyRootPortableExe) {
-            Remove-Item -LiteralPath $legacyRootPortableExe -Force
+    if (-not $SkipRootLauncherCopy -and [string]::IsNullOrWhiteSpace($OutputRoot)) {
+        foreach ($legacyPortableExeName in $legacyPortableExeNames) {
+            $legacyRootPortableExe = Join-Path $repoRoot $legacyPortableExeName
+            if (Test-Path -LiteralPath $legacyRootPortableExe) {
+                Remove-Item -LiteralPath $legacyRootPortableExe -Force
+            }
         }
-    }
 
-    Copy-Item -LiteralPath $portableExe -Destination (Join-Path $repoRoot $portableExeName) -Force
+        Copy-Item -LiteralPath $portableExe -Destination (Join-Path $repoRoot $portableExeName) -Force
+    }
 } else {
     throw "Published portable launcher was not found at '$portableExe'."
 }

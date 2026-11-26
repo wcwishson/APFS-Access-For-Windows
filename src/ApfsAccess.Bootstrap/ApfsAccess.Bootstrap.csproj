@@ -12,4 +12,8 @@
   <ItemGroup Condition="Exists('$(PortablePayloadZip)')">
     <EmbeddedResource Include="$(PortablePayloadZip)" LogicalName="ApfsAccess.Bootstrap.Payload.click-run.zip" />
   </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ApfsAccess.Bootstrap.Tests" />
+  </ItemGroup>
 </Project>
