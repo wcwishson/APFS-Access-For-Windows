@@ -10,6 +10,7 @@ var caseSensitive = false;
 var enableMoveTrace = false;
 var useDirectoryMount = false;
 var singleVolume = false;
+var deferFreshFileCohort = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -51,6 +52,9 @@ for (var i = 0; i < args.Length; i++)
         case "--single-volume":
             singleVolume = true;
             break;
+        case "--defer-fresh-file-cohort":
+            deferFreshFileCohort = true;
+            break;
         default:
             throw new ArgumentException($"Unknown argument: {args[i]}");
     }
@@ -67,7 +71,8 @@ var report = await ConsumerShellMatrixRunner.ExecuteAsync(
         EnablePerfCounters: true,
         EnableMoveTrace: enableMoveTrace,
         UseDirectoryMount: useDirectoryMount,
-        SingleVolumeMode: singleVolume));
+        SingleVolumeMode: singleVolume,
+        DeferFreshFileCohort: deferFreshFileCohort));
 
 var json = ConsumerShellMatrixRunner.SerializeReport(report);
 if (!string.IsNullOrWhiteSpace(outputJson))

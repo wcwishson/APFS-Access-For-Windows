@@ -991,6 +991,7 @@ public static class ConsumerShellMatrixRunner
                 {
                     ExtractNestedPerfGroups(perf, map);
                 }
+                ExtractNestedPerfGroups(vol, map);
             }
         }
 
@@ -1099,29 +1100,16 @@ public static class ConsumerShellMatrixRunner
                     }
                 }
 
-                if (vol.TryGetProperty("performance", out var perf) && perf.ValueKind == JsonValueKind.Object)
+                static double ReadMs(JsonElement obj, string msName, string usName)
+                    => obj.TryGetProperty(msName, out var msEl) && msEl.ValueKind == JsonValueKind.Number
+                        ? msEl.GetDouble()
+                        : (obj.TryGetProperty(usName, out var usEl) && usEl.ValueKind == JsonValueKind.Number
+                            ? usEl.GetDouble() / 1000.0
+                            : 0);
+
+                void ExtractStagesAndOrigins(JsonElement container)
                 {
-                    static double ReadMs(JsonElement obj, string msName, string usName)
-                        => obj.TryGetProperty(msName, out var msEl) && msEl.ValueKind == JsonValueKind.Number
-                            ? msEl.GetDouble()
-                            : (obj.TryGetProperty(usName, out var usEl) && usEl.ValueKind == JsonValueKind.Number
-                                ? usEl.GetDouble() / 1000.0
-                                : 0);
-
-                    if (perf.TryGetProperty("callbacks", out var cbEl) && cbEl.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var prop in cbEl.EnumerateObject())
-                        {
-                            var c = prop.Value.TryGetProperty("count", out var ce) ? ce.GetUInt64() : 0;
-                            if (c == 0) continue;
-                            callbacks[prop.Name] = new CallbackStat(
-                                c,
-                                Math.Round(ReadMs(prop.Value, "totalMs", "totalUs"), 3),
-                                Math.Round(ReadMs(prop.Value, "maxMs", "maxUs"), 3));
-                        }
-                    }
-
-                    if (perf.TryGetProperty("stages", out var stEl) && stEl.ValueKind == JsonValueKind.Object)
+                    if (container.TryGetProperty("stages", out var stEl) && stEl.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var prop in stEl.EnumerateObject())
                         {
@@ -1134,7 +1122,7 @@ public static class ConsumerShellMatrixRunner
                         }
                     }
 
-                    if (perf.TryGetProperty("commitOrigins", out var coEl) && coEl.ValueKind == JsonValueKind.Object)
+                    if (container.TryGetProperty("commitOrigins", out var coEl) && coEl.ValueKind == JsonValueKind.Object)
                     {
                         foreach (var prop in coEl.EnumerateObject())
                         {
@@ -1149,6 +1137,41 @@ public static class ConsumerShellMatrixRunner
                         }
                     }
                 }
+
+                if (vol.TryGetProperty("performance", out var perf) && perf.ValueKind == JsonValueKind.Object)
+                {
+                    if (perf.TryGetProperty("callbacks", out var cbEl) && cbEl.ValueKind == JsonValueKind.Object)
+                    {
+                        foreach (var prop in cbEl.EnumerateObject())
+                        {
+                            var c = prop.Value.TryGetProperty("count", out var ce) ? ce.GetUInt64() : 0;
+                            if (c == 0) continue;
+                            callbacks[prop.Name] = new CallbackStat(
+                                c,
+                                Math.Round(ReadMs(prop.Value, "totalMs", "totalUs"), 3),
+                                Math.Round(ReadMs(prop.Value, "maxMs", "maxUs"), 3));
+                        }
+                    }
+                    else
+                    {
+                        // WriteContainerStatusFile writes flat callback entries directly inside volumes[0].performance.
+                        foreach (var prop in perf.EnumerateObject())
+                        {
+                            if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                            var c = prop.Value.TryGetProperty("count", out var ce) ? ce.GetUInt64() : 0;
+                            if (c == 0) continue;
+                            callbacks[prop.Name] = new CallbackStat(
+                                c,
+                                Math.Round(ReadMs(prop.Value, "totalMs", "totalUs"), 3),
+                                Math.Round(ReadMs(prop.Value, "maxMs", "maxUs"), 3));
+                        }
+                    }
+
+                    ExtractStagesAndOrigins(perf);
+                }
+
+                // WriteContainerStatusFile writes stages and commitOrigins as direct children of volumes[0].
+                ExtractStagesAndOrigins(vol);
             }
         }
 

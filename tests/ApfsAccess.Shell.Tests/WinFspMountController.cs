@@ -104,7 +104,8 @@ public sealed class WinFspMountController : IAsyncDisposable, IDisposable
         int StartupTimeoutMs = 30_000,
         char? PreferredDriveLetter = null,
         bool UseDirectoryMount = false,
-        bool SingleVolumeMode = false);
+        bool SingleVolumeMode = false,
+        bool DeferFreshFileCohort = false);
 
     public sealed record UnmountReport(
         bool CleanUnmount,
@@ -308,6 +309,10 @@ public sealed class WinFspMountController : IAsyncDisposable, IDisposable
             psi.Environment["APFSACCESS_RUNTIME_ROOT"] = runtimeDir;
             psi.Environment["APFSACCESS_PERF_COUNTERS"] = options.EnablePerfCounters ? "1" : "0";
             psi.Environment["APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE"] = "1";
+            if (options.DeferFreshFileCohort)
+            {
+                psi.Environment["APFSACCESS_DEFER_FRESH_FILE_COHORT"] = "1";
+            }
             if (options.EnableMoveTrace)
             {
                 psi.Environment["APFSACCESS_TRACE_MOVES"] = "1";
