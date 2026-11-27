@@ -2504,6 +2504,14 @@ struct MountContext
     NativeCommitOriginCounter perf_commit_origin_create_security;
     NativeCommitOriginCounter perf_commit_origin_set_security;
     NativeCommitOriginCounter perf_commit_origin_open;
+    NativeCommitOriginCounter perf_commit_origin_manifest_create;
+    NativeCommitOriginCounter perf_commit_origin_manifest_create_security;
+    NativeCommitOriginCounter perf_commit_origin_manifest_set_file_size;
+    NativeCommitOriginCounter perf_commit_origin_manifest_set_basic_info;
+    NativeCommitOriginCounter perf_commit_origin_manifest_delete;
+    NativeCommitOriginCounter perf_commit_origin_manifest_atime;
+    NativeCommitOriginCounter perf_commit_origin_manifest_write;
+    NativeCommitOriginCounter perf_commit_origin_manifest_rename;
     NativeCommitOriginCounter perf_commit_origin_other;
 #ifdef APFSACCESS_HAS_RW_ENGINE
     mutable std::mutex metadata_mutex;
@@ -6060,7 +6068,117 @@ NativeCommitOriginCounter& ResolveNativeCommitOriginCounter(MountContext& contex
     {
         return context.perf_commit_origin_open;
     }
+    if (origin && !_wcsicmp(origin, L"ManifestCreate"))
+    {
+        return context.perf_commit_origin_manifest_create;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestCreateSecurity"))
+    {
+        return context.perf_commit_origin_manifest_create_security;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestSetFileSize"))
+    {
+        return context.perf_commit_origin_manifest_set_file_size;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestSetBasicInfo"))
+    {
+        return context.perf_commit_origin_manifest_set_basic_info;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestDelete"))
+    {
+        return context.perf_commit_origin_manifest_delete;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestAtime"))
+    {
+        return context.perf_commit_origin_manifest_atime;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestWrite"))
+    {
+        return context.perf_commit_origin_manifest_write;
+    }
+    if (origin && !_wcsicmp(origin, L"ManifestRename"))
+    {
+        return context.perf_commit_origin_manifest_rename;
+    }
     return context.perf_commit_origin_other;
+}
+
+void AppendStagePerformanceCountersJson(std::ostringstream& buffer, const MountContext& context)
+{
+    AppendPerfCounterJson(buffer, "mutationCallbackLock", context.perf_mutation_callback_lock);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "mutationAdmissionWait", context.perf_mutation_admission_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "selectedNativeWriteTxMutexWait", context.perf_tx_mutex_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "selectedNativeWriteTxMutexHold", context.perf_tx_mutex_hold);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "selectedNativeWriteMetadataMutexWait", context.perf_metadata_mutex_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "selectedNativeCommitMutexWait", context.perf_commit_mutex_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "selectedNativeCommitMutexHold", context.perf_commit_mutex_hold);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "namespaceMutexWait", context.perf_namespace_mutex_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "namespaceMutexHold", context.perf_namespace_mutex_hold);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "metadataStage", context.perf_metadata_stage);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "metadataMutexHold", context.perf_metadata_mutex_hold);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "payloadSpoolAppend", context.perf_payload_spool_append);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "walAppend", context.perf_wal_append);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "acceptanceWait", context.perf_acceptance_wait);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "cleanupStage", context.perf_cleanup_stage);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "postCheckpointHydration", context.perf_post_checkpoint_hydration);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "recoveryMarker", context.perf_recovery_marker);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "preflightDirect", context.perf_preflight_direct);
+}
+
+void AppendCommitOriginCountersJson(std::ostringstream& buffer, const MountContext& context)
+{
+    AppendNativeCommitOriginCounterJson(buffer, "Close", context.perf_commit_origin_close);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "CloseDeferred", context.perf_commit_origin_close_deferred);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "Flush", context.perf_commit_origin_flush);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "Rename", context.perf_commit_origin_rename);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "Shutdown", context.perf_commit_origin_shutdown);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "DirtyLimit", context.perf_commit_origin_dirty_limit);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "CreateSecurity", context.perf_commit_origin_create_security);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "SetSecurity", context.perf_commit_origin_set_security);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "Open", context.perf_commit_origin_open);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestCreate", context.perf_commit_origin_manifest_create);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestCreateSecurity", context.perf_commit_origin_manifest_create_security);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestSetFileSize", context.perf_commit_origin_manifest_set_file_size);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestSetBasicInfo", context.perf_commit_origin_manifest_set_basic_info);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestDelete", context.perf_commit_origin_manifest_delete);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestAtime", context.perf_commit_origin_manifest_atime);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestWrite", context.perf_commit_origin_manifest_write);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "ManifestRename", context.perf_commit_origin_manifest_rename);
+    buffer << ",";
+    AppendNativeCommitOriginCounterJson(buffer, "Other", context.perf_commit_origin_other);
 }
 
 std::wstring ResolveWriteBackendStatus(const MountContext& context)
@@ -7770,61 +7888,9 @@ bool WriteHostStatusFileLocked(
             buffer << ",";
             AppendPerfCounterJson(buffer, "getStreamInfo", context.perf_get_stream_info);
             buffer << "},\"stages\":{";
-             AppendPerfCounterJson(buffer, "mutationCallbackLock", context.perf_mutation_callback_lock);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "mutationAdmissionWait", context.perf_mutation_admission_wait);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "selectedNativeWriteTxMutexWait", context.perf_tx_mutex_wait);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "selectedNativeWriteTxMutexHold", context.perf_tx_mutex_hold);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "selectedNativeWriteMetadataMutexWait", context.perf_metadata_mutex_wait);
-             buffer << ",";
-            AppendPerfCounterJson(buffer, "selectedNativeCommitMutexWait", context.perf_commit_mutex_wait);
-            buffer << ",";
-            AppendPerfCounterJson(buffer, "selectedNativeCommitMutexHold", context.perf_commit_mutex_hold);
-            buffer << ",";
-            AppendPerfCounterJson(buffer, "namespaceMutexWait", context.perf_namespace_mutex_wait);
-            buffer << ",";
-            AppendPerfCounterJson(buffer, "namespaceMutexHold", context.perf_namespace_mutex_hold);
-            buffer << ",";
-            AppendPerfCounterJson(buffer, "metadataStage", context.perf_metadata_stage);
-            buffer << ",";
-            AppendPerfCounterJson(buffer, "metadataMutexHold", context.perf_metadata_mutex_hold);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "payloadSpoolAppend", context.perf_payload_spool_append);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "walAppend", context.perf_wal_append);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "acceptanceWait", context.perf_acceptance_wait);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "cleanupStage", context.perf_cleanup_stage);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "postCheckpointHydration", context.perf_post_checkpoint_hydration);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "recoveryMarker", context.perf_recovery_marker);
-             buffer << ",";
-             AppendPerfCounterJson(buffer, "preflightDirect", context.perf_preflight_direct);
-             buffer << "},\"commitOrigins\":{";
-            AppendNativeCommitOriginCounterJson(buffer, "Close", context.perf_commit_origin_close);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "CloseDeferred", context.perf_commit_origin_close_deferred);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "Flush", context.perf_commit_origin_flush);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "Rename", context.perf_commit_origin_rename);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "Shutdown", context.perf_commit_origin_shutdown);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "DirtyLimit", context.perf_commit_origin_dirty_limit);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "CreateSecurity", context.perf_commit_origin_create_security);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "SetSecurity", context.perf_commit_origin_set_security);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "Open", context.perf_commit_origin_open);
-            buffer << ",";
-            AppendNativeCommitOriginCounterJson(buffer, "Other", context.perf_commit_origin_other);
+            AppendStagePerformanceCountersJson(buffer, context);
+            buffer << "},\"commitOrigins\":{";
+            AppendCommitOriginCountersJson(buffer, context);
             buffer << "}";
 #ifdef APFSACCESS_HAS_RW_ENGINE
             if (context.metadata_store)
@@ -13449,6 +13515,7 @@ ManifestWriteBatchResult AcceptQueuedManifestWritesWithWalBestEffort(
     const wchar_t* origin);
 #endif
 NTSTATUS DrainDeferredAccessTimes(MountContext* c);
+NTSTATUS DrainDeferredAccessTimesIfNeeded(MountContext* c, const Node* target = nullptr, bool force_all = true);
 void StartDeferredCommitWorker(MountContext* c);
 bool StopDeferredCommitWorker(MountContext* c);
 NTSTATUS LatchDeferredWalAcceptanceFailureBeforeApfsCommit(
@@ -18062,7 +18129,8 @@ bool RecordMutationBestEffort(
     std::uint64_t timestamp_utc = 0,
     const apfsaccess::rw::MetadataStore::PayloadIdentity* identity = nullptr,
     const std::optional<apfsaccess::rw::UnlinkOutcome>* unlink_outcome = nullptr,
-    std::span<const std::byte> inline_payload = {})
+    std::span<const std::byte> inline_payload = {},
+    const wchar_t* manifest_origin = nullptr)
 {
     if (!c || !c->tx_manager)
     {
@@ -18108,8 +18176,11 @@ bool RecordMutationBestEffort(
             expectation.payload_bytes = static_cast<std::uint32_t>(inline_payload.size());
             expectation.has_payload = true;
         }
+        const auto* resolved_origin = (manifest_origin && manifest_origin[0] != L'\0')
+            ? manifest_origin
+            : (c->draining_access_times ? L"ManifestAtime" : L"ManifestMetadata");
         return CommitQueuedManifestMutationWithWalBestEffort(
-            c, expectation, L"ManifestMetadata");
+            c, expectation, resolved_origin);
     }
 
     if (IsNativeWriteEnabled(c) &&
@@ -21644,7 +21715,10 @@ void DeferredCommitWorkerLoop(MountContext* c)
             }
         }
 #endif
-        c->deferred_commit_first_request_tick_ms = now_tick_ms;
+        if (c->deferred_commit_first_request_tick_ms == 0)
+        {
+            c->deferred_commit_first_request_tick_ms = now_tick_ms;
+        }
         const bool age_expired =
             c->deferred_commit_first_request_tick_ms != 0 &&
             now_tick_ms >= c->deferred_commit_first_request_tick_ms &&
@@ -22159,11 +22233,19 @@ NTSTATUS DrainNativeMutationsByPolicy(
 {
     LatencySpan latency(TraceFor(c), "native.drain", {has_delete_plans, namespace_boundary,
         c && deferred_commit_worker_context == c, c && admitted_worker_atime_context == c});
-    // Caller owns mutation_callback_mutex (or has drained callbacks and stopped
-    // the worker during lifecycle teardown). Recursion is only the atime batch's
-    // own existing staging/acceptance/publication path.
-    const auto atime_status = DrainDeferredAccessTimes(c);
-    if (!NT_SUCCESS(atime_status)) return atime_status;
+    const bool preserve_unrelated_deferred_access_times =
+        !has_delete_plans && origin &&
+        (!_wcsicmp(origin, L"Close") ||
+         !_wcsicmp(origin, L"CreateSecurity") ||
+         !_wcsicmp(origin, L"SetSecurity"));
+    if (!preserve_unrelated_deferred_access_times)
+    {
+        // Caller owns mutation_callback_mutex (or has drained callbacks and stopped
+        // the worker during lifecycle teardown). Recursion is only the atime batch's
+        // own existing staging/acceptance/publication path.
+        const auto atime_status = DrainDeferredAccessTimes(c);
+        if (!NT_SUCCESS(atime_status)) return atime_status;
+    }
 #ifdef APFSACCESS_HAS_RW_ENGINE
     const bool native_write_enabled = c && IsNativeWriteEnabled(c);
     if (c &&
@@ -23965,12 +24047,14 @@ bool StageWindowsAttributes(MountContext* c, const std::wstring& path, UINT32 va
 }
 
 bool JournalWindowsAttributes(MountContext* c, const std::wstring& path, UINT32 value,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity& identity)
+    const apfsaccess::rw::MetadataStore::PayloadIdentity& identity,
+    const wchar_t* manifest_origin = nullptr)
 {
     const auto payload = EncodeWindowsAttributes(value);
     return RecordMutationBestEffort(c,
         apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
-        path, kWindowsAttributesNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload);
+        path, kWindowsAttributesNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload,
+        manifest_origin);
 }
 
 std::vector<std::byte> EncodeContentTimes(FILETIME timestamp)
@@ -24043,6 +24127,60 @@ bool ValidRequestedInodeTimes(const InodeTimes& times)
 }
 
 #include "DeferredAccessTimes.h"
+
+// Only drain automatic read access times synchronously before unrelated
+// mutations when the target inode itself (including any hard-link alias sharing
+// object_id) has a queued entry, or when the queue reached its 512-entry cap /
+// maximum delay. This prevents unrelated directory/file reads from forcing
+// synchronous Flush commits across active copy batches.
+NTSTATUS DrainDeferredAccessTimesIfNeeded(
+    MountContext* c,
+    const Node* target,
+    bool force_all)
+{
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    if (!c || c->draining_access_times)
+    {
+        return STATUS_SUCCESS;
+    }
+    if (force_all)
+    {
+        return DrainDeferredAccessTimes(c);
+    }
+
+    const bool has_entries = !c->deferred_access_times.empty();
+    const bool overflow = c->deferred_access_time_overflow;
+    if (!has_entries && !overflow)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    bool overdue = false;
+    {
+        std::lock_guard<std::mutex> schedule(c->deferred_commit_mutex);
+        overdue = c->deferred_access_time_requested &&
+            std::chrono::steady_clock::now() >=
+                c->deferred_access_time_first + kDeferredAccessTimeMaximumDelay;
+    }
+
+    bool target_queued = false;
+    if (!overflow && !overdue && target != nullptr)
+    {
+        std::lock_guard<std::mutex> names(c->mutex);
+        const auto target_oid = target->object_id;
+        target_queued = target_oid != 0 && c->deferred_access_times.contains(target_oid);
+    }
+
+    if (!overflow && !overdue && !target_queued)
+    {
+        return STATUS_SUCCESS;
+    }
+#else
+    (void)target;
+    (void)force_all;
+#endif
+    return DrainDeferredAccessTimes(c);
+}
 
 NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attributes,
     bool replace_attributes, const InodeTimes& requested, FSP_FSCTL_FILE_INFO* info,
@@ -24157,7 +24295,8 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
                 path, L"", 0, time_length, false, scalar_time, &time_identity, &time_staged,
                 nullptr, batch_limit, payload, !attributes_changed);
         if (recorded && attributes_changed && (!has_times || !IsManifestSession(c)))
-            recorded = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity);
+            recorded = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity,
+                L"ManifestSetBasicInfo");
         if (recorded && has_times && !attributes_changed && !legacy_modification_time &&
             allow_write_timestamp_continuation)
         {
@@ -24170,7 +24309,8 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
             recorded = RecordMutationBestEffort(c,
                 legacy_modification_time ? apfsaccess::rw::TransactionManager::MutationKind::SetBasicInfo :
                     apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-                path, L"", 0, time_length, false, 0, scalar_time, &time_identity, nullptr, payload);
+                path, L"", 0, time_length, false, 0, scalar_time, &time_identity, nullptr, payload,
+                L"ManifestSetBasicInfo");
         if (!recorded && (attribute_staged || time_staged || attributes_changed ||
                 !IsBenignStaleDeletedSetBasicInfoFailure(c, o->node)))
             return BlockNativeMutationAfterStagingFailure(c, L"SetInodeMetadata", attribute_staged || time_staged);
@@ -24292,7 +24432,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         return STATUS_VOLUME_DISMOUNTED;
     }
     MutationCallbackScope mutation_scope(c);
-    const auto atime_status = DrainDeferredAccessTimes(c);
+    const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, nullptr, false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     if (!IsMutationWriteEnabled(c))
     {
@@ -24739,7 +24879,10 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                 false,
                 0,
                 0,
-                &staged_create_identity);
+                &staged_create_identity,
+                nullptr,
+                {},
+                creation_security.empty() ? L"ManifestCreate" : L"ManifestCreateSecurity");
             if (native_create_journaled && attributes_changed && !IsManifestSession(c))
                 native_create_journaled = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity);
             if (native_create_journaled && capture_creation_times && !IsManifestSession(c))
@@ -24883,7 +25026,7 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
     o->pending_overwrite_supersede.reset();
     if (o->native_xattr)
     {
-        const auto atime_status = DrainDeferredAccessTimes(c);
+        const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
 #ifdef APFSACCESS_HAS_RW_ENGINE
         if (allocation_size > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes) return STATUS_NOT_SUPPORTED;
@@ -24912,7 +25055,7 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
             apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize, 0, allocation_size);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
 #endif
-    const auto atime_status = DrainDeferredAccessTimes(c);
+    const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     if (o->file == INVALID_HANDLE_VALUE)
     {
@@ -25200,7 +25343,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     }
     if (o->native_xattr)
     {
-        const auto atime_status = DrainDeferredAccessTimes(c);
+        const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeXattr(c, o, buf, off, len, write_to_end_of_file, constrained_io, done, info);
     }
@@ -25253,7 +25396,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
 
     if (HasUnsupportedDefaultContentTransform(c, o->node, o->named_stream))
     {
-        const auto atime_status = DrainDeferredAccessTimes(c);
+        const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeCompressedContent(c, o, mutation_path, buf, off, write_len, done, info);
     }
@@ -25262,7 +25405,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         apfsaccess::rw::MetadataStore::MutationOperation::Write, off, write_len);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
 #endif
-    const auto atime_status = DrainDeferredAccessTimes(c);
+    const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     if (o->file == INVALID_HANDLE_VALUE)
     {
@@ -25556,7 +25699,7 @@ NTSTATUS CB_SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, UINT
     if (!no_op) mutation_scope.emplace(c);
     if (!no_op)
     {
-        const auto atime_status = DrainDeferredAccessTimes(c);
+        const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
     }
     if (!IsMutationWriteEnabled(c)) return HandleMutationWriteDisabled(c, L"SetBasicInfo");
@@ -25594,7 +25737,7 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
     }
     if (o->native_xattr)
     {
-        const auto atime_status = DrainDeferredAccessTimes(c);
+        const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeXattr(c, o, nullptr, size, 0, FALSE, FALSE, nullptr, info, true, set_allocation_size != FALSE);
     }
@@ -25616,7 +25759,7 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
             apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize, 0, size);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
 #endif
-    const auto atime_status = DrainDeferredAccessTimes(c);
+    const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     bool same_file_eof = false;
     bool shrinking_native_payload = false;
@@ -25823,7 +25966,10 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
                 false,
                 0,
                 0,
-                &staged_file_size_identity);
+                &staged_file_size_identity,
+                nullptr,
+                {},
+                L"ManifestSetFileSize");
         }
     }
     if (!native_file_size_journaled)
@@ -26886,7 +27032,10 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         replace_if_exists != FALSE,
         0,
         0,
-        &staged_rename_identity);
+        &staged_rename_identity,
+        nullptr,
+        {},
+        L"ManifestRename");
     const bool rename_identity_recorded =
         staged_rename_identity.object_id != 0 &&
         staged_rename_identity.generation != 0;
@@ -26994,9 +27143,9 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
 
     if (!IsNativeWriteEnabled(c)) return STATUS_SUCCESS;
     MutationCallbackScope mutation_scope(c);
-    const auto atime_status = DrainDeferredAccessTimes(c);
-    if (!NT_SUCCESS(atime_status)) return atime_status;
     auto* o = static_cast<OpenContext*>(ctx);
+    const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o ? o->node.get() : nullptr, false);
+    if (!NT_SUCCESS(atime_status)) return atime_status;
     if (!o || !o->node || !modification) return STATUS_INVALID_PARAMETER;
     constexpr SECURITY_INFORMATION supported = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION |
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION |
@@ -27112,7 +27261,8 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, &identity, &staged,
         nullptr, WindowsAttributeBatchLimit(c, 1), payload) &&
         RecordMutationBestEffort(c, apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
-            path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload);
+            path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload,
+            L"SetSecurity");
     if (!recorded) return BlockNativeMutationAfterStagingFailure(c, L"SetSecurity", staged);
     status = DrainNativeMutationsByPolicy(c, L"SetSecurity", false, true);
     if (!NT_SUCCESS(status)) return status;
@@ -27296,7 +27446,7 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
         ReleaseOpenContextAccountingLocked(c, o);
         return;
     }
-    if (mutation_scope && !NT_SUCCESS(DrainDeferredAccessTimes(c)))
+    if (mutation_scope && !NT_SUCCESS(DrainDeferredAccessTimesIfNeeded(c, o->node.get(), cleanup_may_delete)))
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         ReleaseOpenContextAccountingLocked(c, o);
@@ -27596,8 +27746,21 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         return;
     }
 
+    bool close_may_delete = false;
+    if (c && o->node)
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        close_may_delete =
+            o->delete_on_cleanup ||
+            o->delete_on_close_requested ||
+            IsDeleteBlockedStateLocked(o->node) ||
+            o->node->delete_requested_after_children ||
+            HasDeletePendingAncestorLockedNormalized(c, o->node->path) ||
+            FindRemovableDeferredDirectoryDeleteLockedNormalized(c, o->node->path) != nullptr;
+    }
+
     MutationCallbackScope mutation_scope(c);
-    if (!NT_SUCCESS(DrainDeferredAccessTimes(c)))
+    if (!NT_SUCCESS(DrainDeferredAccessTimesIfNeeded(c, o ? o->node.get() : nullptr, close_may_delete)))
     {
         delete o;
         return;
@@ -28017,7 +28180,8 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                 // The container hook binds every queued child; the root names
                 // the callback expectation, not the complete journal batch.
                 plan.journal_recorded = RecordMutationBestEffort(c,
-                    apfsaccess::rw::TransactionManager::MutationKind::Delete, plan.path);
+                    apfsaccess::rw::TransactionManager::MutationKind::Delete, plan.path,
+                    L"", 0, 0, false, 0, 0, nullptr, nullptr, {}, L"ManifestDelete");
             }
             else
             {
@@ -31689,6 +31853,18 @@ bool WriteContainerStatusFile(
             append("commitMutexHold", ctx.perf_commit_mutex_hold);
             append("txMutexWait", ctx.perf_tx_mutex_wait);
             append("txMutexHold", ctx.perf_tx_mutex_hold);
+            append("setVolumeLabel", ctx.perf_set_volume_label);
+            append("overwrite", ctx.perf_overwrite);
+            append("canDelete", ctx.perf_can_delete);
+            append("ensureDirectoryLoaded", ctx.perf_ensure_directory_loaded);
+            append("mergeCommittedInodes", ctx.perf_merge_committed_inodes);
+            append("mutationAdmissionWait", ctx.perf_mutation_admission_wait);
+            append("preflightDirect", ctx.perf_preflight_direct);
+            json << '}';
+            json << ",\"stages\":{";
+            AppendStagePerformanceCountersJson(json, ctx);
+            json << "},\"commitOrigins\":{";
+            AppendCommitOriginCountersJson(json, ctx);
             json << '}';
             if (ctx.metadata_store)
             {

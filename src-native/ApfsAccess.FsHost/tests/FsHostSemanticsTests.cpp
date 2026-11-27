@@ -48431,6 +48431,230 @@ bool TestRootDirectoryDeferredAccessTimes()
     return ok;
 }
 
+bool TestUnrelatedDeferredAccessTimeDoesNotFlushCreateOrWrite()
+{
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    if (!DeferredAccessTimeScratch302()) return false;
+    SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", L"1");
+    ScopeExit clear_perf{[] { SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", nullptr); }};
+
+    for (const bool manifest : {false, true})
+    {
+        DeferredAccessTimeFixture302 owned(manifest);
+        if (!owned.Initialize(manifest)) return false;
+        auto& c = *owned.fixture.context;
+        c.args.write_max_dirty_transactions = 128;
+        auto fs = BuildFileSystem(&c);
+
+        std::uint64_t atime_read17 = 0;
+        if (!owned.ReadCleanup(L"\\read17", atime_read17)) return false;
+        if (!Require(c.deferred_access_times.contains(17) && c.deferred_access_times.size() == 1,
+                "unrelated atime test: read cleanup queues object 17"))
+        {
+            return false;
+        }
+
+        unsigned publications = 0;
+        c.metadata_store->SetCommitStageHook([&](std::string_view stage) {
+            if (stage == "before-apple-publish") ++publications;
+            return true;
+        });
+        ScopeExit clear_hook{[&]() { c.metadata_store->SetCommitStageHook({}); }};
+
+        PVOID created = nullptr;
+        PVOID unrelated = nullptr;
+        PVOID same_inode = nullptr;
+        ScopeExit close_handles{[&]()
+        {
+            if (same_inode) CB_Close(&fs, same_inode);
+            if (unrelated) CB_Close(&fs, unrelated);
+            if (created) CB_Close(&fs, created);
+        }};
+        FSP_FSCTL_FILE_INFO info{};
+        if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\new-unrelated.bin"), FILE_NON_DIRECTORY_FILE,
+                FILE_READ_DATA | FILE_WRITE_DATA, FILE_ATTRIBUTE_ARCHIVE, nullptr, 0, &created, &info) == STATUS_SUCCESS && created,
+                "unrelated atime test: Create succeeds"))
+        {
+            return false;
+        }
+        if (!Require(c.deferred_access_times.contains(17) && c.deferred_access_times.size() == 1,
+                "unrelated atime test: CB_Create for new file does not drain unrelated queued atime") ||
+            !Require(c.perf_commit_origin_flush.attempts.load(std::memory_order_relaxed) == 0 &&
+                c.perf_commit_origin_manifest_atime.attempts.load(std::memory_order_relaxed) == 0 &&
+                publications == (manifest ? 1u : 0u),
+                "unrelated atime test: CB_Create avoids Flush/atime drain (manifest attributes commit to ManifestCreate)"))
+        {
+            return false;
+        }
+        if (manifest && !Require(
+                c.perf_commit_origin_manifest_create.committed.load(std::memory_order_relaxed) == 1,
+                "unrelated atime test: manifest Create without security records ManifestCreate commit origin"))
+        {
+            return false;
+        }
+
+        if (!Require(CB_Open(&fs, const_cast<PWSTR>(L"\\read18"), FILE_OPEN << 24 | FILE_NON_DIRECTORY_FILE,
+                FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, &unrelated, &info) == STATUS_SUCCESS && unrelated,
+                "unrelated atime test: open \\read18 for write/basic info"))
+        {
+            return false;
+        }
+        std::array<std::byte, 4> patch_bytes{std::byte{'P'}, std::byte{'E'}, std::byte{'R'}, std::byte{'F'}};
+        ULONG written = 0;
+        if (!Require(CB_Write(&fs, unrelated, patch_bytes.data(), 0, static_cast<ULONG>(patch_bytes.size()),
+                FALSE, FALSE, &written, &info) == STATUS_SUCCESS && written == patch_bytes.size(),
+                "unrelated atime test: CB_Write on \\read18 succeeds"))
+        {
+            return false;
+        }
+        const auto mtime = ToFileTimeValue(UtcNow()) + 10000000;
+        if (!Require(CB_SetBasicInfo(&fs, unrelated, INVALID_FILE_ATTRIBUTES, 0, 0, mtime, 0, &info) == STATUS_SUCCESS,
+                "unrelated atime test: CB_SetBasicInfo on \\read18 succeeds"))
+        {
+            return false;
+        }
+        if (!Require(c.deferred_access_times.contains(17) &&
+                c.perf_commit_origin_flush.attempts.load(std::memory_order_relaxed) == 0 &&
+                c.perf_commit_origin_manifest_atime.attempts.load(std::memory_order_relaxed) == 0 &&
+                publications == (manifest ? 1u : 0u),
+                "unrelated atime test: Write and SetBasicInfo on \\read18 do not flush queued atime for \\read17"))
+        {
+            return false;
+        }
+
+        CB_Close(&fs, unrelated);
+        unrelated = nullptr;
+        CB_Close(&fs, created);
+        created = nullptr;
+
+        if (!Require(c.deferred_access_times.contains(17),
+                "unrelated atime test: normal non-delete Close of \\read18/\\new-unrelated keeps unrelated atime queued"))
+        {
+            return false;
+        }
+
+        // Now mutate the queued inode itself (\\alias shares object_id 17 with \\read17): MUST drain before mutating!
+        if (!Require(CB_Open(&fs, const_cast<PWSTR>(L"\\alias"), FILE_OPEN << 24 | FILE_NON_DIRECTORY_FILE,
+                FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, &same_inode, &info) == STATUS_SUCCESS && same_inode,
+                "unrelated atime test: open \\alias (same object_id 17)"))
+        {
+            return false;
+        }
+        constexpr std::uint64_t explicit_atime = 116444736000000000ULL + 16000000000000000ULL;
+        if (!Require(CB_SetBasicInfo(&fs, same_inode, INVALID_FILE_ATTRIBUTES, 0, explicit_atime, 0, 0, &info) == STATUS_SUCCESS,
+                "unrelated atime test: same-inode SetBasicInfo succeeds") ||
+            !Require(c.deferred_access_times.empty() && info.LastAccessTime == explicit_atime,
+                "unrelated atime test: mutating same object_id drains prior automatic atime cleanly first"))
+        {
+            return false;
+        }
+        CB_Close(&fs, same_inode);
+        same_inode = nullptr;
+        if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS,
+                "unrelated atime test: Flush finalizes test fixture"))
+        {
+            return false;
+        }
+        if (!owned.CheckFresh({{L"\\read17", explicit_atime}, {L"\\alias", explicit_atime}}))
+        {
+            return false;
+        }
+    }
+    return true;
+#else
+    return true;
+#endif
+}
+
+bool TestContainerStatusIncludesStagesAndCommitOrigins()
+{
+#ifdef APFSACCESS_HAS_RW_ENGINE
+    SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", L"1");
+    ScopeExit clear_perf{[] { SetEnvironmentVariableW(L"APFSACCESS_PERF_COUNTERS", nullptr); }};
+
+    ContainerFixtureFile fixture("container-status-origins", true);
+    std::string error;
+    auto coordinator = OpenContainerFixtureCoordinator(
+        fixture, error, apfsaccess::catalog::CatalogLoadPolicy::StrictApple);
+    if (!Require(coordinator != nullptr, "Container status test should open strict coordinator"))
+    {
+        return false;
+    }
+
+    std::vector<std::unique_ptr<MountContext>> contexts;
+    auto holder = std::make_unique<MountContext>();
+    holder->args.readwrite = true;
+    holder->args.write_backend = L"Native";
+    holder->args.write_recovery_policy = L"FailClosed";
+    holder->args.container_id = L"00112233445566778899aabbccddeeff";
+    holder->args.volume_object_id = 101;
+    holder->args.mount = L"M:";
+    holder->native_write_enabled = true;
+    holder->manifest_mount_attached = true;
+    holder->mount_ready = true;
+    holder->pending_native_writes = true;
+    holder->test_force_native_mutation_staging_success = true;
+    holder->test_forced_native_commit_status = apfsaccess::rw::MetadataStore::CommitStatus::Committed;
+    holder->container_coordinator = coordinator.get();
+    holder->container_volume_oid = 101;
+
+    const auto status_root = std::filesystem::temp_directory_path() / "ApfsAccess" / "fs-host-semantics";
+    std::error_code ec;
+    std::filesystem::create_directories(status_root, ec);
+    const auto suffix = std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    Arguments process_args{};
+    process_args.status_file = (status_root / (L"container-status-origins-" + suffix + L".json")).wstring();
+    holder->recovery_marker_file = status_root / (L"container-status-origins-" + suffix + L".state");
+    auto* raw_context = holder.get();
+    contexts.push_back(std::move(holder));
+    ScopeExit cleanup{[&]()
+    {
+        raw_context->container_coordinator = nullptr;
+        raw_context->container_volume_oid = 0;
+        (void)coordinator->DrainAndStop(std::chrono::seconds(5));
+        std::filesystem::remove(process_args.status_file, ec);
+        std::filesystem::remove(raw_context->recovery_marker_file, ec);
+    }};
+
+    raw_context->perf_preflight_direct.Observe(42);
+    if (!Require(
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestCreate") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestCreateSecurity") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestSetFileSize") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestSetBasicInfo") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestDelete") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestAtime") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestWrite") == STATUS_SUCCESS &&
+            CommitNativeMutationsBestEffort(raw_context, L"ManifestRename") == STATUS_SUCCESS,
+            "Container status test should record manifest commit origin attempts"))
+    {
+        return false;
+    }
+
+    if (!Require(WriteContainerStatusFile(process_args, *coordinator, contexts),
+            "WriteContainerStatusFile should succeed"))
+    {
+        return false;
+    }
+
+    std::ifstream in(process_args.status_file, std::ios::binary);
+    const std::string json{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    return Require(json.find("\"stages\":{") != std::string::npos, "Container status should include stages object") &&
+        Require(json.find("\"commitOrigins\":{") != std::string::npos, "Container status should include commitOrigins object") &&
+        Require(json.find("\"preflightDirect\":{\"count\":1") != std::string::npos, "Container status should include preflightDirect counter") &&
+        Require(json.find("\"ManifestCreate\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestCreate origin") &&
+        Require(json.find("\"ManifestCreateSecurity\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestCreateSecurity origin") &&
+        Require(json.find("\"ManifestSetFileSize\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestSetFileSize origin") &&
+        Require(json.find("\"ManifestSetBasicInfo\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestSetBasicInfo origin") &&
+        Require(json.find("\"ManifestDelete\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestDelete origin") &&
+        Require(json.find("\"ManifestAtime\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestAtime origin") &&
+        Require(json.find("\"ManifestWrite\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestWrite origin") &&
+        Require(json.find("\"ManifestRename\":{\"attempts\":1,\"committed\":1") != std::string::npos, "Container status should record ManifestRename origin");
+#else
+    return true;
+#endif
+}
+
 #include "DeferredAccessTimeStopTests567.h"
 #include "NativeLzvnReadTests.h"
 #include "NativeSparseWriteTests.h"
@@ -49135,6 +49359,14 @@ bool RunSelectedTest(const std::string& name)
     if (name == "direct-regular-create-security-defer")
     {
         return TestRegularFileCreateDefersSecurityAndSkipsNoopCommit();
+    }
+    if (name == "container-status-includes-stages-and-commit-origins")
+    {
+        return TestContainerStatusIncludesStagesAndCommitOrigins();
+    }
+    if (name == "unrelated-deferred-atime-does-not-flush-create-or-write")
+    {
+        return TestUnrelatedDeferredAccessTimeDoesNotFlushCreateOrWrite();
     }
     if (name == "volume-info-capacity")
     {
@@ -50825,6 +51057,8 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestBuildWinFspMountPointUsesGlobalDriveForExplorer())TRACE", [&]() { return TestBuildWinFspMountPointUsesGlobalDriveForExplorer(); });
     ok &= trace_case(R"TRACE(TestSessionDriveOptionAndUnelevatedFallback())TRACE", [&]() { return TestSessionDriveOptionAndUnelevatedFallback(); });
     ok &= trace_case(R"TRACE(TestRegularFileCreateDefersSecurityAndSkipsNoopCommit())TRACE", [&]() { return TestRegularFileCreateDefersSecurityAndSkipsNoopCommit(); });
+    ok &= trace_case(R"TRACE(TestContainerStatusIncludesStagesAndCommitOrigins())TRACE", [&]() { return TestContainerStatusIncludesStagesAndCommitOrigins(); });
+    ok &= trace_case(R"TRACE(TestUnrelatedDeferredAccessTimeDoesNotFlushCreateOrWrite())TRACE", [&]() { return TestUnrelatedDeferredAccessTimeDoesNotFlushCreateOrWrite(); });
     ok &= trace_case(R"TRACE(TestShellDriveNotificationsDoNotWaitForExplorer())TRACE", [&]() { return TestShellDriveNotificationsDoNotWaitForExplorer(); });
     ok &= trace_case(R"TRACE(TestRootDirectoryDeferredAccessTimes())TRACE", [&]() { return TestRootDirectoryDeferredAccessTimes(); });
     ok &= trace_case(R"TRACE(TestOrdinaryDirectoryDeferredAccessTimes())TRACE", [&]() { return TestOrdinaryDirectoryDeferredAccessTimes(); });
