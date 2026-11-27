@@ -1,10 +1,59 @@
 using System.Buffers.Binary;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace ApfsAccess.Shell.Tests;
 
 public sealed class ShellMatrixTests
 {
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        FileShare dwShareMode,
+        IntPtr lpSecurityAttributes,
+        FileMode dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    private static (int Win32Error, byte[]? Bytes) ReadRawStream(string path)
+    {
+        using var handle = CreateFileW(
+            path,
+            0x80000000u,
+            FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero,
+            FileMode.Open,
+            0x80u,
+            IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            return (Marshal.GetLastWin32Error(), null);
+        }
+
+        using var stream = new FileStream(handle, FileAccess.Read, 4096, isAsync: false);
+        using var copy = new MemoryStream();
+        var buffer = new byte[4096];
+        var iterations = 0;
+        while (true)
+        {
+            var read = stream.Read(buffer, 0, buffer.Length);
+            iterations++;
+            if (read == 0) break;
+            copy.Write(buffer, 0, read);
+            if (iterations > 16384)
+            {
+                throw new InvalidOperationException($"Stream read loop exceeded 16384 iterations on '{path}'.");
+            }
+        }
+
+        return (0, copy.ToArray());
+    }
+
     [Fact]
     public void DisposableApfsImageBuilder_RefusesRawPhysicalPathsAndNonScratchRoots()
     {
@@ -97,5 +146,118 @@ public sealed class ShellMatrixTests
             $"Shell matrix failed. Fatal={report.FatalError}; FailedSteps=[{string.Join(" | ", failed)}]; " +
             $"CleanUnmount={report.Unmount?.CleanUnmount}; PostCatalog={report.PostUnmountCatalogCheck?.CapabilityDecision}; " +
             $"Remount={report.RemountHashCheckPassed}");
+    }
+
+    [Fact]
+    public async Task ConsumerShellMatrix_LargePdfWithZoneIdentifier_CompletesWithoutStallAndPreservesStream()
+    {
+        var controller = await WinFspMountController.MountFreshDisposableImageAsync(
+            new WinFspMountController.MountOptions(ImageSizeMiB: 128, EnablePerfCounters: true),
+            CancellationToken.None);
+
+        var runRoot = controller.RunRoot;
+        try
+        {
+            const int pdfSize = 47_906_339;
+            var srcDir = Path.Combine(runRoot, "src-zone");
+            Directory.CreateDirectory(srcDir);
+            var fileName = "Sample Download (Z-Library).pdf";
+            var srcPdf = Path.Combine(srcDir, fileName);
+            var pdfBytes = new byte[pdfSize];
+            new Random(42).NextBytes(pdfBytes);
+            Encoding.ASCII.GetBytes("%PDF-1.5\n%\xe2\xe3\xcf\xd3\n").CopyTo(pdfBytes, 0);
+            await File.WriteAllBytesAsync(srcPdf, pdfBytes);
+
+            var zoneBytes = Encoding.UTF8.GetBytes(
+                "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://z-library.example/\r\n" +
+                "HostUrl=https://cdn.example/" + new string('a', 370) + "\r\n");
+            using (var streamHandle = CreateFileW(
+                       srcPdf + ":Zone.Identifier",
+                       0x40000000u,
+                       FileShare.ReadWrite | FileShare.Delete,
+                       IntPtr.Zero,
+                       FileMode.Create,
+                       0x80u,
+                       IntPtr.Zero))
+            {
+                if (streamHandle.IsInvalid)
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Failed to attach source :Zone.Identifier stream.");
+                }
+                using var stream = new FileStream(streamHandle, FileAccess.Write);
+                stream.Write(zoneBytes);
+            }
+
+            var expectedPdfHash = SHA256.HashData(pdfBytes);
+            var expectedZoneHash = SHA256.HashData(zoneBytes);
+
+            var parentDir = ShellFileOperationHarness.NewDirectory(controller.MountRoot, "gg");
+            Assert.True(parentDir.Succeeded, parentDir.ErrorMessage);
+            var targetDir = ShellFileOperationHarness.NewDirectory(Path.Combine(controller.MountRoot, "gg"), "test");
+            Assert.True(targetDir.Succeeded, targetDir.ErrorMessage);
+
+            var dstDir = Path.Combine(controller.MountRoot, "gg", "test");
+            var copyResult = ShellFileOperationHarness.CopyItems([srcPdf], dstDir);
+            Assert.True(copyResult.Succeeded,
+                $"CopyItems failed: HR=0x{copyResult.PerformHResult:X8}, Aborted={copyResult.AnyOperationsAborted}, Error={copyResult.ErrorMessage}");
+            Assert.False(copyResult.AnyOperationsAborted);
+            Assert.True(copyResult.ElapsedMs < 30_000, $"Expected fast copy (<30s), took {copyResult.ElapsedMs:F1}ms");
+
+            var dstPdf = Path.Combine(dstDir, fileName);
+            var preBaseBytes = await File.ReadAllBytesAsync(dstPdf);
+            Assert.Equal(pdfSize, preBaseBytes.Length);
+            Assert.True(SHA256.HashData(preBaseBytes).AsSpan().SequenceEqual(expectedPdfHash));
+
+            var (preZiErr, preZiBytes) = ReadRawStream(dstPdf + ":Zone.Identifier");
+            Assert.Equal(0, preZiErr);
+            Assert.NotNull(preZiBytes);
+            Assert.Equal(zoneBytes.Length, preZiBytes!.Length);
+            Assert.True(SHA256.HashData(preZiBytes).AsSpan().SequenceEqual(expectedZoneHash));
+
+            var drain = await controller.WaitForDurableDrainAsync(30_000, CancellationToken.None);
+            Assert.True(drain.Reached, "Durable APFS drain did not complete in time.");
+
+            var postBaseBytes = await File.ReadAllBytesAsync(dstPdf);
+            Assert.Equal(pdfSize, postBaseBytes.Length);
+            Assert.True(SHA256.HashData(postBaseBytes).AsSpan().SequenceEqual(expectedPdfHash));
+
+            var (postZiErr, postZiBytes) = ReadRawStream(dstPdf + ":Zone.Identifier");
+            Assert.Equal(0, postZiErr);
+            Assert.NotNull(postZiBytes);
+            Assert.True(SHA256.HashData(postZiBytes!).AsSpan().SequenceEqual(expectedZoneHash));
+
+            var (postZiDataErr, postZiDataBytes) = ReadRawStream(dstPdf + ":Zone.Identifier:$DATA");
+            Assert.Equal(0, postZiDataErr);
+            Assert.NotNull(postZiDataBytes);
+            Assert.True(SHA256.HashData(postZiDataBytes!).AsSpan().SequenceEqual(expectedZoneHash));
+
+            using (var eofHandle = CreateFileW(
+                       dstPdf + ":Zone.Identifier",
+                       0x80000000u,
+                       FileShare.ReadWrite | FileShare.Delete,
+                       IntPtr.Zero,
+                       FileMode.Open,
+                       0x80u,
+                       IntPtr.Zero))
+            {
+                Assert.False(eofHandle.IsInvalid, $"Reopen of :Zone.Identifier failed with Win32={Marshal.GetLastWin32Error()}");
+                using var eofStream = new FileStream(eofHandle, FileAccess.Read);
+                Assert.Equal(zoneBytes.Length, eofStream.Length);
+                eofStream.Seek(1024 * 1024, SeekOrigin.Begin);
+                var eofBuffer = new byte[4096];
+                Assert.Equal(0, eofStream.Read(eofBuffer, 0, eofBuffer.Length));
+            }
+
+            var unmount = await controller.UnmountAsync();
+            Assert.True(unmount.CleanUnmount, unmount.Error);
+            var catalog = DisposableApfsImageBuilder.VerifyWithObserver(controller.ObserverPath, controller.Image.ImagePath);
+            Assert.True(catalog.Ok, catalog.StandardError);
+            Assert.Equal("Writable", catalog.CapabilityDecision);
+        }
+        finally
+        {
+            await controller.DisposeAsync();
+            try { Directory.Delete(runRoot, recursive: true); } catch { }
+        }
     }
 }

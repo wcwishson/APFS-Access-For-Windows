@@ -39700,6 +39700,171 @@ bool TestDuplicateCaseNamedStreamsCoalesceMetadata()
     return Require(metadata_stream_count == 1, "Duplicate-case named streams should coalesce to one metadata stream entry");
 }
 
+bool TestNamedStreamMetadataAndStaleHydrationSidecarPreservation()
+{
+    MountContext context{};
+    context.overlay_write_enabled = true;
+    context.args.volume = L"Main";
+    context.reported_allocation_unit_bytes = 4096;
+    if (!Require(PrepareUnitHydrationRoot(context, L"named-stream-size-stale"),
+            "Named stream regression test should prepare cache root"))
+    {
+        return false;
+    }
+    ScopeExit remove_fixture{[&]() {
+        std::error_code ignored;
+        std::filesystem::remove_all(context.session_root, ignored);
+    }};
+    SeedRoot(context);
+
+    auto root = context.nodes.at(Key(L"\\"));
+    AddChildName(root->children, L"large.pdf");
+    auto file = MakeNode(L"\\large.pdf", false, false);
+    constexpr std::uint64_t kLargeBaseSize = 48ull * 1024 * 1024;
+    file->file_size = kLargeBaseSize;
+    file->allocation_size = kLargeBaseSize;
+    context.nodes.emplace(Key(file->path), file);
+
+    const auto hydration_path = HydrationPath(&context, *file);
+    if (!Require(WriteFileBytes(hydration_path, BuildPatternPayloadForTest(65536, 0x33)),
+            "Named stream regression test should seed base hydration cache"))
+    {
+        return false;
+    }
+    ScopeExit restore_attributes{[&]() {
+        SetFileAttributesW(hydration_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }};
+
+    auto fs = BuildFileSystem(&context);
+    const std::string zone_text =
+        "[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.invalid/\r\n" +
+        std::string(390, 'z') + "\r\n";
+    const auto zone_size = static_cast<std::uint64_t>(zone_text.size());
+
+    PVOID zi_ctx = nullptr;
+    FSP_FSCTL_FILE_INFO info{};
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\large.pdf:Zone.Identifier"),
+            FILE_NON_DIRECTORY_FILE, FILE_READ_DATA | FILE_WRITE_DATA, 0, nullptr, 0, &zi_ctx, &info) == STATUS_SUCCESS &&
+            zi_ctx != nullptr && info.FileSize == 0,
+            "CB_Create on :Zone.Identifier should report initial stream size 0, not base PDF size"))
+    {
+        if (zi_ctx) CB_Close(&fs, zi_ctx);
+        return false;
+    }
+
+    ULONG written = 0;
+    const auto write_status = CB_Write(&fs, zi_ctx, const_cast<char*>(zone_text.data()), 0,
+        static_cast<ULONG>(zone_text.size()), FALSE, FALSE, &written, &info);
+    if (!Require(write_status == STATUS_SUCCESS && written == zone_text.size() &&
+            info.FileSize == zone_size && info.AllocationSize == 4096,
+            "CB_Write on :Zone.Identifier should report stream size, not base PDF size"))
+    {
+        CB_Close(&fs, zi_ctx);
+        return false;
+    }
+
+    if (!Require(CB_GetFileInfo(&fs, zi_ctx, &info) == STATUS_SUCCESS &&
+            info.FileSize == zone_size && info.AllocationSize == 4096,
+            "CB_GetFileInfo on :Zone.Identifier should report stream size, not base PDF size") ||
+        !Require(CB_Flush(&fs, zi_ctx, &info) == STATUS_SUCCESS &&
+            info.FileSize == zone_size && info.AllocationSize == 4096,
+            "CB_Flush on :Zone.Identifier should report stream size, not base PDF size"))
+    {
+        CB_Close(&fs, zi_ctx);
+        return false;
+    }
+    CB_Close(&fs, zi_ctx);
+    zi_ctx = nullptr;
+
+    // Create a second stream that we will physically remove from the sidecar to verify stale size pruning.
+    PVOID temp_ctx = nullptr;
+    if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\large.pdf:temp.ads"),
+            FILE_NON_DIRECTORY_FILE, FILE_READ_DATA | FILE_WRITE_DATA, 0, nullptr, 0, &temp_ctx, &info) == STATUS_SUCCESS &&
+            temp_ctx != nullptr,
+            "Temporary ADS create should succeed"))
+    {
+        if (temp_ctx) CB_Close(&fs, temp_ctx);
+        return false;
+    }
+    const std::string temp_text = "temp-ads";
+    ULONG temp_written = 0;
+    const auto temp_write = CB_Write(&fs, temp_ctx, const_cast<char*>(temp_text.data()), 0,
+        static_cast<ULONG>(temp_text.size()), FALSE, FALSE, &temp_written, &info);
+    CB_Close(&fs, temp_ctx);
+    if (!Require(temp_write == STATUS_SUCCESS && temp_written == temp_text.size(), "Temporary ADS write should succeed"))
+    {
+        return false;
+    }
+
+    // Simulate post-APFS-checkpoint hydration cache reclaim while :Zone.Identifier exists.
+    {
+        std::lock_guard<std::mutex> lock(context.mutex);
+        context.stale_hydration_keys.insert(HydrationStateKey(&context, *file));
+    }
+    RemoveStaleHydrationFilesAfterCheckpointBestEffort(&context);
+
+    std::error_code size_ec;
+    const auto base_cache_size = std::filesystem::file_size(hydration_path, size_ec);
+    if (!Require(!size_ec && base_cache_size == 0,
+            "Stale hydration cleanup must truncate ::$DATA to 0 bytes rather than deleting sidecar streams"))
+    {
+        return false;
+    }
+
+    for (const auto* read_path : {L"\\large.pdf:Zone.Identifier", L"\\large.pdf:Zone.Identifier:$DATA"})
+    {
+        PVOID read_ctx = nullptr;
+        const auto open_status = CB_Open(&fs, const_cast<PWSTR>(read_path),
+            FILE_NON_DIRECTORY_FILE | (FILE_OPEN << 24), FILE_READ_DATA, &read_ctx, &info);
+        ScopeExit close_read{[&]() { if (read_ctx) CB_Close(&fs, read_ctx); }};
+        if (!Require(open_status == STATUS_SUCCESS && read_ctx != nullptr &&
+                info.FileSize == zone_size && info.AllocationSize == 4096,
+                "CB_Open on preserved :Zone.Identifier should succeed with exact stream size after stale reclaim"))
+        {
+            return false;
+        }
+        std::string actual(zone_text.size() + 64, '\0');
+        ULONG read_done = 0;
+        if (!Require(CB_Read(&fs, read_ctx, actual.data(), 0, static_cast<ULONG>(actual.size()), &read_done) == STATUS_SUCCESS &&
+                read_done == zone_text.size() && actual.compare(0, read_done, zone_text) == 0,
+                "CB_Read on preserved :Zone.Identifier should return exact bytes after stale reclaim"))
+        {
+            return false;
+        }
+        std::array<char, 64> eof_buf{};
+        ULONG eof_done = 99;
+        if (!Require(CB_Read(&fs, read_ctx, eof_buf.data(), zone_size, static_cast<ULONG>(eof_buf.size()), &eof_done) == STATUS_SUCCESS &&
+                eof_done == 0 &&
+                CB_Read(&fs, read_ctx, eof_buf.data(), 1024 * 1024, static_cast<ULONG>(eof_buf.size()), &eof_done) == STATUS_SUCCESS &&
+                eof_done == 0,
+                "CB_Read past :Zone.Identifier EOF should terminate cleanly with 0 bytes"))
+        {
+            return false;
+        }
+    }
+
+    // Delete :temp.ads directly and verify OPEN_EXISTING read prunes the missing stream entry cleanly.
+    const auto temp_ads_path = hydration_path.wstring() + L":temp.ads:$DATA";
+    if (!Require(DeleteFileW(temp_ads_path.c_str()) != FALSE, "Direct removal of temp.ads fixture stream should succeed"))
+    {
+        return false;
+    }
+    PVOID missing_ctx = nullptr;
+    const auto missing_status = CB_Open(&fs, const_cast<PWSTR>(L"\\large.pdf:temp.ads"),
+        FILE_NON_DIRECTORY_FILE | (FILE_OPEN << 24), FILE_READ_DATA, &missing_ctx, &info);
+    if (!Require(missing_status == STATUS_OBJECT_NAME_NOT_FOUND && missing_ctx == nullptr,
+            "Read-only open of deleted ADS should fail cleanly with STATUS_OBJECT_NAME_NOT_FOUND"))
+    {
+        if (missing_ctx) CB_Close(&fs, missing_ctx);
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(context.mutex);
+    const auto state_it = context.named_stream_sizes.find(HydrationStateKey(&context, *file));
+    return Require(state_it != context.named_stream_sizes.end() && state_it->second.size() == 1,
+        "Read-only open failure on missing ADS should prune stale named_stream_sizes while preserving surviving streams");
+}
+
 bool TestOfficeTempRenameReplaceWorkflow()
 {
     MountContext context{};
@@ -48859,6 +49024,11 @@ bool RunSelectedTest(const std::string& name)
     if (name == "deferred-atime-idle-full-status-582") return TestDeferredAccessTimeIdleFullStatus582();
     if (name == "deferred-atime-idle-terminal-582") return TestDeferredAccessTimeIdleTerminal582();
     if (name == "deferred-atime-overdue-311") return TestDeferredAccessTimeOverdue311(false) && TestDeferredAccessTimeOverdue311(true);
+    if (name == "deferred-atime-overdue-defers-with-open-writer")
+    {
+        return TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(false) &&
+            TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(true);
+    }
     if (name == "deferred-atime-pressure-311") return TestDeferredAccessTimePressure311();
     if (name == "native-lzvn-read-320") return TestNativeLzvnReadTask5();
     if (name == "native-remaining-codec-reads") return TestNativeRemainingCodecReads(false);
@@ -50197,6 +50367,10 @@ return TestCallbackStatusRateLimitSkipsDirtySnapshot();
     {
         return TestDuplicateCaseNamedStreamsCoalesceMetadata();
     }
+    if (name == "named-stream-size-and-stale-hydration-preservation")
+    {
+        return TestNamedStreamMetadataAndStaleHydrationSidecarPreservation();
+    }
     if (name == "office-temp-rename-replace-workflow")
     {
         return TestOfficeTempRenameReplaceWorkflow();
@@ -51100,6 +51274,7 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestLegacyNamedStreamArtifactsAreHidden())TRACE", [&]() { return TestLegacyNamedStreamArtifactsAreHidden(); });
     ok &= trace_case(R"TRACE(TestMissingNamedStreamOpenFailsCleanlyWithoutBaseBytes())TRACE", [&]() { return TestMissingNamedStreamOpenFailsCleanlyWithoutBaseBytes(); });
     ok &= trace_case(R"TRACE(TestDuplicateCaseNamedStreamsCoalesceMetadata())TRACE", [&]() { return TestDuplicateCaseNamedStreamsCoalesceMetadata(); });
+    ok &= trace_case(R"TRACE(TestNamedStreamMetadataAndStaleHydrationSidecarPreservation())TRACE", [&]() { return TestNamedStreamMetadataAndStaleHydrationSidecarPreservation(); });
     ok &= trace_case(R"TRACE(TestOfficeTempRenameReplaceWorkflow())TRACE", [&]() { return TestOfficeTempRenameReplaceWorkflow(); });
     ok &= trace_case(R"TRACE(TestRecycleBinMetadataPairWorkflow())TRACE", [&]() { return TestRecycleBinMetadataPairWorkflow(); });
     ok &= trace_case(R"TRACE(TestPathNormalizationMatrixRejectsRiskyWin32Names())TRACE", [&]() { return TestPathNormalizationMatrixRejectsRiskyWin32Names(); });
@@ -51218,6 +51393,7 @@ int main(int argc, char** argv)
         ok &= trace_case(R"TRACE(TestDeferredAccessTimeEarlierCommitWorker562(manifest))TRACE", [&]() { return TestDeferredAccessTimeEarlierCommitWorker562(manifest); });
         ok &= trace_case(R"TRACE(TestDeferredAccessTimeEarlierCommitRefusal568(manifest))TRACE", [&]() { return TestDeferredAccessTimeEarlierCommitRefusal568(manifest); });
         ok &= trace_case(R"TRACE(TestDeferredAccessTimeOverdue311(manifest))TRACE", [&]() { return TestDeferredAccessTimeOverdue311(manifest); });
+        ok &= trace_case(R"TRACE(TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(manifest))TRACE", [&]() { return TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(manifest); });
         ok &= trace_case(R"TRACE(TestDeferredAccessTimeAcceptedFailure302(manifest, false))TRACE", [&]() { return TestDeferredAccessTimeAcceptedFailure302(manifest, false); });
         ok &= trace_case(R"TRACE(TestDeferredAccessTimeAcceptedFailure302(manifest, true))TRACE", [&]() { return TestDeferredAccessTimeAcceptedFailure302(manifest, true); });
     }

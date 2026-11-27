@@ -571,6 +571,42 @@ bool TestDeferredAccessTimeOverdue311(bool manifest)
         owned.CheckFresh({{L"\\read18", latest}});
 }
 
+bool TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(bool manifest)
+{
+    if (!DeferredAccessTimeScratch302()) return false;
+    DeferredAccessTimeFixture302 owned(manifest);
+    if (!owned.Initialize(manifest)) return false;
+    auto& c = *owned.fixture.context;
+    auto fs = BuildFileSystem(&c);
+    PVOID writer = nullptr;
+    FSP_FSCTL_FILE_INFO writer_info{};
+    ScopeExit close_writer{[&] { if (writer) CB_Close(&fs, writer); }};
+    if (!Require(CB_Open(&fs, const_cast<PWSTR>(L"\\read18"),
+            FILE_NON_DIRECTORY_FILE | (FILE_OPEN << 24),
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES, &writer, &writer_info) == STATUS_SUCCESS &&
+            writer && HasOpenWriteHandles(&c),
+            "overdue atime guard: open active write handle on unrelated file")) return false;
+    std::uint64_t time = 0;
+    if (!owned.ReadCleanup(L"\\read17", time) ||
+        !Require(c.deferred_access_times.contains(17), "overdue atime guard: reader queued atime")) return false;
+    {
+        std::lock_guard<std::mutex> schedule(c.deferred_commit_mutex);
+        c.deferred_access_time_first = std::chrono::steady_clock::now() - kDeferredAccessTimeMaximumDelay;
+        c.deferred_access_time_deadline = std::chrono::steady_clock::now() + kDeferredAccessTimeIdleDelay;
+    }
+    const auto writer_node = c.nodes.at(Key(L"\\read18"));
+    if (!Require(DrainDeferredAccessTimesIfNeeded(&c, writer_node.get(), false) == STATUS_SUCCESS &&
+            HasOpenWriteHandles(&c) && c.deferred_access_times.contains(17),
+            "overdue atime guard: skips synchronous overdue Flush while a write handle is open")) return false;
+    CB_Close(&fs, writer);
+    writer = nullptr;
+    if (!Require(!HasOpenWriteHandles(&c) &&
+            DrainDeferredAccessTimesIfNeeded(&c, nullptr, false) == STATUS_SUCCESS &&
+            c.deferred_access_times.empty(),
+            "overdue atime guard: drains overdue atime once write handles close")) return false;
+    return owned.CheckFresh({{L"\\read17", time}, {L"\\alias", time}});
+}
+
 bool TestDeferredAccessTimeEarlierCommitRefusal568(bool retryable)
 {
     if (!DeferredAccessTimeScratch302()) return false;

@@ -113,7 +113,8 @@ constexpr std::uint64_t kPayloadSpoolMaxBytes = 4ull * 1024ull * 1024ull * 1024u
 constexpr std::uint64_t kPayloadSpoolForegroundFlushBytes = 512ull * 1024ull * 1024ull;
 constexpr std::uint64_t kPayloadSpoolForegroundFlushAppends = 8192;
 constexpr std::chrono::milliseconds kDeferredCloseCommitBaseQuietPeriod{150};
-constexpr std::chrono::milliseconds kDeferredCloseCommitBurstQuietPeriod{350};
+constexpr std::chrono::milliseconds kDeferredCloseCommitActiveWriteQuietPeriod{750};
+constexpr std::chrono::milliseconds kDeferredCloseCommitBurstQuietPeriod{2500};
 constexpr std::uint16_t kMinimumSafeWinFspMajor = 2;
 constexpr std::uint16_t kMinimumSafeWinFspMinor = 2;
 constexpr std::uint16_t kMinimumSafeWinFspBuild = 26215;
@@ -208,9 +209,13 @@ constexpr std::chrono::milliseconds DeferredCloseCommitQuietPeriodForBurst(
     std::uint64_t burst_count,
     bool active_write_handles) noexcept
 {
-    return active_write_handles && burst_count >= kDeferredCloseCommitBurstThreshold
+    if (!active_write_handles)
+    {
+        return kDeferredCloseCommitBaseQuietPeriod;
+    }
+    return burst_count >= kDeferredCloseCommitBurstThreshold
         ? kDeferredCloseCommitBurstQuietPeriod
-        : kDeferredCloseCommitBaseQuietPeriod;
+        : kDeferredCloseCommitActiveWriteQuietPeriod;
 }
 
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
@@ -8309,6 +8314,9 @@ InodeTimes VisibleInodeTimes(const Node& node)
     return times;
 }
 
+std::uint64_t FileSizeFromHandle(HANDLE file);
+bool ReportsReadOnly(const MountContext* context);
+
 void FillInfo(const Node& n, bool read_only, FSP_FSCTL_FILE_INFO* i)
 {
     std::memset(i, 0, sizeof(*i));
@@ -8325,6 +8333,26 @@ void FillInfo(const Node& n, bool read_only, FSP_FSCTL_FILE_INFO* i)
     i->LastAccessTime = times.access_time_utc;
     i->LastWriteTime = times.modification_time_utc;
     i->ChangeTime = times.change_time_utc;
+}
+
+void FillOpenContextInfoLocked(const MountContext* c, const OpenContext& o, FSP_FSCTL_FILE_INFO* i)
+{
+    if (!o.node || !i)
+    {
+        return;
+    }
+
+    FillInfo(*o.node, ReportsReadOnly(c), i);
+    if (o.named_stream && !o.native_xattr)
+    {
+        i->FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+        const auto handle = o.file.load(std::memory_order_acquire);
+        const auto stream_size = (!o.stream_delete_pending && handle != INVALID_HANDLE_VALUE)
+            ? FileSizeFromHandle(handle)
+            : o.stream_size;
+        i->FileSize = stream_size;
+        i->AllocationSize = ((stream_size + 4095ull) / 4096ull) * 4096ull;
+    }
 }
 
 std::optional<UINT16> DirectoryInfoSizeForName(const std::wstring& name)
@@ -17707,7 +17735,13 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
 
     InvalidateHydrationReadHandle(c);
 
-    std::vector<std::pair<std::filesystem::path, std::wstring>> stale_files;
+    struct StaleHydrationTarget
+    {
+        std::filesystem::path path;
+        std::wstring path_key;
+        bool preserve_named_streams = false;
+    };
+    std::vector<StaleHydrationTarget> stale_files;
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         stale_files.reserve(c->stale_hydration_keys.size());
@@ -17722,18 +17756,42 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
                 continue;
             }
 
-            stale_files.emplace_back(HydrationPath(c, *node), path_key);
+            const auto stream_bucket = c->named_stream_sizes.find(HydrationStateKey(c, *node));
+            const bool has_named_streams = stream_bucket != c->named_stream_sizes.end() &&
+                !stream_bucket->second.empty();
+            stale_files.push_back({HydrationPath(c, *node), path_key, has_named_streams});
         }
     }
 
-    for (const auto& [hydration_path, path_key] : stale_files)
+    for (const auto& target : stale_files)
     {
+        if (target.preserve_named_streams)
+        {
+            // Named streams live as NTFS alternate data streams on the local
+            // hydration sidecar; truncating only ::$DATA reclaims payload space
+            // after APFS checkpoints without destroying :Zone.Identifier.
+            const auto handle = CreateFileW(
+                target.path.wstring().c_str(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                kHydrationCacheFileAttributes,
+                nullptr);
+            if (handle != INVALID_HANDLE_VALUE)
+            {
+                LARGE_INTEGER zero{};
+                (void)(SetFilePointerEx(handle, zero, nullptr, FILE_BEGIN) && SetEndOfFile(handle));
+                CloseHandle(handle);
+            }
+            continue;
+        }
         std::error_code ec;
-        std::filesystem::remove(hydration_path, ec);
+        std::filesystem::remove(target.path, ec);
         if (ec && IsHostCommitTraceEnabled())
         {
             std::wcerr << L"[FsHost] RW hydration-cache warning: failed to remove stale cache file '"
-                << hydration_path.wstring()
+                << target.path.wstring()
                 << L"'."
                 << std::endl;
         }
@@ -24162,16 +24220,17 @@ NTSTATUS DrainDeferredAccessTimesIfNeeded(
             std::chrono::steady_clock::now() >=
                 c->deferred_access_time_first + kDeferredAccessTimeMaximumDelay;
     }
+    const bool foreground_overdue = overdue && !HasOpenWriteHandles(c);
 
     bool target_queued = false;
-    if (!overflow && !overdue && target != nullptr)
+    if (!overflow && !foreground_overdue && target != nullptr)
     {
         std::lock_guard<std::mutex> names(c->mutex);
         const auto target_oid = target->object_id;
         target_queued = target_oid != 0 && c->deferred_access_times.contains(target_oid);
     }
 
-    if (!overflow && !overdue && !target_queued)
+    if (!overflow && !foreground_overdue && !target_queued)
     {
         return STATUS_SUCCESS;
     }
@@ -24538,7 +24597,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         {
             AcquireOpenContextAccountingLocked(c, base_node, o);
             o->stream_size = RememberNamedStreamSizeFromHandleLocked(c, base_node, stream_path.stream_name, o->file);
-            FillInfo(*base_node, ReportsReadOnly(c), info);
+            FillOpenContextInfoLocked(c, *o, info);
         }
 
         *out_ctx = o;
@@ -25375,7 +25434,8 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         *done = 0;
         if (info)
         {
-            FillInfo(*o->node, ReportsReadOnly(c), info);
+            std::lock_guard<std::mutex> lock(c->mutex);
+            FillOpenContextInfoLocked(c, *o, info);
         }
         return STATUS_SUCCESS;
     }
@@ -25390,7 +25450,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     {
         *done = 0;
         std::lock_guard<std::mutex> lock(c->mutex);
-        if (info) FillInfo(*o->node, ReportsReadOnly(c), info);
+        if (info) FillOpenContextInfoLocked(c, *o, info);
         return STATUS_SUCCESS;
     }
 
@@ -25453,7 +25513,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             RememberNamedStreamSizeFromHandleLocked(c, o->node, o->stream_name, o->file);
             if (info)
             {
-                FillInfo(*o->node, ReportsReadOnly(c), info);
+                FillOpenContextInfoLocked(c, *o, info);
             }
         }
         *done = written;
@@ -25844,7 +25904,7 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
         {
             o->stream_size = size;
             RememberNamedStreamSizeFromHandleLocked(c, o->node, o->stream_name, o->file);
-            FillInfo(*o->node, ReportsReadOnly(c), info);
+            FillOpenContextInfoLocked(c, *o, info);
         }
         stream_lock.unlock();
         return UpdateNamedStreamContentTimes(c, o, info);
@@ -28788,7 +28848,12 @@ NTSTATUS CB_GetFileInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* inf
     }
     {
         std::lock_guard<std::mutex> lock(c->mutex);
-        FillInfo(*o->node, ReportsReadOnly(c), info);
+        if (o->named_stream && !o->native_xattr && !o->stream_delete_pending &&
+            o->file != INVALID_HANDLE_VALUE && !HasUnrestoredHydrationLocked(c, o->node))
+        {
+            o->stream_size = RememberNamedStreamSizeFromHandleLocked(c, o->node, o->stream_name, o->file);
+        }
+        FillOpenContextInfoLocked(c, *o, info);
     }
     return STATUS_SUCCESS;
 }
@@ -28833,7 +28898,7 @@ NTSTATUS CB_Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
             FlushFileBuffers(o->file);
             o->stream_size = RememberNamedStreamSizeFromHandleLocked(c, o->node, o->stream_name, o->file);
         }
-        FillInfo(*o->node, ReportsReadOnly(c), info);
+        FillOpenContextInfoLocked(c, *o, info);
         return STATUS_SUCCESS;
     }
 
@@ -29727,6 +29792,22 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         else if (o->named_stream && o->file == INVALID_HANDLE_VALUE)
         {
             const auto error = GetLastError();
+            if (!o->native_xattr && !mutation_access_requested &&
+                (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND))
+            {
+                std::lock_guard<std::mutex> lock(c->mutex);
+                auto bucket = c->named_stream_sizes.find(HydrationStateKey(c, *n));
+                if (bucket != c->named_stream_sizes.end())
+                {
+                    const auto lower_name = ToLowerInvariant(CanonicalStreamName(o->stream_name));
+                    for (auto it = bucket->second.begin(); it != bucket->second.end();)
+                    {
+                        if (ToLowerInvariant(it->first) == lower_name) it = bucket->second.erase(it);
+                        else ++it;
+                    }
+                    if (bucket->second.empty()) c->named_stream_sizes.erase(bucket);
+                }
+            }
             delete o;
             return trace_return(LocalNamedStreamError(error), L"named-stream-open");
         }
@@ -29790,7 +29871,7 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
     callback_scope.Stage("return-file-info");
     {
         std::lock_guard<std::mutex> lock(c->mutex);
-        FillInfo(*n, ReportsReadOnly(c), info);
+        FillOpenContextInfoLocked(c, *o, info);
     }
     *out_ctx = o;
     return trace_return(STATUS_SUCCESS, L"opened", o);
