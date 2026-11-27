@@ -19873,7 +19873,8 @@ bool MetadataStore::PendingMutationsAreDeletesOnly() const noexcept
                pending_mutations_.end(),
                [](const MutationRequest& mutation)
                {
-                   return mutation.operation == MutationOperation::Delete;
+                   return mutation.operation == MutationOperation::Delete ||
+                          mutation.operation == MutationOperation::SetInodeMetadata;
                });
 }
 
@@ -26442,6 +26443,8 @@ void MetadataStore::TrackPendingCloseDelaySummaryMutation(
         break;
     }
     case MutationOperation::SetFileSize:
+    case MutationOperation::SetAllocationSize:
+    case MutationOperation::SetExtendedAttribute:
     {
         const auto object_id = resolve_object_id();
         if (!object_id.has_value() ||
@@ -26466,9 +26469,7 @@ void MetadataStore::TrackPendingCloseDelaySummaryMutation(
     case MutationOperation::RemoveSymbolicLinkTarget:
         pending_close_delay_mixed_valid_ = false;
         break;
-    case MutationOperation::SetExtendedAttribute:
     case MutationOperation::RemoveExtendedAttribute:
-    case MutationOperation::SetAllocationSize:
     case MutationOperation::RestoreDirectoryFromSymbolicLink:
     case MutationOperation::CloneFile:
     case MutationOperation::RewriteCompressedContent:

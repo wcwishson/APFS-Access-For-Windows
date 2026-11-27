@@ -82,7 +82,7 @@ target_include_directories(ApfsAccess.ApfsRwEngine
 
 target_compile_features(ApfsAccess.ApfsRwEngine PUBLIC cxx_std_20)
 
-target_compile_definitions(ApfsAccess.ApfsRwEngine PRIVATE UTF8PROC_EXPORTS Z_PREFIX)
+target_compile_definitions(ApfsAccess.ApfsRwEngine PUBLIC NOMINMAX PRIVATE UTF8PROC_EXPORTS Z_PREFIX)
 
 if(WIN32)
     target_sources(ApfsAccess.ApfsRwEngine PRIVATE src/ApfsFirmlinkProducer.cpp
