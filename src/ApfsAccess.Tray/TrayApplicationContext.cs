@@ -904,6 +904,8 @@ private void TryStartServiceProcessIfMissing()
                         ["APFSACCESS_TRACE_COMMITS"] = Environment.GetEnvironmentVariable("APFSACCESS_TRACE_COMMITS") ?? string.Empty,
                         ["APFSACCESS_TRACE_READS"] = Environment.GetEnvironmentVariable("APFSACCESS_TRACE_READS") ?? string.Empty,
                         ["APFSACCESS_DEFER_CLOSE_COMMITS"] = Environment.GetEnvironmentVariable("APFSACCESS_DEFER_CLOSE_COMMITS") ?? string.Empty,
+                        ["APFSACCESS_DEFER_FRESH_FILE_COHORT"] = Environment.GetEnvironmentVariable("APFSACCESS_DEFER_FRESH_FILE_COHORT") ?? string.Empty,
+                        ["APFSACCESS_DISABLE_FRESH_FILE_COHORT"] = Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT") ?? string.Empty,
                         ["APFSACCESS_DISABLE_CONTENT_WRITEBACK"] = Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_CONTENT_WRITEBACK") ?? string.Empty,
                         ["APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE"] = Environment.GetEnvironmentVariable("APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE") ?? string.Empty,
                         ["APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE"] = Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE") ?? string.Empty,

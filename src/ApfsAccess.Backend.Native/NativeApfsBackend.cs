@@ -2980,6 +2980,8 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
             "APFSACCESS_TRACE_COMMITS",
             "APFSACCESS_TRACE_READS",
             "APFSACCESS_DEFER_CLOSE_COMMITS",
+            "APFSACCESS_DEFER_FRESH_FILE_COHORT",
+            "APFSACCESS_DISABLE_FRESH_FILE_COHORT",
             "APFSACCESS_DISABLE_CONTENT_WRITEBACK",
             "APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE",
             "APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE",
@@ -3008,6 +3010,12 @@ public sealed partial class NativeApfsBackend : IApfsBackend, IContainerMountBac
             string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE")))
         {
             psi.Environment["APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE"] = "1";
+        }
+
+        if (!psi.Environment.ContainsKey("APFSACCESS_DEFER_FRESH_FILE_COHORT") &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT")))
+        {
+            psi.Environment["APFSACCESS_DEFER_FRESH_FILE_COHORT"] = "1";
         }
     }
 

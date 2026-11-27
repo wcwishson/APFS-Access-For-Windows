@@ -23,6 +23,8 @@ public static class Program
         "APFSACCESS_TRACE_COMMITS",
         "APFSACCESS_TRACE_READS",
         "APFSACCESS_DEFER_CLOSE_COMMITS",
+        "APFSACCESS_DEFER_FRESH_FILE_COHORT",
+        "APFSACCESS_DISABLE_FRESH_FILE_COHORT",
         "APFSACCESS_DISABLE_CONTENT_WRITEBACK",
         "APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE",
         "APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE",
@@ -222,6 +224,8 @@ public static class Program
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_TRACE_COMMITS");
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_TRACE_READS");
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_DEFER_CLOSE_COMMITS");
+        PreserveOptionalDiagnosticEnvironment("APFSACCESS_DEFER_FRESH_FILE_COHORT");
+        PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_FRESH_FILE_COHORT");
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_CONTENT_WRITEBACK");
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE");
         PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE");

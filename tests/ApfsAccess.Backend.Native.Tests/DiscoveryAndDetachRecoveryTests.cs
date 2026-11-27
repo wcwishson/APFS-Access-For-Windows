@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using ApfsAccess.Core;
 
@@ -131,5 +132,39 @@ public sealed class DiscoveryAndDetachRecoveryTests
         };
         Assert.Equal("VolumeIncompatibility", evalMethod.Invoke(backend, [MountAccessMode.ReadWrite, "Native",
             NativeWriteValidationState.CanonicalImageValidated, NativeWriteValidationState.CanonicalImageValidated, null, fusionVol]));
+    }
+
+    [Fact]
+    public void PropagateRuntimeScratchEnvironment_EnablesFreshFileCohortByDefaultUnlessDisabled()
+    {
+        var propagate = typeof(NativeApfsBackend).GetMethod(
+            "PropagateRuntimeScratchEnvironment",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+        var prevDefer = Environment.GetEnvironmentVariable("APFSACCESS_DEFER_FRESH_FILE_COHORT");
+        var prevDisable = Environment.GetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT");
+        try
+        {
+            Environment.SetEnvironmentVariable("APFSACCESS_DEFER_FRESH_FILE_COHORT", null);
+            Environment.SetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT", null);
+            var defaultPsi = new ProcessStartInfo("cmd.exe");
+            propagate.Invoke(null, [defaultPsi]);
+            Assert.Equal("1", defaultPsi.Environment["APFSACCESS_DEFER_FRESH_FILE_COHORT"]);
+
+            Environment.SetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT", "1");
+            var disabledPsi = new ProcessStartInfo("cmd.exe");
+            propagate.Invoke(null, [disabledPsi]);
+            Assert.False(disabledPsi.Environment.ContainsKey("APFSACCESS_DEFER_FRESH_FILE_COHORT"));
+
+            Environment.SetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT", null);
+            Environment.SetEnvironmentVariable("APFSACCESS_DEFER_FRESH_FILE_COHORT", "0");
+            var explicitZeroPsi = new ProcessStartInfo("cmd.exe");
+            propagate.Invoke(null, [explicitZeroPsi]);
+            Assert.Equal("0", explicitZeroPsi.Environment["APFSACCESS_DEFER_FRESH_FILE_COHORT"]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("APFSACCESS_DEFER_FRESH_FILE_COHORT", prevDefer);
+            Environment.SetEnvironmentVariable("APFSACCESS_DISABLE_FRESH_FILE_COHORT", prevDisable);
+        }
     }
 }

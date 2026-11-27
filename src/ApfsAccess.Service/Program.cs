@@ -101,6 +101,8 @@ static string ConfigurePortableRuntimeEnvironment()
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_TRACE_COMMITS");
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_TRACE_READS");
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_DEFER_CLOSE_COMMITS");
+    PreserveOptionalDiagnosticEnvironment("APFSACCESS_DEFER_FRESH_FILE_COHORT");
+    PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_FRESH_FILE_COHORT");
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_CONTENT_WRITEBACK");
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE");
     PreserveOptionalDiagnosticEnvironment("APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE");
