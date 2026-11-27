@@ -842,7 +842,9 @@ private void TryStartServiceProcessIfMissing()
             {
                 LogDiagnostic(
                     $"Found {knownStaleServices.Length} stale service process(es) from another payload; requesting clean shutdown before starting current service.");
-                if (!TrySendQuitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult())
+                var shutdownAcknowledged = TrySendQuitAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult() ||
+                    TryQuitStaleServicesViaSiblingCli(knownStaleServices);
+                if (!shutdownAcknowledged)
                 {
                     LogDiagnostic("Stale service shutdown request was not acknowledged; delaying service replacement.");
                     DisposeProcesses(runningServices);
@@ -984,6 +986,113 @@ private void TryStartServiceProcessIfMissing()
         }
 
         return false;
+    }
+
+    internal static IReadOnlyList<string> GetSiblingCliCandidatesForServicePath(string serviceExecutablePath)
+    {
+        if (string.IsNullOrWhiteSpace(serviceExecutablePath))
+        {
+            return [];
+        }
+
+        string normalizedServicePath;
+        try
+        {
+            normalizedServicePath = Path.GetFullPath(serviceExecutablePath);
+        }
+        catch
+        {
+            return [];
+        }
+
+        var serviceDirectory = Path.GetDirectoryName(normalizedServicePath);
+        if (string.IsNullOrWhiteSpace(serviceDirectory))
+        {
+            return [];
+        }
+
+        var candidates = new List<string>
+        {
+            Path.Combine(serviceDirectory, "ApfsAccess.Cli.exe"),
+        };
+        if (string.Equals(Path.GetFileName(serviceDirectory), "service", StringComparison.OrdinalIgnoreCase))
+        {
+            var packageRoot = Directory.GetParent(serviceDirectory)?.FullName;
+            if (!string.IsNullOrWhiteSpace(packageRoot))
+            {
+                candidates.Add(Path.Combine(packageRoot, "cli", "ApfsAccess.Cli.exe"));
+            }
+        }
+
+        return candidates.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private bool TryQuitStaleServicesViaSiblingCli(IEnumerable<Process> staleServices)
+    {
+        var anyAttempted = false;
+        var anySucceeded = false;
+        var seenCliPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var service in staleServices)
+        {
+            var servicePath = TryGetProcessExecutablePath(service);
+            if (string.IsNullOrWhiteSpace(servicePath))
+            {
+                continue;
+            }
+
+            foreach (var cliPath in GetSiblingCliCandidatesForServicePath(servicePath))
+            {
+                if (!File.Exists(cliPath) || !seenCliPaths.Add(cliPath))
+                {
+                    continue;
+                }
+
+                anyAttempted = true;
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = cliPath,
+                        WorkingDirectory = Path.GetDirectoryName(cliPath) ?? AppContext.BaseDirectory,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    };
+                    psi.ArgumentList.Add("quit");
+                    psi.ArgumentList.Add("--timeout-ms");
+                    psi.ArgumentList.Add("10000");
+
+                    using var cli = Process.Start(psi);
+                    if (cli is null)
+                    {
+                        continue;
+                    }
+
+                    if (!cli.WaitForExit(12000))
+                    {
+                        try { cli.Kill(entireProcessTree: true); } catch { }
+                        LogDiagnostic($"Sibling CLI quit timed out for stale service payload '{cliPath}'.");
+                        continue;
+                    }
+
+                    if (cli.ExitCode == 0)
+                    {
+                        LogDiagnostic($"Stale service accepted clean quit through sibling CLI '{cliPath}'.");
+                        anySucceeded = true;
+                        break;
+                    }
+
+                    LogDiagnostic($"Sibling CLI quit exited with code {cli.ExitCode} for '{cliPath}'.");
+                }
+                catch (Exception ex)
+                {
+                    LogDiagnostic($"Sibling CLI quit invocation failed for '{cliPath}': {ex.Message}");
+                }
+            }
+        }
+
+        return anyAttempted && anySucceeded;
     }
 
     private static string? TryGetProcessExecutablePath(Process process)

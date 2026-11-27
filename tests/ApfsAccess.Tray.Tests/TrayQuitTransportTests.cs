@@ -30,6 +30,27 @@ public sealed class TrayQuitTransportTests
         Assert.Contains("ExitTrayForShutdown();", method);
     }
 
+    [Fact]
+    public void SiblingCliCandidates_ResolvePackagedAndSplitServiceLayouts()
+    {
+        var singleFolder = TrayApplicationContext.GetSiblingCliCandidatesForServicePath(
+            @"D:\ApfsAccessPortable\payload-old\ApfsAccess.Service.exe");
+        Assert.Equal(
+            [Path.GetFullPath(@"D:\ApfsAccessPortable\payload-old\ApfsAccess.Cli.exe")],
+            singleFolder);
+
+        var splitLayout = TrayApplicationContext.GetSiblingCliCandidatesForServicePath(
+            @"D:\ApfsAccessPortable\artifacts\publish\service\ApfsAccess.Service.exe");
+        Assert.Equal(
+            [
+                Path.GetFullPath(@"D:\ApfsAccessPortable\artifacts\publish\service\ApfsAccess.Cli.exe"),
+                Path.GetFullPath(@"D:\ApfsAccessPortable\artifacts\publish\cli\ApfsAccess.Cli.exe"),
+            ],
+            splitLayout);
+
+        Assert.Empty(TrayApplicationContext.GetSiblingCliCandidatesForServicePath(string.Empty));
+    }
+
     private static string ReadTrayApplicationContextSource()
         => File.ReadAllText(FindRepositoryFile(
             "src",
