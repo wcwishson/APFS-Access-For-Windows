@@ -68,6 +68,7 @@ docs/native-write-roadmap.md
 docs/performance-baselines.md
 docs/read-write-optimization-plan.md
 scripts/.scratch-*
+scripts/run_consumer_shell_matrix.ps1
 scripts/snapshot_supervision_selftest.js
 scripts/build_fshost_credential_probe.ps1
 scripts/test_fshost_credential_transport.ps1

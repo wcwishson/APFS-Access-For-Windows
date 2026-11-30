@@ -142,12 +142,7 @@ public sealed class WinFspMountController : IAsyncDisposable, IDisposable
         {
             candidates.Add(Path.Combine(root, "artifacts", "native", "Release", "ApfsAccess.FsHost.exe"));
             candidates.Add(Path.Combine(root, "artifacts", "publish", "click-run", "ApfsAccess.FsHost.exe"));
-            candidates.Add(Path.Combine(root, "tmp", "consumer-reliability", "native-host", "Release", "ApfsAccess.FsHost.exe"));
         }
-        candidates.Add(@"D:\Codex\APFS Access\artifacts\native\Release\ApfsAccess.FsHost.exe");
-        candidates.Add(@"D:\Codex\APFS Access\artifacts\publish\click-run\ApfsAccess.FsHost.exe");
-        candidates.Add(@"D:\ApfsAccessScratch\swarm-fshost-build\Release\ApfsAccess.FsHost.exe");
-        candidates.Add(@"D:\Codex\APFS Access\tmp\consumer-reliability\native-host\Release\ApfsAccess.FsHost.exe");
 
         foreach (var candidate in candidates.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -170,14 +165,11 @@ public sealed class WinFspMountController : IAsyncDisposable, IDisposable
             candidates.Add(envPath);
         }
 
-        candidates.Add(@"D:\ApfsAccessScratch\swarm-fshost-build\ApfsAccess.ApfsRwEngine\Release\ApfsObserver.exe");
-        candidates.Add(@"D:\ApfsAccessScratch\swarm-mount-build\Release\ApfsObserver.exe");
         foreach (var root in EnumerateSearchRoots())
         {
             candidates.Add(Path.Combine(root, "artifacts", "native", "Release", "ApfsObserver.exe"));
             candidates.Add(Path.Combine(root, "build", "ApfsAccess.ApfsRwEngine", "Release", "ApfsObserver.exe"));
         }
-        candidates.Add(@"D:\Codex\APFS Access\artifacts\native\Release\ApfsObserver.exe");
 
         foreach (var candidate in candidates.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase))
         {

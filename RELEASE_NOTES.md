@@ -1,5 +1,61 @@
 # APFS Access Release Notes
 
+## APFS Access 1.0.7
+
+APFS Access 1.0.7 focuses on smooth day-to-day Windows File Explorer usability, clearer controls, much stronger drive recovery, and a refreshed look for the desktop dashboard and system tray.
+
+### Download
+
+Most users should download:
+
+- `APFS Access.exe` (Single-file portable click-and-run application)
+
+Advanced users can also download:
+
+- `APFSAccess-1.0.7-win-x64-click-run.zip` (Unpackaged bundle with helper scripts and `README_RUN.txt`)
+- `APFSAccess-1.0.7-sha256.txt` (SHA-256 verification checksums)
+
+---
+
+### What's New in 1.0.7
+
+1. **Read-Write Physical Drives Ready Out of the Box:**
+   - Supported unencrypted physical APFS data drives now mount ready for full Windows File Explorer reading and writing after safety checks pass.
+   - Smoother everyday File Explorer copy, paste, cut, move, rename, folder creation, and deletion workflows, including better handling of downloaded files with Windows alternate data streams.
+
+2. **Individual Volume Unmounting (No More Sibling Disconnects):**
+   - Ejecting or unmounting a single volume in a multi-volume APFS drive now disconnects only that volume while keeping your other mounted volumes on the same disk online and writable.
+   - Container-wide and whole-device eject options remain available when you want to detach everything together.
+
+3. **Cleaner Dashboard & Working Device Actions:**
+   - Removed permanently grayed-out image-only buttons when viewing ordinary physical drives so every visible button has a real purpose.
+   - Fixed physical disk and container selection so **`Eject device`**, right-click **`Eject Physical Device`**, **`Rescan device`**, **`Copy Device ID`**, and capacity bars reliably match connected drives.
+
+4. **More Reliable `Fix` Recovery:**
+   - **`Fix`** now works directly from idle or unrecognized drive problem cards as well as the system tray menu, clears temporary retry waits when clicked manually, and cleanly recovers multi-volume drives that previously fell back to read-only.
+
+5. **Redesigned App, Taskbar & Tray Icons:**
+   - Replaced the legacy taskbar/window icon and status tray icons with new high-resolution artwork so status states (idle, green read-write, yellow read-only, error) are crisp and easy to spot.
+
+6. **One-Click Problem Reporting & Plain-English Errors:**
+   - Replaced cryptic internal error codes with clearer guidance in dialogs and added **`Copy GitHub Report`** in the dashboard inspector for effortless issue reporting.
+
+7. **Self-Healing Startup & Cleaner Upgrades:**
+   - **`APFS Access.exe`** now verifies every extracted app component with SHA-256 on launch, repairs incomplete files automatically, and reliably shuts down stale background services when switching or updating versions.
+
+---
+
+### Everyday Use
+
+- **Green** means the volume is mounted read/write and healthy.
+- **Yellow** means the volume is mounted read-only (safe for browsing and copying files out).
+- **Orange** means mounted with an attention notice.
+- **Blue** means file changes are still finishing.
+- **Red** means a problem needs attention — click **`Fix`** or **`Rescan devices`**.
+- Always click **`Eject`** before unplugging a drive so pending changes save cleanly.
+
+---
+
 ## APFS Access 1.0.6
 
 APFS Access 1.0.6 is a major feature release that directly tackles the primary limitations of 1.0.5 and earlier versions. It introduces encrypted APFS volume support (passwords and recovery keys), APFS snapshot browsing and management, Apple Fusion drive pairing, volume management (renaming, quotas, resize), macOS System/Data firmlink navigation, an interactive visual disk-and-container hierarchy, automatic drive-letter remounting with in-use safety warnings, and background weekly update checks.
