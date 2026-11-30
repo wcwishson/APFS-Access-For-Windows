@@ -5,7 +5,7 @@
     <UseWindowsForms>true</UseWindowsForms>
     <PublishTrimmed>false</PublishTrimmed>
     <AssemblyName>APFS Access</AssemblyName>
-    <ApplicationIcon>..\..\assets\icons\tray_idle.ico</ApplicationIcon>
+    <ApplicationIcon>..\..\assets\icons\app.ico</ApplicationIcon>
     <PortablePayloadZip Condition="'$(PortablePayloadZip)'==''">$(MSBuildProjectDirectory)\click-run-payload.zip</PortablePayloadZip>
   </PropertyGroup>
 

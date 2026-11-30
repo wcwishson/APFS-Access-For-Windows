@@ -50,7 +50,7 @@ public static partial class DriveDashboardPresenter
                     Summary: BuildIdleSummary(payload),
                     CanOpen: false,
                     CanEject: false,
-                    CanFix: payload.ConnectedInventory is null && idleState is (DriveDashboardState.Attention or DriveDashboardState.Problem),
+                    CanFix: idleState is (DriveDashboardState.Attention or DriveDashboardState.Problem),
                     Details: BuildIdleDetails(payload),
                     FixGuidance: BuildFixGuidance(idleState, payload), IsMounted: false)
             ];

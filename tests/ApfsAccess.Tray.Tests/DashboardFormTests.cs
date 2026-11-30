@@ -157,6 +157,111 @@ public sealed class DashboardFormTests
     });
 
     [Fact]
+    public void SelectingSingleVolumeHidesContainerUnmountAndRoutesToolbarUnmountAndMountToVolumeOnly() => Sta(() =>
+    {
+        static bool IsLocallyVisible(Control control) =>
+            (bool)typeof(Control).GetMethod("GetState", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(control, [2])!;
+
+        var containerMounts = new List<(string DeviceId, string ContainerUuid)>();
+        var containerUnmounts = new List<(string DeviceId, string ContainerUuid)>();
+        var volumeMounts = new List<string>();
+        var volumeEjects = new List<string>();
+        string? copied = null;
+        using var form = new DashboardForm(
+            _ => Task.CompletedTask,
+            _ => Task.CompletedTask,
+            _ => Task.CompletedTask,
+            mountVolumeAsync: row => { volumeMounts.Add(row.VolumeId); return Task.CompletedTask; },
+            rescanAsync: () => Task.CompletedTask,
+            ejectVolumeAsync: row => { volumeEjects.Add(row.VolumeId); return Task.CompletedTask; },
+            mountContainerAsync: (d, c) => { containerMounts.Add((d, c)); return Task.CompletedTask; },
+            unmountContainerAsync: (d, c) => { containerUnmounts.Add((d, c)); return Task.CompletedTask; },
+            ejectDeviceAsync: _ => Task.CompletedTask,
+            verifyVolumeAsync: _ => Task.CompletedTask,
+            manageVolumeAsync: _ => Task.CompletedTask,
+            snapshotsVolumeAsync: _ => Task.CompletedTask,
+            createVolumeAsync: (_, _) => Task.CompletedTask,
+            deleteVolumeAsync: _ => Task.CompletedTask,
+            resizeImageAsync: _ => Task.CompletedTask,
+            formatImageAsync: _ => Task.CompletedTask,
+            copyText: text => copied = text);
+
+        form.ApplyStatus(ContainerMounted());
+        var tree = Controls(form).OfType<TreeView>().Single();
+        _ = tree.Handle;
+        var betaNode = TopologyTreeRefreshTestNodes(tree.Nodes)
+            .Single(n => n.Tag is TopologyDashboardNode { Row.VolumeId: @"\\.\PhysicalDrive2|Backup" });
+        tree.SelectedNode = betaNode;
+
+        var containerUnmount = Controls(form).OfType<Button>().Single(b => b.Text == "Unmount container");
+        var containerMount = Controls(form).OfType<Button>().Single(b => b.Text == "Mount container");
+        var volumeMount = Controls(form).OfType<Button>().Single(b => b.Text == "Mount volume");
+        var volumeUnmount = Controls(form).OfType<Button>().Single(b => b.Text == "Unmount volume");
+        var snapshots = Controls(form).OfType<Button>().Single(b => b.Text == "Volume snapshots");
+        var manage = Controls(form).OfType<Button>().Single(b => b.Text == "Manage volume");
+        var delete = Controls(form).OfType<Button>().Single(b => b.Text == "Delete image volume");
+        var resize = Controls(form).OfType<Button>().Single(b => b.Text == "Resize image container");
+        var format = Controls(form).OfType<Button>().Single(b => b.Text == "Format image container");
+
+        Assert.False(containerUnmount.Enabled);
+        Assert.False(IsLocallyVisible(containerUnmount));
+        Assert.False(containerMount.Enabled);
+        Assert.False(IsLocallyVisible(containerMount));
+        Assert.False(volumeMount.Enabled);
+        Assert.False(IsLocallyVisible(volumeMount));
+        Assert.True(volumeUnmount.Enabled);
+        Assert.True(IsLocallyVisible(volumeUnmount));
+        foreach (var unavailable in new[] { snapshots, manage, delete, resize, format })
+        {
+            Assert.False(unavailable.Enabled);
+            Assert.False(IsLocallyVisible(unavailable));
+        }
+
+        Click(volumeUnmount);
+        Assert.Empty(containerUnmounts);
+        Assert.Equal([@"\\.\PhysicalDrive2|Backup"], volumeEjects);
+
+        // Partial container state: Main mounted, Backup unmounted -> Backup gets "Mount volume" only.
+        var fullMounted = ContainerMounted();
+        var partialStatus = fullMounted with
+        {
+            MountPoints = ["E:\\"],
+            MountedVolumes = [fullMounted.MountedVolumes![0]]
+        };
+        form.ApplyStatus(partialStatus);
+        var backupUnmounted = TopologyTreeRefreshTestNodes(tree.Nodes)
+            .Single(n => n.Tag is TopologyDashboardNode { Row.VolumeId: @"\\.\PhysicalDrive2|Backup" });
+        tree.SelectedNode = backupUnmounted;
+        Assert.False(volumeUnmount.Enabled);
+        Assert.False(IsLocallyVisible(volumeUnmount));
+        Assert.True(volumeMount.Enabled);
+        Assert.True(IsLocallyVisible(volumeMount));
+        Assert.False(containerMount.Enabled);
+        Assert.False(containerUnmount.Enabled);
+
+        Click(volumeMount);
+        Assert.Empty(containerMounts);
+        Assert.Equal([@"\\.\PhysicalDrive2|Backup"], volumeMounts);
+
+        // Selecting physical device exposes Eject Physical Device, Rescan device, and Copy Device ID in context menu.
+        SelectDeviceNode(form);
+        typeof(DashboardForm).GetMethod("PopulateContextMenu", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(form, null);
+        var menuItems = tree.ContextMenuStrip!.Items.OfType<ToolStripMenuItem>().Select(i => i.Text).ToArray();
+        Assert.Contains("Unmount Container", menuItems);
+        Assert.Contains("Eject Physical Device", menuItems);
+        Assert.Contains("Rescan device", menuItems);
+        Assert.Contains("Copy Device ID", menuItems);
+
+        // GitHub report uses live ConnectedInventory topology even when _lastTopology is null.
+        var verificationStatus = ContainerVerificationFixture.Status();
+        form.ApplyStatus(verificationStatus);
+        SelectVerificationContainer(form);
+        Click(Controls(form).OfType<Button>().Single(b => b.Text == "Copy GitHub Report"));
+        Assert.NotNull(copied);
+        Assert.Contains("### APFS Container Topology", copied, StringComparison.Ordinal);
+    });
+
+    [Fact]
     public void UnavailableContainerActionsRenderDisabledWithRefusalReason() => Sta(() =>
     {
         using var form = new DashboardForm(_ => Task.CompletedTask, _ => Task.CompletedTask, _ => Task.CompletedTask,
@@ -573,6 +678,33 @@ public sealed class DashboardFormTests
             .Single(n => n.Tag is TopologyDashboardNode { Row: not null });
         var verify = Controls(form).OfType<Button>().Single(b => b.Text == "Verify volume");
         Assert.True(verify.Enabled); Click(verify); Assert.Equal(renamed, verified); Assert.False(form.Visible);
+    });
+    [Fact]
+    public void IdleProblemCardWithConnectedInventoryEnablesFixButtonAndInvokesGlobalFix() => Sta(() =>
+    {
+        var fixedIds = new List<string?>();
+        var mountedCalls = 0;
+        using var form = new DashboardForm(
+            _ => Task.CompletedTask,
+            _ => Task.CompletedTask,
+            id => { fixedIds.Add(id); return Task.CompletedTask; },
+            mountVolumeAsync: _ => { mountedCalls++; return Task.CompletedTask; });
+        form.ApplyStatus(new StatusChangedPayload(
+            RuntimeState.Error,
+            [],
+            "USB APFS container failed to mount automatically.",
+            DateTime.UtcNow,
+            ["'Beta' is safely ejected or failed initial recognition."],
+            false,
+            [],
+            ConnectedInventory: []));
+        var fix = Controls(form).OfType<Button>().Single(b => b.Text == "Fix");
+        Assert.True(fix.Enabled);
+        Assert.DoesNotContain(Controls(form).OfType<Button>(), b => b.Text == "Mount");
+        Click(fix);
+        var fixedTarget = Assert.Single(fixedIds);
+        Assert.Null(fixedTarget);
+        Assert.Equal(0, mountedCalls);
     });
     private static StatusChangedPayload Mounted() => new(RuntimeState.MountedRo, ["R:\\"], null,
         DateTime.UtcNow, [], false, [], MountedVolumes: [new("device|volume", "R:\\", "Volume", "device", "Disk", MountAccessMode.ReadOnly)]);

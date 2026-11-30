@@ -37,7 +37,8 @@ public sealed partial class AgentControlCommandExecutor
             {
                 // Only the existing exact mount path may bootstrap or replace an owner.
                 operation = await _worker.EnsureMountedExactAsync(target.DeviceId, target.VolumeId,
-                    MountAccessMode.ReadWrite, token, target.RecoveryIdentity, target).ConfigureAwait(false);
+                    MountAccessMode.ReadWrite, token, target.RecoveryIdentity, target,
+                    allowDegradedCohortRecovery: true).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             { operation = (false, "Fix was cancelled before admitted mount completion."); }

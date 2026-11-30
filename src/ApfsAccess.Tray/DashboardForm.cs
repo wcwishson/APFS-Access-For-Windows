@@ -46,6 +46,8 @@ public sealed class DashboardForm : Form
     private readonly Button _containerManageButton;
     private readonly Button _containerCreateButton;
     private readonly Button _memberHealthButton;
+    private readonly Button _volumeMountButton;
+    private readonly Button _volumeUnmountButton;
     private readonly Button _volumeSnapshotsButton;
     private readonly Button _volumeManageButton;
     private readonly Button _volumeVerifyButton;
@@ -341,6 +343,14 @@ public sealed class DashboardForm : Form
         StyleToolbarButton(_containerCreateButton);
         _containerCreateButton.Click += (_, _) => RunContainerActionAsync(_createVolumeAsync, "Planning image volume...");
 
+        _volumeMountButton = new Button { Text = "Mount volume", Enabled = false, Visible = false };
+        StyleToolbarButton(_volumeMountButton);
+        _volumeMountButton.Click += (_, _) => RunVolumeMountAction();
+
+        _volumeUnmountButton = new Button { Text = "Unmount volume", Enabled = false, Visible = false };
+        StyleToolbarButton(_volumeUnmountButton);
+        _volumeUnmountButton.Click += (_, _) => RunVolumeUnmountAction();
+
         _volumeSnapshotsButton = new Button { Text = "Volume snapshots", Enabled = false, Visible = false,
             AccessibleDescription = DriveDashboardPresenter.VolumeUnavailableActionReason("snapshots") };
         StyleToolbarButton(_volumeSnapshotsButton);
@@ -421,6 +431,8 @@ public sealed class DashboardForm : Form
         _memberPanel.Controls.Add(_containerManageButton);
         _memberPanel.Controls.Add(_imageResizeButton); _memberPanel.Controls.Add(_imageFormatButton);
         _memberPanel.Controls.Add(_containerCreateButton);
+        _memberPanel.Controls.Add(_volumeMountButton);
+        _memberPanel.Controls.Add(_volumeUnmountButton);
         _memberPanel.Controls.Add(_volumeSnapshotsButton);
         _memberPanel.Controls.Add(_volumeManageButton);
         _memberPanel.Controls.Add(_volumeVerifyButton);
@@ -747,7 +759,39 @@ public sealed class DashboardForm : Form
 
     private void ShowSelectedNode()
     {
-        if (_topologyTree.SelectedNode?.Tag is not TopologyDashboardNode node) return;
+        var fallbackRows = _lastAppliedStatus is { } lastStatus
+            ? DriveDashboardPresenter.BuildRows(lastStatus).Where(static r => string.IsNullOrEmpty(r.VolumeId)).ToArray()
+            : [];
+        if (_topologyTree.SelectedNode?.Tag is not TopologyDashboardNode node)
+        {
+            _memberPanel?.SuspendLayout();
+            try
+            {
+                _members.Items.Clear();
+                _members.Visible = false;
+                _memberButton.Enabled = false;
+                _memberButton.Visible = false;
+                ReconcileContainerButtons(null);
+                var summaryText = fallbackRows.Length > 0
+                    ? fallbackRows[0].Summary + (fallbackRows[0].Details.Count > 0 ? "\r\n\r\n" + string.Join("\r\n", fallbackRows[0].Details) : string.Empty)
+                    : "No APFS drives mounted.";
+                if (_nodeDetails.Text != summaryText) _nodeDetails.Text = summaryText;
+                ReconcileRows(fallbackRows);
+                UpdateStorageBar(null);
+                AdjustMemberPanelHeight();
+                if (_contentSplit is not null)
+                {
+                    var hasRows = fallbackRows.Length > 0;
+                    if (_contentSplit.Panel1Collapsed != !hasRows) _contentSplit.Panel1Collapsed = !hasRows;
+                    if (hasRows && !_userAdjustedContentSplit) AdjustContentSplitDistance();
+                }
+            }
+            finally
+            {
+                _memberPanel?.ResumeLayout(true);
+            }
+            return;
+        }
 
         _memberPanel?.SuspendLayout();
         try
@@ -784,6 +828,10 @@ public sealed class DashboardForm : Form
                 : (_selectedContainerRows is { Count: > 0 } containerRows
                     ? containerRows
                     : CollectDescendantRows(_topologyTree.SelectedNode));
+            if (rowsToDisplay.Count == 0 && node.ParentId is null && _topologyTree.Nodes.Count <= 1 && fallbackRows.Length > 0)
+            {
+                rowsToDisplay = fallbackRows;
+            }
 
             ReconcileRows(rowsToDisplay);
             UpdateStorageBar(_topologyTree.SelectedNode);
@@ -822,10 +870,25 @@ public sealed class DashboardForm : Form
         var containerSelected = false;
         var isDeviceNode = selected?.Tag is TopologyDashboardNode devNode &&
             devNode.Row is null &&
-            (devNode.Id.StartsWith("apfs-disk:", StringComparison.Ordinal) ||
-             devNode.Id.StartsWith("inventory-device:", StringComparison.Ordinal));
+            IsDeviceNodeId(devNode.Id);
+        var isPartitionOrStore = false;
+        var volumeSelected = false;
+        if (selected?.Tag is TopologyDashboardNode node)
+        {
+            var nodeId = UnwrapNodeId(node.Id);
+            if (nodeId.StartsWith("apfs-part:", StringComparison.Ordinal) ||
+                nodeId.StartsWith("apfs-store:", StringComparison.Ordinal) ||
+                nodeId.StartsWith("registered-store:", StringComparison.Ordinal))
+            {
+                isPartitionOrStore = true;
+            }
+            if (node.Row is not null || nodeId.StartsWith("apfs-vol:", StringComparison.Ordinal) || nodeId.StartsWith("inventory-volume:", StringComparison.Ordinal))
+            {
+                volumeSelected = true;
+            }
+        }
 
-        if (selected is not null)
+        if (selected is not null && !volumeSelected)
         {
             var rows = CollectDescendantRows(selected);
             if (DriveDashboardPresenter.TryResolveContainerTarget(rows, out var deviceId, out var containerUuid))
@@ -841,27 +904,8 @@ public sealed class DashboardForm : Form
 
             if (isDeviceNode && DriveDashboardPresenter.TryResolveDeviceTarget(rows, out var deviceOnlyId))
             {
+                _selectedDeviceId = deviceOnlyId;
                 canEjectDevice = _ejectDeviceAsync is not null && DriveDashboardPresenter.DeviceEjectAvailable(rows);
-                if (canEjectDevice)
-                {
-                    _selectedDeviceId = deviceOnlyId;
-                }
-            }
-        }
-
-        var isPartitionOrStore = false;
-        var volumeSelected = false;
-        if (selected?.Tag is TopologyDashboardNode node)
-        {
-            if (node.Id.StartsWith("apfs-part:", StringComparison.Ordinal) ||
-                node.Id.StartsWith("apfs-store:", StringComparison.Ordinal) ||
-                node.Id.StartsWith("registered-store:", StringComparison.Ordinal))
-            {
-                isPartitionOrStore = true;
-            }
-            if (node.Row is not null || node.Id.StartsWith("apfs-vol:", StringComparison.Ordinal) || node.Id.StartsWith("inventory-volume:", StringComparison.Ordinal))
-            {
-                volumeSelected = true;
             }
         }
 
@@ -885,43 +929,64 @@ public sealed class DashboardForm : Form
         var verifyReason = DriveDashboardPresenter.ContainerUnavailableActionReason("container-verify");
         if (verifyContainerSelected && _lastAppliedStatus is { } status && _selectedContainerRows is { } verifyRows)
             ContainerVolumeVerification.TryCapture(status, verifyRows, out _selectedContainerVerification, out verifyReason);
-        _containerVerifyButton.Visible = verifyContainerSelected;
-        _containerVerifyButton.Enabled = _actionsEnabled && _verifyContainerAsync is not null && _selectedContainerVerification is not null;
+        var canContainerVerify = verifyContainerSelected && _verifyContainerAsync is not null && _selectedContainerVerification is not null;
+        _containerVerifyButton.Visible = canContainerVerify;
+        _containerVerifyButton.Enabled = _actionsEnabled && canContainerVerify;
         _containerVerifyButton.AccessibleDescription = verifyReason;
-        _containerManageButton.Visible = containerSelected;
         var canManage = false;
         var managementReason = DriveDashboardPresenter.ContainerUnavailableActionReason("container-manage");
-        if (_lastAppliedStatus is { } managementStatus && _selectedContainerRows is { } managementRows &&
+        if (containerSelected && _lastAppliedStatus is { } managementStatus && _selectedContainerRows is { } managementRows &&
             DriveDashboardPresenter.ContainerManageAvailable(managementRows))
         {
             try { var selection = ContainerManagementSelection.Capture(managementStatus, managementRows);
                 canManage = selection.Capability.IsAvailable; managementReason = selection.Capability.Reason; }
             catch (InvalidOperationException ex) { managementReason = ex.Message; }
         }
+        var canContainerManage = containerSelected && _manageVolumeAsync is not null && canManage;
         _containerManageButton.AccessibleDescription = managementReason;
-        _containerManageButton.Enabled = _actionsEnabled && _manageVolumeAsync is not null && canManage;
+        _containerManageButton.Visible = canContainerManage;
+        _containerManageButton.Enabled = _actionsEnabled && canContainerManage;
         _memberHealthButton.Visible = isPartitionOrStore;
-        _volumeSnapshotsButton.Visible = volumeSelected;
-        _volumeManageButton.Visible = volumeSelected;
         var selectedRow = (selected?.Tag as TopologyDashboardNode)?.Row;
-        _volumeSnapshotsButton.Enabled = _actionsEnabled && _snapshotsVolumeAsync is not null &&
+        var canVolumeMount = volumeSelected && _mountVolumeAsync is not null &&
+            selectedRow is { IsMounted: false, CanMount: true };
+        _volumeMountButton.Visible = canVolumeMount;
+        _volumeMountButton.Enabled = _actionsEnabled && canVolumeMount;
+        var canVolumeUnmount = volumeSelected && selectedRow is { IsMounted: true, CanEject: true };
+        _volumeUnmountButton.Visible = canVolumeUnmount;
+        _volumeUnmountButton.Enabled = _actionsEnabled && canVolumeUnmount;
+        _volumeUnmountButton.AccessibleDescription = selectedRow is { IsMounted: true, CanEject: true }
+            ? $"Unmount only {selectedRow.VolumeName} without unmounting sibling volumes."
+            : "Select a mounted APFS volume to unmount only that volume.";
+        var canSnapshots = volumeSelected && _snapshotsVolumeAsync is not null &&
             selectedRow is { } snapshotRow && (snapshotRow.CanVerifyOffline || snapshotRow.CanListSnapshots || snapshotRow.CanRecoverSnapshots);
-        _volumeManageButton.Enabled = _actionsEnabled && _manageVolumeAsync is not null && selectedRow?.CanManageOffline == true;
-        _volumeVerifyButton.Visible = volumeSelected;
-        _volumeVerifyButton.Enabled = _actionsEnabled && _verifyVolumeAsync is not null && selectedRow is { } verifyRow && (verifyRow.CanVerifyOffline || verifyRow.CanVerifyLive);
+        _volumeSnapshotsButton.Visible = canSnapshots;
+        _volumeSnapshotsButton.Enabled = _actionsEnabled && canSnapshots;
+        var canVolumeManage = volumeSelected && _manageVolumeAsync is not null && selectedRow?.CanManageOffline == true;
+        _volumeManageButton.Visible = canVolumeManage;
+        _volumeManageButton.Enabled = _actionsEnabled && canVolumeManage;
+        var canVolumeVerify = volumeSelected && _verifyVolumeAsync is not null &&
+            selectedRow is { } verifyRow && (verifyRow.CanVerifyOffline || verifyRow.CanVerifyLive);
+        _volumeVerifyButton.Visible = canVolumeVerify;
+        _volumeVerifyButton.Enabled = _actionsEnabled && canVolumeVerify;
         _profileVerifyButton.Visible=volumeSelected && (selectedRow?.RegisteredImage is not null || selectedRow?.RegisteredFusion is not null);
         _profileVerifyButton.Enabled=_actionsEnabled && _verifyProfileAsync is not null && selectedRow is not null && DriveDashboardPresenter.CanVerifyCurrentProfile(selectedRow);
         var profileReason=selectedRow is null?null:DriveDashboardPresenter.ProfileVerificationUnavailableReason(selectedRow);
         _profileVerifyButton.AccessibleDescription=profileReason;
         _profileVerifyButton.Text=profileReason is null?"Verify current profile":selectedRow?.RegisteredFusion is not null?"Unmount pair to verify":"Lock image to verify";
-        _volumeDeleteButton.Visible = volumeSelected;
-        _volumeDeleteButton.Enabled = _actionsEnabled && _deleteVolumeAsync is not null && selectedRow?.CanManageTopologyImage == true;
-        _imageResizeButton.Visible = _imageFormatButton.Visible = volumeSelected;
-        _imageResizeButton.Enabled = _actionsEnabled && _resizeImageAsync is not null && selectedRow?.CanResizeImage == true;
-        _imageFormatButton.Enabled = _actionsEnabled && _formatImageAsync is not null && selectedRow?.CanFormatImage == true;
-        _containerCreateButton.Visible = containerSelected;
-        _containerCreateButton.Enabled = _actionsEnabled && _createVolumeAsync is not null && containerSelected &&
+        var canVolumeDelete = volumeSelected && _deleteVolumeAsync is not null && selectedRow?.CanManageTopologyImage == true;
+        _volumeDeleteButton.Visible = canVolumeDelete;
+        _volumeDeleteButton.Enabled = _actionsEnabled && canVolumeDelete;
+        var canImageResize = volumeSelected && _resizeImageAsync is not null && selectedRow?.CanResizeImage == true;
+        var canImageFormat = volumeSelected && _formatImageAsync is not null && selectedRow?.CanFormatImage == true;
+        _imageResizeButton.Visible = canImageResize;
+        _imageFormatButton.Visible = canImageFormat;
+        _imageResizeButton.Enabled = _actionsEnabled && canImageResize;
+        _imageFormatButton.Enabled = _actionsEnabled && canImageFormat;
+        var canContainerCreate = containerSelected && _createVolumeAsync is not null &&
             _selectedContainerRows is { Count: > 0 } members && members.All(r => r.CanManageTopologyImage);
+        _containerCreateButton.Visible = canContainerCreate;
+        _containerCreateButton.Enabled = _actionsEnabled && canContainerCreate;
         if (_rescanDevicesButton is not null)
         {
             _rescanDevicesButton.Text = isDeviceNode ? "Rescan device" : "Rescan devices";
@@ -941,14 +1006,26 @@ public sealed class DashboardForm : Form
         return rows;
     }
 
+    private static string UnwrapNodeId(string rawId)
+    {
+        if (rawId.StartsWith('['))
+        {
+            try { return System.Text.Json.JsonSerializer.Deserialize<string[]>(rawId)?.LastOrDefault() ?? string.Empty; }
+            catch (System.Text.Json.JsonException) { return string.Empty; }
+        }
+        return rawId;
+    }
+
+    private static bool IsDeviceNodeId(string rawId)
+    {
+        var id = UnwrapNodeId(rawId);
+        return id.StartsWith("apfs-disk:", StringComparison.Ordinal) ||
+            id.StartsWith("inventory-device:", StringComparison.Ordinal);
+    }
+
     private static bool IsContainerNode(TopologyDashboardNode node)
     {
-        var id = node.Id;
-        if (id.StartsWith('['))
-        {
-            try { id = System.Text.Json.JsonSerializer.Deserialize<string[]>(id)?.LastOrDefault() ?? string.Empty; }
-            catch (System.Text.Json.JsonException) { return false; }
-        }
+        var id = UnwrapNodeId(node.Id);
         return node.Row is null && (id.StartsWith("apfs-container:", StringComparison.Ordinal) ||
             id.StartsWith("registered-container:", StringComparison.Ordinal));
     }
@@ -957,6 +1034,25 @@ public sealed class DashboardForm : Form
     {
         if (action is null || _topologyTree.SelectedNode?.Tag is not TopologyDashboardNode { Row: { } row }) return;
         _ = RunActionAsync(message, () => action(row));
+    }
+
+    private void RunVolumeMountAction()
+    {
+        if (_actionsEnabled && _mountVolumeAsync is not null &&
+            _topologyTree.SelectedNode?.Tag is TopologyDashboardNode { Row: { IsMounted: false, CanMount: true } row })
+        {
+            _ = RunActionAsync($"Mounting {row.VolumeName}...", () => _mountVolumeAsync(row));
+        }
+    }
+
+    private void RunVolumeUnmountAction()
+    {
+        if (_actionsEnabled &&
+            _topologyTree.SelectedNode?.Tag is TopologyDashboardNode { Row: { IsMounted: true, CanEject: true } row })
+        {
+            _ = RunActionAsync($"Unmounting {row.VolumeName}...", () =>
+                _ejectVolumeAsync is not null ? _ejectVolumeAsync(row) : _ejectAsync(row.VolumeId));
+        }
     }
 
     private void RunContainerManagement()
@@ -1067,12 +1163,35 @@ public sealed class DashboardForm : Form
         }
     }
 
+    private ApfsAccess.Core.ApfsTopologySnapshot? ResolveTopologySnapshotForNode(
+        StatusChangedPayload? status,
+        TopologyDashboardNode? node)
+    {
+        if (_lastTopology is not null) return _lastTopology;
+        var inventory = status?.ConnectedInventory;
+        if (inventory is not { Count: > 0 }) return null;
+        if (node is not null)
+        {
+            var rowDeviceId = node.Row?.DeviceId ?? _selectedDeviceId ?? _selectedContainerDeviceId;
+            var match = inventory.FirstOrDefault(d =>
+                d.Topology?.Snapshot is not null &&
+                ((!string.IsNullOrWhiteSpace(rowDeviceId) &&
+                  string.Equals(d.Device.DeviceId, rowDeviceId, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrWhiteSpace(node.Id) &&
+                  node.Id.Contains(d.Device.DeviceId, StringComparison.OrdinalIgnoreCase))));
+            if (match?.Topology?.Snapshot is { } matchedSnapshot) return matchedSnapshot;
+        }
+        return inventory.FirstOrDefault(d => d.Topology?.Snapshot is not null)?.Topology?.Snapshot;
+    }
+
     private void CopyIssueReportToClipboard()
     {
         try
         {
-            var selectedVolumeId = (_topologyTree.SelectedNode?.Tag as TopologyDashboardNode)?.Row?.VolumeId;
-            var report = IssueDiagnosticReport.Generate(_lastAppliedStatus, _lastTopology, selectedVolumeId);
+            var selectedNode = _topologyTree.SelectedNode?.Tag as TopologyDashboardNode;
+            var selectedVolumeId = selectedNode?.Row?.VolumeId;
+            var topology = ResolveTopologySnapshotForNode(_lastAppliedStatus, selectedNode);
+            var report = IssueDiagnosticReport.Generate(_lastAppliedStatus, topology, selectedVolumeId);
             _copyText(report);
             SetFooter("Copied GitHub Issue Diagnostic Report to clipboard!");
         }
@@ -1099,8 +1218,7 @@ public sealed class DashboardForm : Form
             return;
         }
 
-        var activeTopology = _lastTopology
-            ?? status.ConnectedInventory?.FirstOrDefault(d => d.Topology?.Snapshot is not null)?.Topology?.Snapshot;
+        var activeTopology = ResolveTopologySnapshotForNode(status, node);
 
         var colors = new[]
         {
@@ -1114,10 +1232,11 @@ public sealed class DashboardForm : Form
         };
 
         // 1. DISK node
-        if (node.Id.StartsWith("apfs-disk:", StringComparison.Ordinal) ||
-            node.Id.StartsWith("inventory-device:", StringComparison.Ordinal))
+        var unwrappedId = UnwrapNodeId(node.Id);
+        if (unwrappedId.StartsWith("apfs-disk:", StringComparison.Ordinal) ||
+            unwrappedId.StartsWith("inventory-device:", StringComparison.Ordinal))
         {
-            var disk = activeTopology?.Disks.FirstOrDefault(d => d.Id == node.Id || node.Id.EndsWith(d.DeviceIdentifier, StringComparison.OrdinalIgnoreCase))
+            var disk = activeTopology?.Disks.FirstOrDefault(d => d.Id == unwrappedId || unwrappedId.EndsWith(d.DeviceIdentifier, StringComparison.OrdinalIgnoreCase))
                 ?? activeTopology?.Disks.FirstOrDefault();
 
             if (disk is not null && disk.SizeBytes > 0)
@@ -1143,9 +1262,9 @@ public sealed class DashboardForm : Form
         }
 
         // 2. GPT PARTITION node
-        if (node.Id.StartsWith("apfs-part:", StringComparison.Ordinal))
+        if (unwrappedId.StartsWith("apfs-part:", StringComparison.Ordinal))
         {
-            var part = activeTopology?.Partitions.FirstOrDefault(p => p.Id == node.Id);
+            var part = activeTopology?.Partitions.FirstOrDefault(p => p.Id == unwrappedId);
             if (part is not null && part.SizeBytes > 0)
             {
                 var store = activeTopology?.Stores.FirstOrDefault(s => s.PartitionId == part.Id);
@@ -1178,10 +1297,10 @@ public sealed class DashboardForm : Form
         }
 
         // 3. APFS STORE node
-        if (node.Id.StartsWith("apfs-store:", StringComparison.Ordinal) ||
-            node.Id.StartsWith("registered-store:", StringComparison.Ordinal))
+        if (unwrappedId.StartsWith("apfs-store:", StringComparison.Ordinal) ||
+            unwrappedId.StartsWith("registered-store:", StringComparison.Ordinal))
         {
-            var store = activeTopology?.Stores.FirstOrDefault(s => s.Id == node.Id);
+            var store = activeTopology?.Stores.FirstOrDefault(s => s.Id == unwrappedId);
             var storeSize = store?.SizeBytes ?? 0;
             if (storeSize > 0)
             {
@@ -1194,7 +1313,7 @@ public sealed class DashboardForm : Form
         }
 
         // 4. APFS CONTAINER node
-        var containerId = node.ReferenceId ?? node.Id;
+        var containerId = node.ReferenceId ?? unwrappedId;
         if (containerId.StartsWith("apfs-container:", StringComparison.Ordinal) ||
             containerId.StartsWith("registered-container:", StringComparison.Ordinal))
         {
@@ -1313,13 +1432,16 @@ public sealed class DashboardForm : Form
 
             var canAct = CanAct(row);
             var actText = ActionText(row);
-            var fixItem = new ToolStripMenuItem($"{actText} {row.VolumeName}", null, async (_, _) =>
+            var isIdleFix = IsIdleFixRow(row);
+            var itemLabel = string.IsNullOrWhiteSpace(row.VolumeName) ? actText : $"{actText} {row.VolumeName}";
+            var fixItem = new ToolStripMenuItem(itemLabel, null, async (_, _) =>
             {
                 if (canAct && _actionsEnabled)
                 {
-                    var statusText = row.IsMounted ? "Refreshing APFS drive..." : $"Mounting {row.VolumeName}...";
+                    var statusText = row.IsMounted || isIdleFix ? "Refreshing APFS drive..." : $"Mounting {row.VolumeName}...";
                     await RunActionAsync(statusText, () =>
                     {
+                        if (isIdleFix) return _fixAsync(null);
                         if (row.RegisteredImage is not null) return _encryptionVolumeAsync?.Invoke(row) ?? Task.CompletedTask;
                         return row.IsMounted ? (_fixVolumeAsync is not null ? _fixVolumeAsync(row) : _fixAsync(row.VolumeId)) :
                             _mountVolumeAsync?.Invoke(row) ?? Task.CompletedTask;
@@ -1332,24 +1454,30 @@ public sealed class DashboardForm : Form
                     await RunActionAsync("Checking image...", () => _fixVolumeAsync!(row)).ConfigureAwait(true))
                     { Enabled = _actionsEnabled });
 
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Verify volume", null, async (_, _) =>
-                await RunActionAsync("Verifying volume...", () => _verifyVolumeAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && (row.CanVerifyOffline || row.CanVerifyLive) && _verifyVolumeAsync is not null });
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Manage volume...", null, async (_, _) =>
-                await RunActionAsync("Managing volume...", () => _manageVolumeAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && row.CanManageOffline && _manageVolumeAsync is not null });
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Volume snapshots...", null, async (_, _) =>
-                await RunActionAsync("Opening snapshots...", () => _snapshotsVolumeAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && _snapshotsVolumeAsync is not null && (row.CanVerifyOffline || row.CanListSnapshots || row.CanRecoverSnapshots) });
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Delete image volume...", null, async (_, _) =>
-                await RunActionAsync("Planning volume deletion...", () => _deleteVolumeAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && _deleteVolumeAsync is not null && row.CanManageTopologyImage });
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Resize image container...", null, async (_, _) =>
-                await RunActionAsync("Planning image resize...", () => _resizeImageAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && _resizeImageAsync is not null && row.CanResizeImage });
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Format image container...", null, async (_, _) =>
-                await RunActionAsync("Planning image format...", () => _formatImageAsync!(row)).ConfigureAwait(true))
-                { Enabled = _actionsEnabled && _formatImageAsync is not null && row.CanFormatImage });
+            if (_verifyVolumeAsync is not null && (row.CanVerifyOffline || row.CanVerifyLive))
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Verify volume", null, async (_, _) =>
+                    await RunActionAsync("Verifying volume...", () => _verifyVolumeAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
+            if (_manageVolumeAsync is not null && row.CanManageOffline)
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Manage volume...", null, async (_, _) =>
+                    await RunActionAsync("Managing volume...", () => _manageVolumeAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
+            if (_snapshotsVolumeAsync is not null && (row.CanVerifyOffline || row.CanListSnapshots || row.CanRecoverSnapshots))
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Volume snapshots...", null, async (_, _) =>
+                    await RunActionAsync("Opening snapshots...", () => _snapshotsVolumeAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
+            if (_deleteVolumeAsync is not null && row.CanManageTopologyImage)
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Delete image volume...", null, async (_, _) =>
+                    await RunActionAsync("Planning volume deletion...", () => _deleteVolumeAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
+            if (_resizeImageAsync is not null && row.CanResizeImage)
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Resize image container...", null, async (_, _) =>
+                    await RunActionAsync("Planning image resize...", () => _resizeImageAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
+            if (_formatImageAsync is not null && row.CanFormatImage)
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Format image container...", null, async (_, _) =>
+                    await RunActionAsync("Planning image format...", () => _formatImageAsync(row)).ConfigureAwait(true))
+                    { Enabled = _actionsEnabled });
 
             if (_setDriveLetterAsync is not null && row.DriveLetterPreference?.CanEdit == true)
             {
@@ -1378,70 +1506,73 @@ public sealed class DashboardForm : Form
                 }));
             }
         }
-        else if (_selectedContainerDeviceId is not null && _selectedContainerUuid is not null)
+        else
         {
-            if (_mountContainerAsync is not null)
+            if (_selectedContainerDeviceId is not null && _selectedContainerUuid is not null)
             {
-                var mountItem = new ToolStripMenuItem("Mount Container", null, (_, _) =>
-                    RunContainerActionAsync(_mountContainerAsync, "Mounting container..."))
-                { Enabled = _actionsEnabled && _containerMountButton.Enabled };
-                _treeContextMenu.Items.Add(mountItem);
-            }
-
-            if (_unmountContainerAsync is not null)
-            {
-                var unmountItem = new ToolStripMenuItem("Unmount Container", null, (_, _) =>
-                    RunContainerActionAsync(_unmountContainerAsync, "Unmounting container..."))
-                { Enabled = _actionsEnabled && _containerUnmountButton.Enabled };
-                _treeContextMenu.Items.Add(unmountItem);
-            }
-
-            if (_fixContainerAsync is not null)
-            {
-                var fixItem = new ToolStripMenuItem("Fix Container", null, (_, _) => RunFixContainerActionAsync())
-                { Enabled = _actionsEnabled && _containerFixButton.Enabled };
-                _treeContextMenu.Items.Add(fixItem);
-            }
-
-            if (IsContainerNode(node))
-                _treeContextMenu.Items.Add(new ToolStripMenuItem("Verify volumes", null, (_, _) => RunVerifyContainerActionAsync())
-                { Enabled = _containerVerifyButton.Enabled, ToolTipText = _containerVerifyButton.AccessibleDescription });
-
-            _treeContextMenu.Items.Add(new ToolStripSeparator());
-
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Create image volume...", null, (_, _) =>
-                RunContainerActionAsync(_createVolumeAsync, "Planning image volume...")) { Enabled = _containerCreateButton.Enabled });
-            if (!string.IsNullOrWhiteSpace(_selectedContainerUuid))
-            {
-                _treeContextMenu.Items.Add(new ToolStripMenuItem("Copy Container UUID", null, (_, _) =>
+                var containerRows = _selectedContainerRows ?? [];
+                if (_mountContainerAsync is not null && DriveDashboardPresenter.ContainerMountAvailable(containerRows))
                 {
-                    try { _copyText(_selectedContainerUuid); SetFooter($"Copied container UUID: {_selectedContainerUuid}"); } catch { }
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Mount Container", null, (_, _) =>
+                        RunContainerActionAsync(_mountContainerAsync, "Mounting container..."))
+                    { Enabled = _actionsEnabled });
+                }
+
+                if (_unmountContainerAsync is not null && DriveDashboardPresenter.ContainerUnmountAvailable(containerRows))
+                {
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Unmount Container", null, (_, _) =>
+                        RunContainerActionAsync(_unmountContainerAsync, "Unmounting container..."))
+                    { Enabled = _actionsEnabled });
+                }
+
+                if (_fixContainerAsync is not null && _containerFixButton.Enabled)
+                {
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Fix Container", null, (_, _) => RunFixContainerActionAsync())
+                    { Enabled = _actionsEnabled });
+                }
+
+                if (IsContainerNode(node) && _verifyContainerAsync is not null && _selectedContainerVerification is not null)
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Verify volumes", null, (_, _) => RunVerifyContainerActionAsync())
+                    { Enabled = _actionsEnabled, ToolTipText = _containerVerifyButton.AccessibleDescription });
+
+                if (_createVolumeAsync is not null && _containerCreateButton.Enabled)
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Create image volume...", null, (_, _) =>
+                        RunContainerActionAsync(_createVolumeAsync, "Planning image volume...")) { Enabled = _actionsEnabled });
+
+                if (!string.IsNullOrWhiteSpace(_selectedContainerUuid))
+                {
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Copy Container UUID", null, (_, _) =>
+                    {
+                        try { _copyText(_selectedContainerUuid); SetFooter($"Copied container UUID: {_selectedContainerUuid}"); } catch { }
+                    }));
+                }
+            }
+
+            if (_selectedDeviceId is not null)
+            {
+                if (_ejectDeviceAsync is not null && _deviceEjectButton.Enabled)
+                {
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem("Eject Physical Device", null, (_, _) => RunDeviceActionAsync())
+                    { Enabled = _actionsEnabled });
+                }
+
+                if (_rescanDevicesButton is not null)
+                {
+                    _treeContextMenu.Items.Add(new ToolStripMenuItem(_rescanDevicesButton.Text, null, (_, _) =>
+                        _rescanDevicesButton.PerformClick())
+                    { Enabled = _actionsEnabled });
+                }
+
+                _treeContextMenu.Items.Add(new ToolStripMenuItem("Copy Device ID", null, (_, _) =>
+                {
+                    try { _copyText(_selectedDeviceId); SetFooter($"Copied device ID: {_selectedDeviceId}"); } catch { }
                 }));
             }
-        }
-        else if (_selectedDeviceId is not null)
-        {
-            if (_ejectDeviceAsync is not null)
+
+            if (_treeContextMenu.Items.Count > 0)
             {
-                var ejectItem = new ToolStripMenuItem("Eject Physical Device", null, (_, _) => RunDeviceActionAsync())
-                { Enabled = _actionsEnabled && _deviceEjectButton.Enabled };
-                _treeContextMenu.Items.Add(ejectItem);
+                _treeContextMenu.Items.Add(new ToolStripSeparator());
             }
-
-            if (_rescanDevicesButton is not null)
-            {
-                var rescanItem = new ToolStripMenuItem(_rescanDevicesButton.Text, null, (_, _) =>
-                    _rescanDevicesButton.PerformClick())
-                { Enabled = _actionsEnabled };
-                _treeContextMenu.Items.Add(rescanItem);
-            }
-
-            _treeContextMenu.Items.Add(new ToolStripSeparator());
-
-            _treeContextMenu.Items.Add(new ToolStripMenuItem("Copy Device ID", null, (_, _) =>
-            {
-                try { _copyText(_selectedDeviceId); SetFooter($"Copied device ID: {_selectedDeviceId}"); } catch { }
-            }));
         }
 
         _treeContextMenu.Items.Add(new ToolStripMenuItem("Copy Node Details", null, (_, _) => CopyDetailsToClipboard()));
@@ -1946,11 +2077,14 @@ public sealed class DashboardForm : Form
         ResizeRowContent(root);
     }
 
-    private bool CanAct(DriveDashboardRow row) => row.RegisteredImage is not null ? _encryptionVolumeAsync is not null && (row.CanUnlock || row.CanLock) :
+    private static bool IsIdleFixRow(DriveDashboardRow row) => string.IsNullOrEmpty(row.VolumeId) && !row.IsMounted;
+    private bool CanAct(DriveDashboardRow row) => IsIdleFixRow(row) ? row.CanFix :
+        row.RegisteredImage is not null ? _encryptionVolumeAsync is not null && (row.CanUnlock || row.CanLock) :
         row.IsMounted ? row.CanFix : _mountVolumeAsync is not null && row.CanMount;
     private bool CanFixOffline(DriveDashboardRow row) => !row.IsMounted && _fixVolumeAsync is not null &&
         DriveDashboardPresenter.CanFixVolume(row);
-    private static string ActionText(DriveDashboardRow row) => row.RegisteredImage is not null ? row.IsMounted ? "Lock" : "Unlock…" :
+    private static string ActionText(DriveDashboardRow row) => IsIdleFixRow(row) ? "Fix" :
+        row.RegisteredImage is not null ? row.IsMounted ? "Lock" : "Unlock…" :
         row.IsMounted ? "Fix" : row.CanMountBackupReadWrite ? "Mount backup read/write" : row.CanInspectReadOnly ? "Inspect read-only" : "Mount";
 
     private Control BuildRow(DriveDashboardRow row, List<Button> actionButtons)
@@ -2057,6 +2191,7 @@ public sealed class DashboardForm : Form
             "Refreshing APFS drive...",
             () => {
                 var current = (DriveDashboardRow)container.Tag!;
+                if (IsIdleFixRow(current)) return _fixAsync(null);
                 if (current.RegisteredImage is not null) return _encryptionVolumeAsync?.Invoke(current) ?? Task.CompletedTask;
                 return current.IsMounted ? (_fixVolumeAsync is not null ? _fixVolumeAsync(current) : _fixAsync(current.VolumeId)) :
                     _mountVolumeAsync?.Invoke(current) ?? Task.CompletedTask;

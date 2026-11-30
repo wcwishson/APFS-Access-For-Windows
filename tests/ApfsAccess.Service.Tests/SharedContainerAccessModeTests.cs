@@ -752,6 +752,65 @@ public sealed class SharedContainerAccessModeTests
         Assert.Equal(a.HostProcessCreationTimeFileTimeUtc, b.HostProcessCreationTimeFileTimeUtc);
     }
 
+    [Fact]
+    public async Task LiveFixCanRecoverDegradedMultiVolumeReadOnlyCohortWhilePlainTransitionRefuses()
+    {
+        using var fixture = new Fixture(MountAccessMode.ReadOnly);
+        fixture.Backend.Topology = Topology();
+        fixture.Backend.Mounts[0] = fixture.Backend.Mounts[0] with
+        {
+            AccessMode = MountAccessMode.ReadOnly,
+            RecoveryActive = true,
+            RecoveryReason = "previous-ro-fallback",
+            NativeWriteReadiness = NativeWriteReadiness.RecoveryMode,
+            NativeWriteSafetyState = NativeWriteSafetyState.ReadOnlyFallback,
+            RuntimeWatermarksKnown = false,
+            WalAcceptedSequence = 5,
+            WalApfsDurableSequence = 4,
+            WalCleanupSequence = 3,
+            DirtyTransactionCount = 0,
+            InFlightMutationCallbacks = 0,
+        };
+        fixture.Backend.Mounts[1] = fixture.Backend.Mounts[1] with
+        {
+            AccessMode = MountAccessMode.ReadOnly,
+            RecoveryActive = true,
+            NativeWriteReadiness = NativeWriteReadiness.RecoveryMode,
+            RuntimeWatermarksKnown = false,
+            DirtyTransactionCount = 0,
+            InFlightMutationCallbacks = 0,
+        };
+
+        var plain = await fixture.Change(MountAccessMode.ReadWrite);
+        Assert.False(plain.Success);
+        Assert.Contains("refused", plain.Message, StringComparison.OrdinalIgnoreCase);
+
+        var recovered = await fixture.Worker.EnsureMountedExactAsync(
+            Device, "Alpha", MountAccessMode.ReadWrite, default, Alpha.RecoveryIdentity, allowDegradedCohortRecovery: true);
+        Assert.True(recovered.Success, recovered.Message);
+        var plan = Assert.Single(fixture.Backend.Batches);
+        Assert.Equal([new("Alpha", 'R', MountAccessMode.ReadWrite), new("Beta", 'S', MountAccessMode.ReadOnly)], plan);
+        Assert.Equal(MountAccessMode.ReadWrite, fixture.Backend.Mounts.Single(m => m.VolumeId == "Alpha").AccessMode);
+    }
+
+    [Fact]
+    public async Task LiveFixStillRefusesDegradedMultiVolumeCohortWhenDirtyTransactionsExist()
+    {
+        using var fixture = new Fixture(MountAccessMode.ReadOnly);
+        fixture.Backend.Topology = Topology();
+        fixture.Backend.Mounts[0] = fixture.Backend.Mounts[0] with
+        {
+            AccessMode = MountAccessMode.ReadOnly,
+            RecoveryActive = true,
+            DirtyTransactionCount = 1,
+        };
+
+        var refused = await fixture.Worker.EnsureMountedExactAsync(
+            Device, "Alpha", MountAccessMode.ReadWrite, default, Alpha.RecoveryIdentity, allowDegradedCohortRecovery: true);
+        Assert.False(refused.Success);
+        Assert.Empty(fixture.Backend.Batches);
+    }
+
     private sealed class Fixture : IDisposable
     {
         public Backend Backend { get; }

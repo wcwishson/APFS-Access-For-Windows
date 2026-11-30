@@ -90,16 +90,16 @@ private PipePeer? _statusPeer;
         _ejectItem.Click += OnEjectClicked;
         _ejectItem.Enabled = false;
         menu.Items.Add(_ejectItem);
-        _fixItem = new ToolStripMenuItem("Fix APFS volume") { Enabled = false };
-        _mountItem = new ToolStripMenuItem("Mount APFS volume") { Enabled = false };
+        _fixItem = new ToolStripMenuItem("Fix APFS volume") { Enabled = false, Visible = false };
+        _mountItem = new ToolStripMenuItem("Mount APFS volume") { Enabled = false, Visible = false };
         menu.Items.Add(_fixItem); menu.Items.Add(_mountItem);
-        _verifyItem = new ToolStripMenuItem("Verify image volume") { Enabled = false };
-        _manageItem = new ToolStripMenuItem("Manage image volume") { Enabled = false };
+        _verifyItem = new ToolStripMenuItem("Verify APFS volume") { Enabled = false, Visible = false };
+        _manageItem = new ToolStripMenuItem("Manage image volume") { Enabled = false, Visible = false };
         menu.Items.Add(_verifyItem); menu.Items.Add(_manageItem);
-        _snapshotsItem = new ToolStripMenuItem("Volume snapshots") { Enabled = false };
+        _snapshotsItem = new ToolStripMenuItem("Volume snapshots") { Enabled = false, Visible = false };
         menu.Items.Add(_snapshotsItem);
-        _createVolumeItem = new ToolStripMenuItem("Create image volume") { Enabled = false };
-        _deleteVolumeItem = new ToolStripMenuItem("Delete image volume") { Enabled = false };
+        _createVolumeItem = new ToolStripMenuItem("Create image volume") { Enabled = false, Visible = false };
+        _deleteVolumeItem = new ToolStripMenuItem("Delete image volume") { Enabled = false, Visible = false };
         menu.Items.Add(_createVolumeItem); menu.Items.Add(_deleteVolumeItem);
         _registerImageItem = new ToolStripMenuItem("Register encrypted image...", null, async (_, _) =>
         {
@@ -166,6 +166,7 @@ private PipePeer? _statusPeer;
             ManageSelectedVolumeAsync,
             ShowSelectedSnapshotsAsync, CreateImageVolumeAsync, DeleteImageVolumeAsync, ResizeImageAsync, FormatImageAsync,
             VerifyContainerVolumesAsync, RegisterEncryptedImageAsync, VerifySelectedProfileAsync);
+        _dashboard.Icon = LoadTaskbarIcon(_iconByState[RuntimeState.Idle]);
         if (!startupPreferences.StartMinimized)
         {
             _dashboard.Show();
@@ -257,13 +258,24 @@ private PipePeer? _statusPeer;
             _dashboard.SetActionsEnabled(false);
             _dashboard.SetFooter("Refreshing APFS drive...");
         });
-        var (success, message) = await TrySendFixAsync(volumeId).ConfigureAwait(false);
+
+        bool success;
+        string? message;
+        if (!string.IsNullOrWhiteSpace(volumeId))
+        {
+            (success, message) = await FixSpecificVolumeAsync(volumeId).ConfigureAwait(false);
+        }
+        else
+        {
+            (success, message) = await FixAllOrRecognizeDrivesAsync().ConfigureAwait(false);
+        }
+
         LogDiagnostic($"Fix refresh request completed. success={success}; message='{message ?? string.Empty}'");
         PostToUi(() =>
         {
             _dashboard.SetActionsEnabled(true);
             _dashboard.SetFooter(string.IsNullOrWhiteSpace(message)
-                ? (success ? "Refresh requested. APFS Access will remount the drive if it is safe." : "Could not refresh APFS drives.")
+                ? (success ? "APFS drive recovery completed." : "Could not refresh APFS drives.")
                 : message);
             _notifyIcon.ShowBalloonTip(
                 5000,
@@ -273,6 +285,227 @@ private PipePeer? _statusPeer;
                     : message,
                 SelectActionFeedbackIcon(success, volumeId));
         });
+    }
+
+    private async Task<(bool Success, string? Message)> FixSpecificVolumeAsync(string volumeId)
+    {
+        if (!_serviceConnected)
+        {
+            TryStartServiceProcessIfMissing(bypassThrottle: true);
+            await WaitForServiceRefreshAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            await TrySendRefreshAsync(false).ConfigureAwait(false);
+        }
+
+        if (_latestStatus is { } status)
+        {
+            var row = TopologyDashboard.Project(status)
+                .Select(static n => n.Row)
+                .FirstOrDefault(r => r is not null && string.Equals(r.VolumeId, volumeId, StringComparison.OrdinalIgnoreCase));
+            if (row is not null && row.RegisteredImage is null)
+            {
+                try
+                {
+                    if (DriveDashboardPresenter.CanFixVolume(row))
+                    {
+                        var result = await ImageRepairFixFlow.ExecuteAsync(
+                            DriveDashboardPresenter.CreateSelectedRequest(status, row, ApfsControlCommands.Fix),
+                            value => SendControlRequestAsync(value, null, allowImageRepairOffer: true),
+                            ConfirmImageRepairAsync).ConfigureAwait(false);
+                        return result is null
+                            ? (false, "Repair confirmation declined. No repair was approved.")
+                            : (result.Success, result.Diagnostic ?? $"'{row.VolumeName}' recovered.");
+                    }
+
+                    if (!row.IsMounted && row.CanMount)
+                    {
+                        await MountConnectedVolumeAsync(row).ConfigureAwait(false);
+                        return (true, $"'{row.VolumeName}' mounted.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    return (false, ex.Message);
+                }
+            }
+        }
+
+        return await TrySendFixAsync(volumeId).ConfigureAwait(false);
+    }
+
+    private async Task<(bool Success, string? Message)> WaitForServiceRefreshAsync()
+    {
+        var last = (Success: false, Message: (string?)null);
+        for (var attempt = 0; attempt < 6; ++attempt)
+        {
+            last = await TrySendRefreshAsync(false).ConfigureAwait(false);
+            if (last.Success) return last;
+            if (attempt < 5)
+            {
+                try { await Task.Delay(400, _shutdownCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+        return last;
+    }
+
+    private async Task<(bool Success, string? Message)> FixAllOrRecognizeDrivesAsync()
+    {
+        (bool Success, string? Message) refresh;
+        if (!_serviceConnected)
+        {
+            TryStartServiceProcessIfMissing(bypassThrottle: true);
+            refresh = await WaitForServiceRefreshAsync().ConfigureAwait(false);
+        }
+        else
+        {
+            refresh = await TrySendRefreshAsync(false).ConfigureAwait(false);
+        }
+
+        if (!refresh.Success && !_serviceConnected)
+        {
+            return (false, "Could not reach the APFS Access service. Restart APFS Access as Administrator or relaunch the app.");
+        }
+
+        var status = _latestStatus;
+        if (status is null)
+        {
+            return (false, refresh.Message ?? "Service status is unavailable.");
+        }
+
+        var successes = new List<string>();
+        var failures = new List<string>();
+        var rows = TopologyDashboard.Project(status)
+            .Select(static n => n.Row)
+            .Where(static r => r is not null && !string.IsNullOrWhiteSpace(r.VolumeId))
+            .Select(static r => r!)
+            .ToArray();
+
+        var fixGroups = rows
+            .Where(static r => DriveDashboardPresenter.CanFixVolume(r))
+            .GroupBy(static r => (
+                DeviceId: r.DeviceId ?? string.Empty,
+                ContainerUuid: string.IsNullOrWhiteSpace(r.CatalogContainerUuid) ? null : r.CatalogContainerUuid.Trim().ToLowerInvariant()))
+            .ToArray();
+
+        foreach (var group in fixGroups)
+        {
+            if (group.Key.ContainerUuid is not null && !string.IsNullOrWhiteSpace(group.Key.DeviceId))
+            {
+                try
+                {
+                    var containerRows = ResolveContainerRows(group.Key.DeviceId, group.Key.ContainerUuid);
+                    var flow = ContainerFixFlow.Capture(_latestStatus ?? status, containerRows);
+                    var report = await flow.RunAsync(
+                        () => _latestStatus ?? throw new InvalidOperationException("Service status is unavailable."),
+                        request => SendControlRequestAsync(request, null, allowImageRepairOffer: true),
+                        ConfirmImageRepairAsync,
+                        _shutdownCts.Token).ConfigureAwait(false);
+                    if (report.Success) successes.Add(report.Summary);
+                    else failures.Add(report.Summary);
+                    continue;
+                }
+                catch (Exception)
+                {
+                    // Fall through to individual selected volume fix if container proof is unavailable.
+                }
+            }
+
+            foreach (var row in group)
+            {
+                try
+                {
+                    var request = DriveDashboardPresenter.CreateSelectedRequest(_latestStatus ?? status, row, ApfsControlCommands.Fix);
+                    var result = await ImageRepairFixFlow.ExecuteAsync(
+                        request,
+                        value => SendControlRequestAsync(value, null, allowImageRepairOffer: true),
+                        ConfirmImageRepairAsync).ConfigureAwait(false);
+                    if (result is null) failures.Add($"Repair declined for {row.VolumeName}.");
+                    else if (result.Success) successes.Add(result.Diagnostic ?? $"Fixed {row.VolumeName}.");
+                    else failures.Add(result.Diagnostic ?? $"Could not fix {row.VolumeName}.");
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{row.VolumeName}: {ex.Message}");
+                }
+            }
+        }
+
+        var latestAfterFix = _latestStatus ?? status;
+        var currentRows = TopologyDashboard.Project(latestAfterFix)
+            .Select(static n => n.Row)
+            .Where(static r => r is not null && !string.IsNullOrWhiteSpace(r.VolumeId))
+            .Select(static r => r!)
+            .ToArray();
+
+        var mountGroups = currentRows
+            .Where(static r => !r.IsMounted && r.CanMount && r.RegisteredImage is null)
+            .GroupBy(static r => (
+                DeviceId: r.DeviceId ?? string.Empty,
+                ContainerUuid: string.IsNullOrWhiteSpace(r.CatalogContainerUuid) ? null : r.CatalogContainerUuid.Trim().ToLowerInvariant()))
+            .ToArray();
+
+        foreach (var group in mountGroups)
+        {
+            var members = group.ToArray();
+            var anyMountedSibling = group.Key.ContainerUuid is not null && currentRows.Any(r =>
+                r.IsMounted &&
+                string.Equals(r.DeviceId, group.Key.DeviceId, StringComparison.OrdinalIgnoreCase) &&
+                ApfsTopology.MatchesContainerUuid(group.Key.ContainerUuid, r.CatalogContainerUuid));
+
+            if (group.Key.ContainerUuid is not null && members.Length >= 2 && !anyMountedSibling)
+            {
+                try
+                {
+                    await MountContainerAsync(group.Key.DeviceId, group.Key.ContainerUuid).ConfigureAwait(false);
+                    successes.Add($"Mounted container volumes on {members[0].DeviceName}.");
+                    continue;
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{members[0].DeviceName}: {ex.Message}");
+                    continue;
+                }
+            }
+
+            foreach (var row in members)
+            {
+                try
+                {
+                    await MountConnectedVolumeAsync(row).ConfigureAwait(false);
+                    successes.Add($"Mounted {row.VolumeName}.");
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{row.VolumeName}: {ex.Message}");
+                }
+            }
+        }
+
+        if (failures.Count > 0)
+        {
+            return (false, string.Join(" ", failures));
+        }
+
+        if (successes.Count > 0)
+        {
+            return (true, string.Join(" ", successes));
+        }
+
+        var finalRows = DriveDashboardPresenter.BuildRows(_latestStatus ?? latestAfterFix);
+        if (finalRows.Any(static r => r.RegisteredImage is not null && r.CanUnlock))
+        {
+            return (false, "Rescanned APFS devices: encrypted volume(s) are locked. Click Unlock on a volume card.");
+        }
+
+        if (finalRows.Any(static r => r.IsMounted && r.State is DriveDashboardState.HealthyReadWrite or DriveDashboardState.FinishingWrites))
+        {
+            return (true, "Rescanned APFS devices: mounted APFS volumes are healthy.");
+        }
+
+        return (false, "Rescanned APFS devices, but no mountable APFS volumes were found. Check USB connection, Windows Disk Management, or Copy GitHub Report.");
     }
 
     private Task SetStartWithWindowsAsync(bool enabled)
@@ -802,7 +1035,9 @@ private PipePeer? _statusPeer;
         }
     }
 
-private void TryStartServiceProcessIfMissing()
+private void TryStartServiceProcessIfMissing() => TryStartServiceProcessIfMissing(bypassThrottle: false);
+
+private void TryStartServiceProcessIfMissing(bool bypassThrottle)
     {
         if (Volatile.Read(ref _exitRequested) != 0 ||
             Volatile.Read(ref _updateHandoffActive) != 0)
@@ -817,7 +1052,7 @@ private void TryStartServiceProcessIfMissing()
         }
 
         var nowUtc = DateTime.UtcNow;
-        if (nowUtc - _lastServiceStartAttemptUtc < ServiceStartThrottle)
+        if (!bypassThrottle && nowUtc - _lastServiceStartAttemptUtc < ServiceStartThrottle)
         {
             return;
         }
@@ -1929,8 +2164,9 @@ private void HandleServiceStopping()
     {
         var flow = ContainerFixFlow.Capture(_latestStatus ?? throw new InvalidOperationException("Service status is unavailable."), rows);
         var report = await flow.RunAsync(() => _latestStatus ?? throw new InvalidOperationException("Service status is unavailable."),
-            request => SendControlRequestAsync(request, null, allowImageRepairOffer: true), ConfirmImageRepairAsync, _shutdownCts.Token).ConfigureAwait(true);
-        _dashboard.SetFooter(report.Summary);
+            request => SendControlRequestAsync(request, null, allowImageRepairOffer: true), ConfirmImageRepairAsync, _shutdownCts.Token).ConfigureAwait(false);
+        PostToUi(() => _dashboard.SetFooter(report.Summary));
+        if (!report.Success) throw new InvalidOperationException(report.Summary);
     }
 
     private IReadOnlyList<DriveDashboardRow> ResolveContainerRows(string deviceId, string containerUuid)
@@ -2020,6 +2256,31 @@ private void HandleServiceStopping()
         var result = await SendControlRequestAsync(DriveDashboardPresenter.CreateSelectedRequest(current, selected,
             ApfsControlCommands.VolumeVerify), null).ConfigureAwait(true);
         _dashboard.SetFooter(result.Diagnostic ?? "Covered metadata verified.");
+        MessageBox.Show(_dashboard, FormatSingleVolumeVerificationDetails(selected, result), "Verify volume",
+            MessageBoxButtons.OK, result.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    private static string FormatSingleVolumeVerificationDetails(DriveDashboardRow selected, OperationResultPayload result)
+    {
+        var lines = new List<string>
+        {
+            $"Volume: {selected.VolumeName} ({selected.VolumeId})",
+            result.Diagnostic ?? "Covered metadata verified."
+        };
+        if (result.VolumeVerificationReport is { ValueKind: JsonValueKind.Object } report)
+        {
+            if (report.TryGetProperty("outcomeName", out var outcome) && outcome.ValueKind == JsonValueKind.String)
+                lines.Add($"Outcome: {outcome.GetString()}");
+            if (report.TryGetProperty("findings", out var findings) && findings.ValueKind == JsonValueKind.Array)
+                lines.Add($"Findings: {findings.GetArrayLength()}");
+            if (report.TryGetProperty("coveredFilesystemRecords", out var records))
+                lines.Add($"Covered filesystem records: {records}");
+            if (report.TryGetProperty("coveredPhysicalExtents", out var extents))
+                lines.Add($"Covered physical extents: {extents}");
+            if (report.TryGetProperty("elapsedMs", out var elapsed))
+                lines.Add($"Elapsed: {elapsed} ms");
+        }
+        return string.Join("\r\n", lines);
     }
 
     private async Task VerifyContainerVolumesAsync(ContainerVolumeVerification selection)
@@ -2328,6 +2589,18 @@ private void HandleServiceStopping()
         _notifyIcon.Text = "APFS Access: service disconnected";
         _ejectMenuSignature = null;
         ResetEjectMenu(_ejectItem);
+        ClearActionMenu(_fixItem);
+        if (_fixItem is not null)
+        {
+            _fixItem.DropDownItems.Add(new ToolStripMenuItem("Reconnect & Fix APFS service", null, (_, _) => _ = RequestFixAsync(null)));
+            _fixItem.Visible = _fixItem.Enabled = true;
+        }
+        ClearActionMenu(_mountItem);
+        ClearActionMenu(_verifyItem);
+        ClearActionMenu(_manageItem);
+        ClearActionMenu(_snapshotsItem);
+        ClearActionMenu(_createVolumeItem);
+        ClearActionMenu(_deleteVolumeItem);
         var disconnected = new StatusChangedPayload(
             State: RuntimeState.Error,
             MountPoints: Array.Empty<string>(),
@@ -2441,24 +2714,43 @@ private void HandleServiceStopping()
                 catch (Exception ex) { _dashboard.SetFooter(ex.Message); }
             }));
         }
-        _verifyItem.Enabled = _verifyItem.HasDropDownItems;
-        _manageItem.Enabled = _manageItem.HasDropDownItems;
-        _snapshotsItem.Enabled = _snapshotsItem.HasDropDownItems;
-        _createVolumeItem.Enabled = _createVolumeItem.HasDropDownItems;
-        _deleteVolumeItem.Enabled = _deleteVolumeItem.HasDropDownItems;
+        _verifyItem.Visible = _verifyItem.Enabled = _verifyItem.HasDropDownItems;
+        _manageItem.Visible = _manageItem.Enabled = _manageItem.HasDropDownItems;
+        _snapshotsItem.Visible = _snapshotsItem.Enabled = _snapshotsItem.HasDropDownItems;
+        _createVolumeItem.Visible = _createVolumeItem.Enabled = _createVolumeItem.HasDropDownItems;
+        _deleteVolumeItem.Visible = _deleteVolumeItem.Enabled = _deleteVolumeItem.HasDropDownItems;
+    }
+
+    private static void ClearActionMenu(ToolStripMenuItem? menu)
+    {
+        if (menu is null) return;
+        foreach (var item in menu.DropDownItems.Cast<ToolStripItem>().ToArray())
+        {
+            menu.DropDownItems.Remove(item);
+            item.Dispose();
+        }
+        menu.Tag = null;
+        menu.Enabled = false;
+        menu.Visible = false;
     }
 
     private void UpdateSelectedActionMenu(ToolStripMenuItem? menu, StatusChangedPayload status, string command)
     {
         if (menu is null) return;
         var rows = SelectedActionRows(status, command);
-        var signature = JsonSerializer.Serialize(rows);
+        var includeGlobalFix = command == ApfsControlCommands.Fix && rows.Length == 0 &&
+            DriveDashboardPresenter.BuildRows(status).Any(static r => r.CanFix);
+        var signature = $"{includeGlobalFix}|{JsonSerializer.Serialize(rows)}";
         if (menu.Tag is string previous && previous == signature) return;
         foreach (var item in menu.DropDownItems.Cast<ToolStripItem>().ToArray()) { menu.DropDownItems.Remove(item); item.Dispose(); }
         menu.Tag = signature;
         foreach (var row in rows) menu.DropDownItems.Add(CreateSelectedActionItem(row, command, SendSelectedVolumeAsync,
             ex => PostToUi(() => _dashboard.SetFooter(ex.Message))));
-        menu.Enabled = rows.Length > 0;
+        if (includeGlobalFix)
+        {
+            menu.DropDownItems.Add(new ToolStripMenuItem("Fix drive recognition / retry mount", null, (_, _) => _ = RequestFixAsync(null)));
+        }
+        menu.Visible = menu.Enabled = rows.Length > 0 || includeGlobalFix;
     }
 
     internal static DriveDashboardRow[] SelectedActionRows(StatusChangedPayload status, string command)
@@ -3034,6 +3326,20 @@ private void HandleServiceStopping()
             [RuntimeState.Error] = Load("tray_error.ico", SystemIcons.Error),
             [RuntimeState.Stopping] = Load("tray_idle.ico", SystemIcons.Application),
         };
+    }
+
+    private Icon LoadTaskbarIcon(Icon fallback)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "assets", "icons", "app.ico");
+        if (!File.Exists(path))
+        {
+            return (Icon)fallback.Clone();
+        }
+
+        using var fs = File.OpenRead(path);
+        var icon = new Icon(fs);
+        _ownedIcons.Add(icon);
+        return (Icon)icon.Clone();
     }
 
     private void PostToUi(Action action)

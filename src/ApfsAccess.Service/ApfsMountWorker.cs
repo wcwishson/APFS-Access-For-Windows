@@ -935,7 +935,8 @@ public sealed partial class ApfsMountWorker : BackgroundService
         string volumeId,
         MountAccessMode? requestedAccessMode,
         CancellationToken cancellationToken,
-        string? recoveryIdentity = null, ApfsControlTarget? selectedTarget = null)
+        string? recoveryIdentity = null, ApfsControlTarget? selectedTarget = null,
+        bool allowDegradedCohortRecovery = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
         ArgumentException.ThrowIfNullOrWhiteSpace(volumeId);
@@ -946,7 +947,8 @@ public sealed partial class ApfsMountWorker : BackgroundService
             cancellationToken: cancellationToken,
             requestedAccessMode: requestedAccessMode,
             requestedDeviceId: deviceId,
-            requestedRecoveryIdentity: recoveryIdentity, selectedTarget: selectedTarget);
+            requestedRecoveryIdentity: recoveryIdentity, selectedTarget: selectedTarget,
+            allowDegradedCohortRecovery: allowDegradedCohortRecovery);
     }
 
     public Task<IReadOnlyList<MountedVolumeState>> GetAuthoritativeMountStateAsync(
@@ -1004,7 +1006,8 @@ public sealed partial class ApfsMountWorker : BackgroundService
         CancellationToken cancellationToken,
         MountAccessMode? requestedAccessMode = null,
         string? requestedDeviceId = null,
-        string? requestedRecoveryIdentity = null, ApfsControlTarget? selectedTarget = null)
+        string? requestedRecoveryIdentity = null, ApfsControlTarget? selectedTarget = null,
+        bool allowDegradedCohortRecovery = false)
     {
         using var notifications = new DeferredNotifications(this);
         var commandGeneration = ReserveEncryptedCommand();
@@ -1093,7 +1096,7 @@ public sealed partial class ApfsMountWorker : BackgroundService
             {
                 var transition = await TryTransitionSharedContainerAccessModeAsync(
                     volumeId, requestedDeviceId, requestedAccessMode, discovery, selectedTarget,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken, allowDegradedCohortRecovery).ConfigureAwait(false);
                 if (transition.HasValue) return transition.Value;
                 if (volumeId is null) _incompleteAccessModeVolumeIds.Clear();
                 else _incompleteAccessModeVolumeIds.Remove(volumeId);
@@ -1102,6 +1105,7 @@ public sealed partial class ApfsMountWorker : BackgroundService
                 {
                     _userEjectedVolumeIds.Clear();
                     _unsafeUnmountedVolumeIds.Clear();
+                    _mountRetryStates.Clear();
                 }
                 else
                 {

@@ -19,7 +19,7 @@ public sealed partial class ApfsMountWorker
     // retiring the entire owner, including proof for already-detached siblings.
     private async Task<(bool Success, string Message)?> TryTransitionSharedContainerAccessModeAsync(
         string? volumeId, string? deviceId, MountAccessMode? requestedMode, DiscoverySnapshot discovery,
-        ApfsControlTarget? selectedTarget, CancellationToken token)
+        ApfsControlTarget? selectedTarget, CancellationToken token, bool allowDegradedCohortRecovery = false)
     {
         if (_backend is not IContainerMountBackend containerBackend) return null;
         var mounted = (await _backend.GetMountStateAsync(token).ConfigureAwait(false)).ToArray();
@@ -65,7 +65,7 @@ public sealed partial class ApfsMountWorker
 
         try
         {
-            if (!TryCaptureAccessModeCohort(discovery, mounted, target, out volumes, out original))
+            if (!TryCaptureAccessModeCohort(discovery, mounted, target, allowDegradedCohortRecovery, out volumes, out original))
                 return await FinishAsync(false, "Access mode transition refused: complete ordinary cohort, clean runtime and exact owner identities were not proven.").ConfigureAwait(false);
 
             var changedMode = requestedMode ?? MountAccessMode.ReadWrite;
@@ -96,7 +96,7 @@ public sealed partial class ApfsMountWorker
             var current = await _backend.GetMountStateAsync(token).ConfigureAwait(false);
             ValidateDriveLetterSelection(discovery.Generation, command, operation, token);
             var unchanged = SameAccessModeInventory(discovery, fresh, volumes) && SamePreparedMountOwners(mounted, current) &&
-                TryCaptureAccessModeCohort(fresh, current, target, out _, out _) &&
+                TryCaptureAccessModeCohort(fresh, current, target, allowDegradedCohortRecovery, out _, out _) &&
                 plan.All(p => p.Request.AccessMode != MountAccessMode.ReadWrite ||
                     EvaluateVolumeWriteGate(fresh.Options, p.Volume).AllowWrite && ImageMutationRootReady(p.Volume.DeviceId)) &&
                 (selectedTarget is null || SelectedControlTarget.Matches(fresh.Inventory, selectedTarget));
@@ -111,7 +111,7 @@ public sealed partial class ApfsMountWorker
             {
                 token.ThrowIfCancellationRequested();
                 var live = await _backend.GetMountStateAsync(token).ConfigureAwait(false);
-                if (!AccessModeRemainingOwnersMatch(original, receipts, live))
+                if (!AccessModeRemainingOwnersMatch(original, receipts, live, allowDegradedCohortRecovery))
                     throw new InvalidOperationException("Cohort owner changed during stop.");
                 var proof = await _backend.UnmountAsync(member.MountPoint, token).ConfigureAwait(false);
                 receipts[member.VolumeId] = proof;
@@ -155,14 +155,14 @@ public sealed partial class ApfsMountWorker
         catch (Exception ex)
         {
             var restored = touched && !batchStarted && !token.IsCancellationRequested &&
-                await TryRestoreAccessModeCohortAsync(discovery, volumes, original, receipts, token).ConfigureAwait(false);
+                await TryRestoreAccessModeCohortAsync(discovery, volumes, original, receipts, token, allowDegradedCohortRecovery).ConfigureAwait(false);
             return await FinishAsync(false, AppendDiagnostic(ex.Message, restored ?
                 "The exact prior cohort was restored." : "Prior cohort restoration was not proven; incomplete members remain suppressed.")).ConfigureAwait(false);
         }
     }
 
     private bool TryCaptureAccessModeCohort(DiscoverySnapshot discovery, IReadOnlyList<MountedVolumeState> mounted,
-        MountedVolumeState target, out VolumeInfo[] volumes, out MountedVolumeState[] owners)
+        MountedVolumeState target, bool allowDegradedCohortRecovery, out VolumeInfo[] volumes, out MountedVolumeState[] owners)
     {
         volumes = [];
         owners = [];
@@ -183,7 +183,8 @@ public sealed partial class ApfsMountWorker
         if (captured.Length == 0 || captured.Length > rows.Length ||
             rows.Count(v => AccessModeMountMatches(v, target)) != 1 ||
             captured.Count(m => string.Equals(m.VolumeId, target.VolumeId, StringComparison.OrdinalIgnoreCase)) != 1 ||
-            captured.Any(m => rows.Count(v => AccessModeMountMatches(v, m)) != 1 || !AccessModeRuntimeClean(m) ||
+            captured.Any(m => rows.Count(v => AccessModeMountMatches(v, m)) != 1 ||
+                !(allowDegradedCohortRecovery ? AccessModeDegradedRecoverable(m) : AccessModeRuntimeClean(m)) ||
                 _userEjectedVolumeIds.Contains(m.VolumeId) ||
                 m.HostProcessId != target.HostProcessId || m.HostProcessCreationTimeFileTimeUtc != target.HostProcessCreationTimeFileTimeUtc ||
                 !TryGetDriveLetter(m).HasValue) || captured.Select(m => TryGetDriveLetter(m)).Distinct().Count() != captured.Length) return false;
@@ -216,6 +217,16 @@ public sealed partial class ApfsMountWorker
            (m.AccessMode == MountAccessMode.ReadOnly || m.WriteBackend == "Native" &&
             m.CommitModel == NativeWriteCommitModel.CanonicalApfsCheckpoint && m.NativeWriteReadiness == NativeWriteReadiness.CommitReady &&
             m.NativeWriteSafetyState is NativeWriteSafetyState.PilotReadWrite or NativeWriteSafetyState.StableReadWrite);
+
+    private static bool AccessModeDegradedRecoverable(MountedVolumeState m)
+        => AccessModeRuntimeClean(m) || (
+            m.MountPoint is { Length: 3 } && m.MountPoint[1] == ':' && m.MountPoint[2] == '\\' &&
+            char.ToUpperInvariant(m.MountPoint[0]) is >= 'A' and <= 'Z' &&
+            m.HostProcessId > 0 && m.HostProcessCreationTimeFileTimeUtc > 0 &&
+            !m.RuntimeMutationPending && m.DirtyTransactionCount == 0 && !m.ShutdownDrainActive &&
+            m.InFlightMutationCallbacks == 0 &&
+            (m.AccessMode == MountAccessMode.ReadOnly ||
+             (m.WalAcceptedSequence == m.WalApfsDurableSequence && m.WalAcceptedSequence == m.WalCleanupSequence)));
 
     private static bool SameAccessModeVolume(VolumeInfo a, VolumeInfo b)
         => a.DeviceId == b.DeviceId && a.VolumeId == b.VolumeId && a.NativeVolumePath == b.NativeVolumePath &&
@@ -259,9 +270,10 @@ public sealed partial class ApfsMountWorker
            string.Equals(member.MountPoint, proof.MountPoint, StringComparison.OrdinalIgnoreCase);
 
     private static bool AccessModeRemainingOwnersMatch(MountedVolumeState[] original, Dictionary<string, UnmountResult> proofs,
-        IReadOnlyList<MountedVolumeState> current)
+        IReadOnlyList<MountedVolumeState> current, bool allowDegradedCohortRecovery = false)
         => SamePreparedMountOwners(original.Where(m => !proofs.TryGetValue(m.VolumeId, out var p) || !p.MountRemoved).ToArray(),
-            AccessModeRelatedMounts(original, current).ToArray()) && AccessModeRelatedMounts(original, current).All(AccessModeRuntimeClean);
+            AccessModeRelatedMounts(original, current).ToArray()) &&
+           AccessModeRelatedMounts(original, current).All(allowDegradedCohortRecovery ? AccessModeDegradedRecoverable : AccessModeRuntimeClean);
 
     private async Task<bool> SettleAccessModeOwnerAsync(MountedVolumeState[] owners, Dictionary<string, UnmountResult> proofs, CancellationToken token)
     {
@@ -298,7 +310,8 @@ public sealed partial class ApfsMountWorker
     }
 
     private async Task<bool> TryRestoreAccessModeCohortAsync(DiscoverySnapshot discovery, VolumeInfo[] volumes,
-        MountedVolumeState[] original, Dictionary<string, UnmountResult> proofs, CancellationToken token)
+        MountedVolumeState[] original, Dictionary<string, UnmountResult> proofs, CancellationToken token,
+        bool allowDegradedCohortRecovery = false)
     {
         try
         {
@@ -308,7 +321,7 @@ public sealed partial class ApfsMountWorker
             var remaining = AccessModeRelatedMounts(original, current).ToArray();
             // Reattach only into the still-proven original cohort, or after complete
             // terminal proof. A failed new batch does not imply its owner is absent.
-            if (!AccessModeRemainingOwnersMatch(original, proofs, current)) return false;
+            if (!AccessModeRemainingOwnersMatch(original, proofs, current, allowDegradedCohortRecovery)) return false;
             if (remaining.Length == 0 && !original.All(m => proofs.TryGetValue(m.VolumeId, out var p) && IsCompleteShutdownProof(m, p))) return false;
             var missing = original.Where(o => !remaining.Any(m => SameShutdownOwner(o, m))).ToArray();
             if (missing.Any(m => !proofs.TryGetValue(m.VolumeId, out var p) || !AccessModeDetachProven(m, p))) return false;

@@ -260,4 +260,113 @@ public sealed class ShellMatrixTests
             try { Directory.Delete(runRoot, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task ConsumerShellMatrix_UserExplorerCopyPasteCutInOutFolderAndLaunch_Succeeds()
+    {
+        var controller = await WinFspMountController.MountFreshDisposableImageAsync(
+            new WinFspMountController.MountOptions(
+                ImageSizeMiB: 64,
+                EnablePerfCounters: true,
+                UseDirectoryMount: true),
+            CancellationToken.None);
+
+        var runRoot = controller.RunRoot;
+        try
+        {
+            var localWorkspace = Path.Combine(runRoot, "user-workspace");
+            var localInFolder = Path.Combine(localWorkspace, "VacationPhotos");
+            var localCopyOutDir = Path.Combine(localWorkspace, "CopiedOut");
+            var localCutInFile = Path.Combine(localWorkspace, "cut-into-apfs.bin");
+            var localCutOutDir = Path.Combine(localWorkspace, "MovedOut");
+            Directory.CreateDirectory(localInFolder);
+            Directory.CreateDirectory(localCopyOutDir);
+            Directory.CreateDirectory(localCutOutDir);
+
+            var payloadA = new byte[128 * 1024];
+            var payloadB = new byte[256 * 1024];
+            var payloadCut = new byte[96 * 1024];
+            new Random(101).NextBytes(payloadA);
+            new Random(202).NextBytes(payloadB);
+            new Random(303).NextBytes(payloadCut);
+            await File.WriteAllBytesAsync(Path.Combine(localInFolder, "note.txt"), Encoding.UTF8.GetBytes("hello from explorer test\r\n"));
+            await File.WriteAllBytesAsync(Path.Combine(localInFolder, "photo.jpg"), payloadA);
+            var soloIn = Path.Combine(localWorkspace, "solo.bin");
+            await File.WriteAllBytesAsync(soloIn, payloadB);
+            await File.WriteAllBytesAsync(localCutInFile, payloadCut);
+
+            var hashNote = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes("hello from explorer test\r\n")));
+            var hashA = Convert.ToHexStringLower(SHA256.HashData(payloadA));
+            var hashB = Convert.ToHexStringLower(SHA256.HashData(payloadB));
+            var hashCut = Convert.ToHexStringLower(SHA256.HashData(payloadCut));
+
+            // 1. Copy/paste a nested folder + file INTO the mounted APFS drive via Explorer IFileOperation
+            var copyIn = ShellFileOperationHarness.CopyItems([localInFolder, soloIn], controller.MountRoot);
+            Assert.True(copyIn.Succeeded, $"CopyIn failed: {copyIn.ErrorMessage}");
+            Assert.False(copyIn.AnyOperationsAborted);
+
+            // Immediately open/read copied files as a user launching them right after copy finishes
+            var apfsFolder = Path.Combine(controller.MountRoot, "VacationPhotos");
+            var apfsNote = Path.Combine(apfsFolder, "note.txt");
+            var apfsPhoto = Path.Combine(apfsFolder, "photo.jpg");
+            var apfsSolo = Path.Combine(controller.MountRoot, "solo.bin");
+            Assert.Equal("hello from explorer test\r\n", await File.ReadAllTextAsync(apfsNote));
+            Assert.Equal(hashA, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsPhoto))));
+            Assert.Equal(hashB, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsSolo))));
+
+            // 2. Copy/paste folder + file OUT of the APFS drive back to Windows
+            var copyOut = ShellFileOperationHarness.CopyItems([apfsFolder, apfsSolo], localCopyOutDir);
+            Assert.True(copyOut.Succeeded, $"CopyOut failed: {copyOut.ErrorMessage}");
+            Assert.Equal(hashNote, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(localCopyOutDir, "VacationPhotos", "note.txt")))));
+            Assert.Equal(hashA, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(localCopyOutDir, "VacationPhotos", "photo.jpg")))));
+            Assert.Equal(hashB, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(localCopyOutDir, "solo.bin")))));
+
+            // 3. Cut/paste (Move) INTO the APFS drive from local Windows
+            var cutIn = ShellFileOperationHarness.MoveItems([localCutInFile], apfsFolder);
+            Assert.True(cutIn.Succeeded, $"CutIn failed: {cutIn.ErrorMessage}");
+            Assert.False(File.Exists(localCutInFile));
+            var apfsCutIn = Path.Combine(apfsFolder, "cut-into-apfs.bin");
+            Assert.Equal(hashCut, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsCutIn))));
+
+            // 4. Cut/paste (Move) WITHIN the APFS drive + Rename
+            var movedSubRes = ShellFileOperationHarness.NewDirectory(controller.MountRoot, "MovedFolder");
+            Assert.True(movedSubRes.Succeeded, movedSubRes.ErrorMessage);
+            var apfsMovedDir = Path.Combine(controller.MountRoot, "MovedFolder");
+            var moveWithin = ShellFileOperationHarness.MoveItems([apfsSolo], apfsMovedDir);
+            Assert.True(moveWithin.Succeeded, $"MoveWithin failed: {moveWithin.ErrorMessage}");
+            Assert.False(File.Exists(apfsSolo));
+            var apfsMovedSolo = Path.Combine(apfsMovedDir, "solo.bin");
+            var rename = ShellFileOperationHarness.RenameItem(apfsMovedSolo, "Solo-Renamed.bin");
+            Assert.True(rename.Succeeded, rename.ErrorMessage);
+            var apfsRenamedSolo = Path.Combine(apfsMovedDir, "Solo-Renamed.bin");
+            Assert.Equal(hashB, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsRenamedSolo))));
+
+            // 5. Cut/paste (Move) OUT of APFS drive back to local Windows
+            var cutOut = ShellFileOperationHarness.MoveItems([apfsCutIn], localCutOutDir);
+            Assert.True(cutOut.Succeeded, $"CutOut failed: {cutOut.ErrorMessage}");
+            Assert.False(File.Exists(apfsCutIn));
+            Assert.Equal(hashCut, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(Path.Combine(localCutOutDir, "cut-into-apfs.bin")))));
+
+            // 6. Delete a copied file permanently & ensure surviving files remain intact across drain + clean unmount + remount
+            var del = ShellFileOperationHarness.PermanentDelete(apfsNote);
+            Assert.True(del.Succeeded, del.ErrorMessage);
+            Assert.False(File.Exists(apfsNote));
+
+            var drain = await controller.WaitForDurableDrainAsync(20_000, CancellationToken.None);
+            Assert.True(drain.Reached, drain.FailureReason);
+            Assert.Equal(hashA, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsPhoto))));
+            Assert.Equal(hashB, Convert.ToHexStringLower(SHA256.HashData(await File.ReadAllBytesAsync(apfsRenamedSolo))));
+
+            var unmount = await controller.UnmountAsync();
+            Assert.True(unmount.CleanUnmount, unmount.Error);
+            var catalog = DisposableApfsImageBuilder.VerifyWithObserver(controller.ObserverPath, controller.Image.ImagePath);
+            Assert.True(catalog.Ok, catalog.StandardError);
+            Assert.Equal("Writable", catalog.CapabilityDecision);
+        }
+        finally
+        {
+            await controller.DisposeAsync();
+            try { Directory.Delete(runRoot, recursive: true); } catch { }
+        }
+    }
 }

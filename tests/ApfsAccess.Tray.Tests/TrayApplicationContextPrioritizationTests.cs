@@ -234,8 +234,10 @@ public sealed class TrayApplicationContextPrioritizationTests
         var readWriteColor = ReadTrayIconPrimaryColor(Path.Combine(iconDirectory, "tray_mounted_rw.ico"));
         var readOnlyColor = ReadTrayIconPrimaryColor(Path.Combine(iconDirectory, "tray_mounted_ro.ico"));
 
-        Assert.Equal(Color.FromArgb(33, 150, 83).ToArgb(), readWriteColor.ToArgb());
-        Assert.Equal(Color.FromArgb(214, 158, 46).ToArgb(), readOnlyColor.ToArgb());
+        Assert.Equal(Color.FromArgb(16, 185, 129).ToArgb(), readWriteColor.ToArgb());
+        Assert.Equal(Color.FromArgb(245, 158, 11).ToArgb(), readOnlyColor.ToArgb());
+        Assert.True(readWriteColor.G > readWriteColor.R && readWriteColor.G > readWriteColor.B);
+        Assert.True(readOnlyColor.R > readOnlyColor.B && readOnlyColor.G > readOnlyColor.B);
         Assert.NotEqual(readWriteColor.ToArgb(), readOnlyColor.ToArgb());
     }
 
