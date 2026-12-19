@@ -1,22 +1,23 @@
 # APFS Access for Windows
 
-APFS Access lets Windows open Apple APFS drives right inside File Explorer. Plug in an APFS USB drive, open APFS Access, and your supported APFS volumes appear as familiar drive letters under **This PC**.
+Plug a Mac-formatted APFS drive into a Windows PC and open it under **This PC** in File Explorer. On supported data volumes, you can copy files in both directions, rename folders and save changes directly to the drive.
 
-It is built for everyday Windows tasks: browse folders, open files, copy files in and out, drag and drop, cut and paste, create folders, rename items, and safely clean up or eject drives when you are done.
+**[Download APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest)** · Windows 10 or 11 (64-bit) · Free
 
-In **APFS Access 1.0.7**, supported ordinary physical APFS data drives mount ready for read and write use out of the box, multi-volume drives let you eject one volume without disconnecting sibling volumes on the same disk, `Fix` recovers stalled or unrecognized drives much more reliably, problem reporting takes one click, and the app features redesigned taskbar and system tray icons.
+Choose **`APFS.Access.exe`** for the single-file launcher. Back up important files before writing to a drive. Check the dashboard first. Green means you can read and write, and yellow means you can only read or copy files off the drive.
+
+Using a Windows drive on a Mac instead? See [NTFS Access for macOS](https://github.com/wcwishson/NTFS-Access-for-macOS).
 
 ## Quick Start
 
-1. Open the [latest release](https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest) page.
-2. Download **`APFS Access.exe`**.
-3. Double-click **`APFS Access.exe`**.
-4. Approve the Windows administrator prompt so APFS Access can access connected drives.
-5. If prompted, let APFS Access install WinFsp and the Microsoft Visual C++ runtime.
-6. Plug in your APFS drive.
-7. Open **This PC** and use your APFS drive letter like any normal Windows disk.
+1. Download **`APFS.Access.exe`** from the release above.
+2. Double-click the downloaded file.
+3. Approve the Windows administrator prompt so APFS Access can access connected drives.
+4. If prompted, let APFS Access install WinFsp and the Microsoft Visual C++ runtime.
+5. Plug in your APFS drive.
+6. Open **This PC** and use your APFS drive letter like any normal Windows disk.
 
-Each time you start `APFS Access.exe`, it verifies its bundled files, repairs anything incomplete automatically, and starts the dashboard and tray app cleanly.
+Each time you start the launcher, it verifies its bundled files, repairs anything incomplete automatically, and starts the dashboard and tray app cleanly.
 
 ## What You Should See
 
@@ -25,10 +26,10 @@ APFS Access gives you a clean dashboard window and a quick-access icon in the Wi
 - **Clear hierarchy:** Drives are grouped by physical disk, partition, container, and individual volume, along with storage usage bars and mount paths.
 - **Status colors at a glance:**
   - **Green:** Ready for normal reading and writing.
-  - **Yellow:** Read-only — safe to browse and copy files off the drive.
+  - **Yellow:** Read-only. You can browse and copy files off the drive.
   - **Orange:** Mounted, with a status notice you may want to review.
   - **Blue:** Busy copying or finishing pending file changes.
-  - **Red:** Needs attention or could not mount yet — click **`Fix`** or **`Rescan devices`**.
+  - **Red:** Needs attention or could not mount yet. Click **`Fix`** or **`Rescan devices`**.
   - **Gray:** Starting up, idle, or waiting for an APFS drive.
 - **Volume vs. container controls:**
   - Select a single volume to **`Open`**, **`Eject`**, **`Mount`**, **`Fix`**, or change its **drive letter** without interrupting sibling volumes on the same drive.
@@ -67,8 +68,8 @@ APFS Access gives you a clean dashboard window and a quick-access icon in the Wi
 
 ## Download Choices
 
-- **Recommended for most users:** `APFS Access.exe` — Single-file click-and-run launcher with built-in self-healing startup and in-app updates.
-- **For advanced/manual setups:** `APFSAccess-1.0.7-win-x64-click-run.zip` — Extracted folder with helper scripts and `README_RUN.txt`.
+- **Recommended for most users:** `APFS.Access.exe`. Single-file click-and-run launcher with built-in self-healing startup and in-app updates.
+- **For advanced/manual setups:** `APFSAccess-1.0.7-win-x64-click-run.zip`. Extracted folder with helper scripts and `README_RUN.txt`.
 
 ## Safety Notes
 
@@ -88,7 +89,7 @@ APFS Access gives you a clean dashboard window and a quick-access icon in the Wi
 
 ## Command Line & Developer Notes
 
-Power users and scripts can run `APFS Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the zip bundle) for structured commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify`).
+If you downloaded the single-file launcher, open PowerShell in its folder and run `.\APFS.Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the zip bundle) for structured commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify`).
 
 For building from source, prepare the pinned SMBLibrary source per [third_party/SMBLibrary/BUILD.md](third_party/SMBLibrary/BUILD.md), then build the portable package with:
 
@@ -97,8 +98,8 @@ pwsh -NoProfile -File .\build\publish.ps1 -Configuration Release -Runtime win-x6
 ```
 
 Main source layout:
-- `src/ApfsAccess.Tray` — Desktop dashboard, tray UI, and auto-updater
-- `src/ApfsAccess.Bootstrap` — Self-verifying click-and-run launcher
-- `src/ApfsAccess.Service` — Drive monitoring, safety policy, and mount orchestration
-- `src/ApfsAccess.Cli` — Command-line automation interface
-- `src/ApfsAccess.Backend.Native` / `src-native/` — APFS filesystem engine and WinFsp mount host
+- `src/ApfsAccess.Tray` - Desktop dashboard, tray UI, and auto-updater
+- `src/ApfsAccess.Bootstrap` - Self-verifying click-and-run launcher
+- `src/ApfsAccess.Service` - Drive monitoring, safety policy, and mount orchestration
+- `src/ApfsAccess.Cli` - Command-line automation interface
+- `src/ApfsAccess.Backend.Native` / `src-native/` - APFS filesystem engine and WinFsp mount host

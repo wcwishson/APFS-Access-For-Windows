@@ -81,3 +81,7 @@ live-verification-*/
 snapshot-runtime-run-*/
 scripts/*_selftest.*
 scripts/build_observer_child.ps1
+
+# Python cache files
+__pycache__/
+*.pyc
