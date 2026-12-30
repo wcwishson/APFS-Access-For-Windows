@@ -467,6 +467,7 @@ struct LocalFileRollbackSnapshot
     std::unordered_map<std::wstring, std::uint64_t> named_streams;
     bool hydration_moved = false;
     bool hydration_preserved_in_place = false;
+    bool notes_moved = false;
     std::filesystem::path hydration_path;
     std::filesystem::path hydration_backup_path;
 };
@@ -8233,6 +8234,24 @@ bool HasCommittedReadPathMismatch(MountContext* c, const std::shared_ptr<Node>& 
            Key(c, n->committed_read_path) != Key(c, n->path);
 }
 
+// Notes such as Zone.Identifier are kept beside the cached copy of a file, never on it: that
+// copy is thrown away and made anew at any time, and NTFS drops every stream along with it.
+std::filesystem::path NotesPath(std::filesystem::path hydration_path)
+{
+    return hydration_path.replace_extension(L".ads");
+}
+
+bool MoveNotes(const std::filesystem::path& from, const std::filesystem::path& to)
+{
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (!ec) return true;
+    // A reader that does not share deletion refuses the rename. CopyFile takes all streams along.
+    if (!CopyFileW(from.c_str(), to.c_str(), FALSE)) return false;
+    std::filesystem::remove(from, ec);
+    return true;
+}
+
 std::wstring HydrationStreamPath(MountContext* c, const Node& n, const std::wstring& canonical_stream_name)
 {
     auto stream_name = StreamNameForWin32Path(canonical_stream_name);
@@ -8241,7 +8260,7 @@ std::wstring HydrationStreamPath(MountContext* c, const Node& n, const std::wstr
         return L"";
     }
 
-    return HydrationPath(c, n).wstring() + L":" + stream_name;
+    return NotesPath(HydrationPath(c, n)).wstring() + L":" + stream_name;
 }
 
 std::uint64_t FileSizeFromHandle(HANDLE file)
@@ -8473,51 +8492,39 @@ NTSTATUS SetLocalNamedStreamDeleteLocked(MountContext* c, OpenContext* o, bool d
     return STATUS_SUCCESS;
 }
 
-void ForgetNamedStreamsLocked(MountContext* c, const std::wstring& base_path)
+// A deleted note gives up its name with the handle that deleted it. Windows may keep an earlier
+// reader open long after its program closed it, and until then the name would answer "access denied".
+void ReleaseDeletedStreamName(OpenContext* o)
 {
-    if (!c)
-    {
-        return;
-    }
-
-    c->named_stream_sizes.erase(Key(c, base_path));
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto name = L":gone-" + std::to_wstring(++sequence);
+    std::vector<std::byte> storage(sizeof(FILE_RENAME_INFO) + name.size() * sizeof(WCHAR));
+    auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    rename->FileNameLength = static_cast<DWORD>(name.size() * sizeof(WCHAR));
+    std::memcpy(rename->FileName, name.data(), rename->FileNameLength);
+    FILE_DISPOSITION_INFO disposition{};
+    if (!SetFileInformationByHandle(o->file, FileDispositionInfo, &disposition, sizeof(disposition))) return;
+    (void)SetFileInformationByHandle(o->file, FileRenameInfo, rename, static_cast<DWORD>(storage.size()));
+    disposition.DeleteFile = TRUE;
+    (void)SetFileInformationByHandle(o->file, FileDispositionInfo, &disposition, sizeof(disposition));
 }
 
-bool EnsureHydrationSidecarExistsForNamedStreamLocked(MountContext* c, const std::shared_ptr<Node>& node)
+void ForgetNamedStreamsLocked(MountContext* c, const std::shared_ptr<Node>& node, bool keep_notes = false)
+{
+    if (!c || !node || c->named_stream_sizes.erase(HydrationStateKey(c, *node)) == 0 || keep_notes) return;
+    std::error_code ec;
+    std::filesystem::remove(NotesPath(HydrationPath(c, *node)), ec);
+}
+
+bool PrepareNotesFolderLocked(MountContext* c, const std::shared_ptr<Node>& node)
 {
     if (!c || !node || node->is_directory || HasUnrestoredHydrationLocked(c, node))
     {
         return false;
     }
-
-    const auto file = HydrationPath(c, *node);
     std::error_code ec;
-    if (std::filesystem::exists(file, ec) && !ec)
-    {
-        return true;
-    }
-
-    std::filesystem::create_directories(file.parent_path(), ec);
-    if (ec)
-    {
-        return false;
-    }
-
-    HANDLE sidecar = CreateFileW(
-        file.wstring().c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_ALWAYS,
-        kHydrationCacheFileAttributes,
-        nullptr);
-    if (sidecar == INVALID_HANDLE_VALUE)
-    {
-        return false;
-    }
-
-    CloseHandle(sidecar);
-    return true;
+    std::filesystem::create_directories(HydrationPath(c, *node).parent_path(), ec);
+    return !ec;
 }
 
 bool IsHydrationStaleLocked(MountContext* c, const std::shared_ptr<Node>& node)
@@ -8586,9 +8593,12 @@ bool MoveFileAsideForRollbackLocked(
     InvalidateHydrationReadHandle(c);
     std::error_code ec;
     const auto hydration_exists = std::filesystem::exists(snapshot.hydration_path, ec);
-    if (!hydration_exists || ec)
+    if (ec) return false;
+    const auto notes_path = NotesPath(snapshot.hydration_path);
+    const auto notes_exist = snapshot.has_named_streams && std::filesystem::exists(notes_path, ec);
+    if (!hydration_exists && !notes_exist)
     {
-        return !ec;
+        return true;
     }
 
     if (preserve_hydration_in_place)
@@ -8604,12 +8614,22 @@ bool MoveFileAsideForRollbackLocked(
         std::to_wstring(GetTickCount64()) +
         L".tmp";
     snapshot.hydration_backup_path = snapshot.hydration_path.parent_path() / backup_name;
+    const auto notes_backup = NotesPath(snapshot.hydration_backup_path);
+    if (notes_exist && !MoveNotes(notes_path, notes_backup))
+    {
+        snapshot.hydration_backup_path.clear();
+        return false;
+    }
+    snapshot.notes_moved = notes_exist;
+    if (!hydration_exists) return true;
     std::filesystem::rename(
         snapshot.hydration_path,
         snapshot.hydration_backup_path,
         ec);
     if (ec)
     {
+        if (notes_exist) (void)MoveNotes(notes_backup, notes_path);
+        snapshot.notes_moved = false;
         snapshot.hydration_backup_path.clear();
         return false;
     }
@@ -8755,7 +8775,9 @@ void RestoreFileRollbackSnapshotLocked(MountContext* c, const LocalFileRollbackS
         }
     }
 
-    if (snapshot.has_named_streams)
+    const bool notes_kept = !snapshot.notes_moved ||
+        MoveNotes(NotesPath(snapshot.hydration_backup_path), NotesPath(snapshot.hydration_path));
+    if (snapshot.has_named_streams && notes_kept)
     {
         c->named_stream_sizes[state_key] = snapshot.named_streams;
     }
@@ -8780,12 +8802,14 @@ void DiscardFileRollbackSnapshot(
     {
         std::error_code ec;
         std::filesystem::remove(snapshot.hydration_backup_path, ec);
+        if (snapshot.notes_moved) std::filesystem::remove(NotesPath(snapshot.hydration_backup_path), ec);
     }
     else if (snapshot.hydration_preserved_in_place && !snapshot.retain_shared_hydration &&
              !snapshot.hydration_path.empty())
     {
         std::error_code ec;
         std::filesystem::remove(snapshot.hydration_path, ec);
+        if (snapshot.has_named_streams) std::filesystem::remove(NotesPath(snapshot.hydration_path), ec);
     }
 }
 
@@ -15746,7 +15770,6 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
     {
         std::filesystem::path path;
         std::wstring path_key;
-        bool preserve_named_streams = false;
     };
     std::vector<StaleHydrationTarget> stale_files;
     {
@@ -15764,37 +15787,12 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
             const auto path_key = *at;
             at = c->stale_hydration_files.erase(at);
             if (!node || node->is_directory || !c->stale_hydration_keys.contains(path_key)) continue;
-
-            const auto stream_bucket = c->named_stream_sizes.find(HydrationStateKey(c, *node));
-            const bool has_named_streams = stream_bucket != c->named_stream_sizes.end() &&
-                !stream_bucket->second.empty();
-            stale_files.push_back({HydrationPath(c, *node), path_key, has_named_streams});
+            stale_files.push_back({HydrationPath(c, *node), path_key});
         }
     }
 
     for (const auto& target : stale_files)
     {
-        if (target.preserve_named_streams)
-        {
-            // Named streams live as NTFS alternate data streams on the local
-            // hydration sidecar; truncating only ::$DATA reclaims payload space
-            // after APFS checkpoints without destroying :Zone.Identifier.
-            const auto handle = CreateFileW(
-                target.path.wstring().c_str(),
-                GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                kHydrationCacheFileAttributes,
-                nullptr);
-            if (handle != INVALID_HANDLE_VALUE)
-            {
-                LARGE_INTEGER zero{};
-                (void)(SetFilePointerEx(handle, zero, nullptr, FILE_BEGIN) && SetEndOfFile(handle));
-                CloseHandle(handle);
-            }
-            continue;
-        }
         std::error_code ec;
         std::filesystem::remove(target.path, ec);
         if (ec)
@@ -19920,7 +19918,7 @@ bool RemoveNodeRecursiveValidatedLocked(MountContext* c, const std::shared_ptr<N
         InvalidateHydrationReadHandle(c);
         std::error_code ec;
         std::filesystem::remove(HydrationPath(c, *node), ec);
-        ForgetNamedStreamsLocked(c, node->path);
+        ForgetNamedStreamsLocked(c, node);
         ClearHydrationStaleLockedNormalized(c, node->path);
     }
     const auto removed_path = node->path;
@@ -19961,7 +19959,7 @@ bool RemoveNodePostorderValidatedLocked(
                 std::error_code ec;
                 std::filesystem::remove(HydrationPath(c, *node), ec);
             }
-            ForgetNamedStreamsLocked(c, node->path);
+            ForgetNamedStreamsLocked(c, node, preserve_file_hydration);
             ClearHydrationStaleLockedNormalized(c, node->path);
         }
         node->namespace_detached = true;
@@ -20197,6 +20195,11 @@ bool ReindexNodePathsLocked(MountContext* c, const std::shared_ptr<Node>& node, 
                     std::filesystem::remove(old_h, ec);
                 }
             }
+        }
+        if (old_h != new_h && c->named_stream_sizes.contains(old_key))
+        {
+            const auto old_notes = NotesPath(old_h);
+            if (std::filesystem::exists(old_notes, ec) && !MoveNotes(old_notes, NotesPath(new_h))) return false;
         }
     }
 
@@ -21103,7 +21106,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             return STATUS_INVALID_DEVICE_REQUEST;
         }
         std::lock_guard<std::mutex> stream_lock(c->mutex);
-        if (!EnsureHydrationSidecarExistsForNamedStreamLocked(c, base_node))
+        if (!PrepareNotesFolderLocked(c, base_node))
         {
             return STATUS_UNSUCCESSFUL;
         }
@@ -21138,7 +21141,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             ResolveHydrationShareMode(IsMutationWriteEnabled(c), granted_access, o->write_open),
             nullptr,
             OPEN_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
+            kHydrationCacheFileAttributes,
             nullptr);
         if (o->file == INVALID_HANDLE_VALUE)
         {
@@ -21868,6 +21871,8 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
         std::lock_guard<std::mutex> lock(c->mutex);
         // Without a copy, and with no other handle that may still hold one, nothing is outdated.
         if (cache_file_gone && o->node->open_handle_count == 1) ClearHydrationStaleLockedNormalized(c, mutation_path);
+        // Overwriting a file ends its notes, as on an NTFS drive.
+        ForgetNamedStreamsLocked(c, o->node);
         o->node->times_generation = (std::max)(o->node->times_generation,
             (std::max)(staged_overwrite_identity.generation, c->namespace_checkpoint_xid));
         o->node->deferred_write_metadata_generation = staged_overwrite_identity.generation;
@@ -22895,6 +22900,10 @@ bool RetainOpenReplacementPayload(MountContext* c, const std::shared_ptr<Node>& 
     const auto old_key = HydrationStateKey(c, *node);
     if (auto streams = c->named_stream_sizes.extract(old_key); !streams.empty())
     {
+        const auto old_notes = NotesPath(old_path);
+        std::error_code ec;
+        if (old_path != retained_path && std::filesystem::exists(old_notes, ec))
+            (void)MoveNotes(old_notes, NotesPath(retained_path));
         streams.key() = owner->key;
         c->named_stream_sizes.insert(std::move(streams));
     }
@@ -22928,7 +22937,7 @@ bool RetireUnlinkedPayloadBestEffort(MountContext* c, const std::shared_ptr<Shar
     std::error_code ec;
     std::filesystem::remove(HydrationPath(c, retained), ec);
     if (ec) return false;
-    c->named_stream_sizes.erase(owner->key);
+    if (c->named_stream_sizes.erase(owner->key) != 0) std::filesystem::remove(NotesPath(HydrationPath(c, retained)), ec);
     c->stale_hydration_keys.erase(owner->key);
     c->shared_payload_owners.erase(found);
     c->unlinked_payload_candidates.erase(owner->key);
@@ -23880,6 +23889,7 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
             const auto status = SetLocalNamedStreamDeleteLocked(c, o, true);
             if (!NT_SUCCESS(status)) TraceMove(c, L"Cleanup stream delete failed: " + FormatNtStatus(status));
         }
+        if (!o->cleanup_seen && o->stream_delete_pending) ReleaseDeletedStreamName(o);
         if (NT_SUCCESS(ValidateLocalNamedStreamHandle(o)))
             o->stream_size = RememberNamedStreamSizeFromHandleLocked(c, o->node, o->stream_name, o->file);
         ReleaseOpenContextAccountingLocked(c, o);
@@ -26192,7 +26202,7 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                     return trace_return(STATUS_IO_DEVICE_ERROR, L"unrestored-hydration");
                 }
             }
-            if ((o->named_stream && EnsureHydrationSidecarExistsForNamedStreamLocked(c, n)) ||
+            if ((o->named_stream && PrepareNotesFolderLocked(c, n)) ||
                 (!o->named_stream && EnsureHydrated(c, n, false)))
             {
                 auto pth = o->named_stream
@@ -26208,7 +26218,7 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                     ResolveHydrationShareMode(mutation_enabled, granted_access, o->write_open),
                     nullptr,
                     creation_disposition,
-                    FILE_ATTRIBUTE_NORMAL,
+                    kHydrationCacheFileAttributes,
                     nullptr);
             }
         }

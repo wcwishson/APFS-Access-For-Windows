@@ -59,6 +59,13 @@ if ([string]::IsNullOrWhiteSpace($NativeOutDir) -and -not $SkipNativeRebuild) {
         -BuildDir (Join-Path $buildRoot "publish_host_vs/$Configuration") -OutputDir $native -Generator $generator
     if ($LASTEXITCODE -ne 0) { throw "The native build failed with exit code $LASTEXITCODE." }
 }
+elseif (-not $SkipNativeRebuild) {
+    # Files built earlier must not be older than what they are made from.
+    $source = Get-ChildItem -Path (Join-Path $repoRoot "src-native") -Recurse -File -Include *.cpp, *.h |
+        Where-Object FullName -NotMatch "\\tests\\" | Sort-Object LastWriteTime | Select-Object -Last 1
+    $built = Get-ChildItem -Path $native -Filter *.exe | Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $built -or $built.LastWriteTime -lt $source.LastWriteTime) { throw "The native programs in $native are older than $($source.Name). Build them again." }
+}
 foreach ($name in $nativeToolNames) {
     $file = Join-Path $native $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "A native program is missing: $file" }

@@ -19266,7 +19266,7 @@ bool TestHydrationRollbackPreservesRecoveryCopies()
         const auto stream = BuildPatternPayloadForTest(47, 0x82);
         const auto foreign_stream = BuildPatternPayloadForTest(53, 0x23);
         const auto hydration = HydrationPath(&context, *node);
-        const auto stream_path = hydration.wstring() + L":metadata";
+        const auto stream_path = NotesPath(hydration).wstring() + L":metadata";
         if (!Require(WriteFileBytes(hydration, original) && WriteFileBytes(stream_path, stream),
                 "rollback-copy seeds original data and NTFS stream")) return false;
         context.named_stream_sizes[NodePathKey(&context, *node)][L"metadata"] = stream.size();
@@ -19385,7 +19385,7 @@ bool TestHydrationRollbackPreservesRecoveryCopies()
             }
             ok &= Require(ReadFileBytes(hydration) == replacement && ReadFileBytes(stream_path) == foreign_stream &&
                     (missing || (ReadFileBytes(snapshot.hydration_backup_path) == original &&
-                     ReadFileBytes(snapshot.hydration_backup_path.wstring() + L":metadata") == stream)) &&
+                     ReadFileBytes(NotesPath(snapshot.hydration_backup_path).wstring() + L":metadata") == stream)) &&
                     context.named_stream_sizes == failed_stream_index && node->file_size == original.size() &&
                     !context.pending_native_writes && (!context.tx_manager || context.tx_manager->PendingMutationCount() == 0),
                 "refused base mutations preserve both objects, streams, index and pending mutation state");
@@ -19417,7 +19417,7 @@ bool TestHydrationRollbackPreservesRecoveryCopies()
             const auto create_status = CB_Create(&fs, const_cast<PWSTR>(new_ads_name.c_str()), FILE_NON_DIRECTORY_FILE,
                 FILE_WRITE_DATA, 0, nullptr, 0, &created_stream, &info);
             ok &= Require(!NT_SUCCESS(create_status) && !created_stream &&
-                    !std::filesystem::exists(hydration.wstring() + L":new-stream"),
+                    !std::filesystem::exists(NotesPath(hydration).wstring() + L":new-stream"),
                 "rollback failure rejects stream creation without touching foreign hydration");
             if (created_stream) CB_Close(&fs, created_stream);
             OpenContext base_open; base_open.node = node;
@@ -19448,12 +19448,12 @@ bool TestHydrationRollbackPreservesRecoveryCopies()
             CleanupHydrationSession(&context);
             ok &= Require(std::filesystem::exists(context.session_root) && (missing ||
                     (ReadFileBytes(snapshot.hydration_backup_path) == original &&
-                     ReadFileBytes(snapshot.hydration_backup_path.wstring() + L":metadata") == stream)),
+                     ReadFileBytes(NotesPath(snapshot.hydration_backup_path).wstring() + L":metadata") == stream)),
                 "session shutdown retains unresolved original data and streams");
             if (locked)
             {
                 ok &= Require(ReadFileBytes(snapshot.hydration_backup_path) == original &&
-                        ReadFileBytes(snapshot.hydration_backup_path.wstring() + L":metadata") == stream,
+                        ReadFileBytes(NotesPath(snapshot.hydration_backup_path).wstring() + L":metadata") == stream,
                     "failed restoration plus cleanup retains the only original data and stream copy");
                 std::lock_guard<std::mutex> lock(context.mutex);
                 RestoreFileRollbackSnapshotLocked(&context, snapshot);
@@ -29422,7 +29422,15 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
             if (!read(retained, alpha_bytes)) return false;
             CB_Cleanup(&fs, retained, const_cast<PWSTR>(file->path.c_str()), 0);
             if (!read(retained, alpha_bytes) || !invariants(false)) return false;
+            // Windows may close this reader much later. Until then the name is gone and free again.
+            PVOID gone = nullptr;
+            if (!Require(open(alpha_path, FILE_READ_DATA, gone) == STATUS_OBJECT_NAME_NOT_FOUND && !gone,
+                    "A deleted note with a lingering reader is not there, not forbidden") ||
+                !seed(alpha_path, alpha_bytes) || !invariants(true) || !read(retained, alpha_bytes)) return false;
             close(retained);
+            if (!invariants(true) || !Require(open(alpha_path, DELETE, target,
+                    FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE) == STATUS_SUCCESS, "Delete the second note too")) return false;
+            close(target);
             return missing_alpha() && invariants(false);
         }
         if (scenario == 2)
@@ -29510,7 +29518,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
         if (scenario == 6) { context.overlay_write_enabled = false; expected = STATUS_MEDIA_WRITE_PROTECTED; }
         if (scenario == 12)
         {
-            if (!Require(SetFileAttributesW(base_storage.c_str(), FILE_ATTRIBUTE_READONLY),
+            if (!Require(SetFileAttributesW(NotesPath(base_storage).c_str(), FILE_ATTRIBUTE_READONLY),
                     "Set real Win32 read-only owner attribute")) return false;
             expected = STATUS_CANNOT_DELETE;
         }
@@ -29543,7 +29551,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
         close(target);
         context.overlay_write_enabled = true;
         file->windows_attributes.reset();
-        if (scenario == 12) SetFileAttributesW(base_storage.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (scenario == 12) SetFileAttributesW(NotesPath(base_storage).c_str(), FILE_ATTRIBUTE_NORMAL);
         return invariants(true) && read_path(alpha_path, alpha_bytes);
     };
     bool ok = true;
@@ -30269,11 +30277,26 @@ bool TestNamedStreamMetadataAndStaleHydrationSidecarPreservation()
     RemoveStaleHydrationFilesAfterCheckpointBestEffort(&context);
 
     std::error_code size_ec;
-    const auto base_cache_size = std::filesystem::file_size(hydration_path, size_ec);
-    if (!Require(!size_ec && base_cache_size == 0,
-            "Stale hydration cleanup must truncate ::$DATA to 0 bytes rather than deleting sidecar streams"))
+    if (!Require(!std::filesystem::exists(hydration_path, size_ec) && !size_ec,
+            "Stale hydration cleanup must delete the cached copy"))
     {
         return false;
+    }
+
+    // The cached copy is made anew while Explorer still reads the note: the note has to stay.
+    {
+        PVOID reader = nullptr;
+        const auto open_status = CB_Open(&fs, const_cast<PWSTR>(L"\\large.pdf:Zone.Identifier"),
+            FILE_NON_DIRECTORY_FILE | (FILE_OPEN << 24), FILE_READ_DATA, &reader, &info);
+        ScopeExit close_reader{[&]() { if (reader) CB_Close(&fs, reader); }};
+        const auto rebuilt = CreateFileW(hydration_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, kHydrationCacheFileAttributes, nullptr);
+        if (rebuilt != INVALID_HANDLE_VALUE) CloseHandle(rebuilt);
+        if (!Require(open_status == STATUS_SUCCESS && rebuilt != INVALID_HANDLE_VALUE,
+                "A cached copy can be made anew while its note is being read"))
+        {
+            return false;
+        }
     }
 
     for (const auto* read_path : {L"\\large.pdf:Zone.Identifier", L"\\large.pdf:Zone.Identifier:$DATA"})
@@ -30309,7 +30332,7 @@ bool TestNamedStreamMetadataAndStaleHydrationSidecarPreservation()
     }
 
     // Delete :temp.ads directly and verify OPEN_EXISTING read prunes the missing stream entry cleanly.
-    const auto temp_ads_path = hydration_path.wstring() + L":temp.ads:$DATA";
+    const auto temp_ads_path = NotesPath(hydration_path).wstring() + L":temp.ads:$DATA";
     if (!Require(DeleteFileW(temp_ads_path.c_str()) != FALSE, "Direct removal of temp.ads fixture stream should succeed"))
     {
         return false;
