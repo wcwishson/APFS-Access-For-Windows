@@ -56,10 +56,17 @@ impl NativeApfsBackend {
     /// Applies one owner status to every mount the owner serves.
     pub(crate) fn refresh_group_mounts(&self, group: &ContainerGroupState, status: &ContainerMountStatus) {
         let members: Vec<ContainerGroupMember> = group.members.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        // All volumes of a drive share its free space, so each one sees what the others took.
+        let taken = members.iter().filter_map(|member| {
+            let before = self.mounts.get(&member.mount_point)?.catalog_space?.volume.allocated.bytes;
+            let row = status.volumes.iter().find(|row| status.is_known && row.object_id == member.object_id)?;
+            Some(i128::from(row.space?.0) - i128::from(before))
+        });
+        let taken = taken.sum();
         let mut changed = false;
         for member in members {
             let Some(current) = self.mounts.get(&member.mount_point) else { continue };
-            let next = self.project_mount(group, &member, &current, status);
+            let next = self.project_mount(group, &member, &current, status, taken);
             if next != current {
                 if let (Some(device), Some(name)) = (&next.device_id, next.volume_name.as_ref().filter(|_| next.volume_name != current.volume_name)) {
                     self.note_volume_name(device, &next.volume_id, name);
@@ -79,6 +86,7 @@ impl NativeApfsBackend {
         member: &ContainerGroupMember,
         current: &MountedVolumeState,
         status: &ContainerMountStatus,
+        taken: i128,
     ) -> MountedVolumeState {
         let known = status.is_known;
         let row = status.volumes.iter().find(|row| known && row.object_id == member.object_id);
@@ -142,7 +150,7 @@ impl NativeApfsBackend {
             native_write_validation_state: runtime.validation_state,
             last_commit_xid: known.then_some(status.checkpoint_xid),
             catalog_space: match (current.catalog_space.clone(), row.and_then(|row| row.space)) {
-                (Some(seen), Some((used, limit))) => Some(space_now(seen, used, limit)),
+                (Some(seen), Some((used, limit))) => Some(space_now(seen, taken, used, limit)),
                 (seen, _) => seen,
             },
             ..current.clone()
@@ -151,12 +159,38 @@ impl NativeApfsBackend {
     }
 }
 
-/// What the drive was seen to hold when it was read, with the present figures of one volume.
-fn space_now(mut space: ApfsVolumeSpaceObservation, used: u64, limit: u64) -> ApfsVolumeSpaceObservation {
+/// What the drive held when it was last looked at, with the present figures of one volume.
+/// `taken` is what all volumes of the drive wrote since then, less what they gave back.
+fn space_now(mut space: ApfsVolumeSpaceObservation, taken: i128, used: u64, limit: u64) -> ApfsVolumeSpaceObservation {
     let unit = space.container_total.bytes.checked_div(space.container_total.blocks).unwrap_or(0).max(1);
     let amount = |bytes: u64| ApfsSpaceAmount { blocks: bytes / unit, bytes };
-    space.container_free = amount((space.container_free.bytes + space.volume.allocated.bytes).saturating_sub(used));
+    let free = (i128::from(space.container_free.bytes) - taken).clamp(0, i128::from(space.container_total.bytes)) as u64;
+    let reachable = free.saturating_sub(space.volume.sibling_reserve_remaining.bytes);
+    space.container_free = amount(free);
     space.volume.allocated = amount(used);
     space.volume.quota = (limit > 0).then(|| amount(limit));
+    space.volume.available = amount(if limit > 0 { reachable.min(limit.saturating_sub(used)) } else { reachable });
     space
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_space_follows_the_limit_and_what_is_written() {
+        const GB: u64 = 1 << 30;
+        let amount = |bytes: u64| ApfsSpaceAmount { blocks: bytes / 4096, bytes };
+        let mut space = ApfsVolumeSpaceObservation { container_id: "c".into(), checkpoint_xid: 1, container_total: amount(120 * GB), container_free: amount(118 * GB), volume: Default::default() };
+        space.volume.allocated = amount(2 * GB);
+        let free = |space: &ApfsVolumeSpaceObservation| space.volume.available.bytes / GB;
+        let limited = space_now(space, 0, 2 * GB, 30 * GB);
+        assert_eq!(free(&limited), 28);
+        let whole = space_now(limited, 0, 2 * GB, 0);
+        assert_eq!((free(&whole), whole.volume.quota), (118, None));
+        // This volume wrote 10 GB and another one 5 GB; then this one deleted everything.
+        let written = space_now(whole, 15 * GB as i128, 12 * GB, 0);
+        assert_eq!(free(&written), 103);
+        assert_eq!(free(&space_now(written, -12 * GB as i128, 0, 0)), 115);
+    }
 }
