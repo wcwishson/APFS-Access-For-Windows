@@ -1,6 +1,5 @@
 #pragma once
 #include "InodeMetadataPatch.h"
-#include "EncryptedRuntimeProgress.h"
 
 NTSTATUS EncWritableRefresh(enc::State& s)
 {
@@ -9,7 +8,7 @@ NTSTATUS EncWritableRefresh(enc::State& s)
     s.session.reset(); s.read_xid=0;
     EncError error{}; s.session=s.writer->OpenReadView(error);
     if(!s.session) {s.Fail(enc::State::Failure::ReadViewOpenFailure);return STATUS_IO_DEVICE_ERROR;}
-    s.read_xid=s.writer->CachedStatus().image.checkpoint_xid;
+    s.read_xid=s.writer->CachedStatus().checkpoint_xid;
     const auto status=EncStatus(s,s.session->GetNamespaceInfo(s.names));
     if(!NT_SUCCESS(status))return status;
     if(!EncCacheRootAttributes(s)){s.Fail(enc::State::Failure::RootMetadataFailure);return STATUS_IO_DEVICE_ERROR;}
@@ -21,12 +20,11 @@ NTSTATUS EncWritableInfo(enc::State& s,enc::Handle& h,FSP_FSCTL_FILE_INFO* info)
     if(h.StreamRemoved())return STATUS_FILE_DELETED;
     if(!s.session) {const auto status=EncWritableRefresh(s);if(!NT_SUCCESS(status)) return status;}
     std::shared_ptr<apfsaccess::catalog::ApfsEncryptedReadSession> retained;
-    ScopeExit close_retained{[&](){if(retained)retained->Close();}};
     auto* reader=s.session.get();
     if(h.open_entry && h.open_entry->unlinked) {
         if(!h.open_entry->read_inode)return STATUS_FILE_DELETED;
         EncError error{};retained=s.writer->OpenReadView(*h.open_entry->read_inode,error);
-        if(!retained)return EncStatus(s,error);
+        if(!retained)return STATUS_FILE_DELETED;
         reader=retained.get();
     }
     const auto status=EncStatus(s,reader->GetMetadata(h.node.inode_id,h.node));
@@ -41,61 +39,49 @@ NTSTATUS EncWritableInfo(enc::State& s,enc::Handle& h,FSP_FSCTL_FILE_INFO* info)
     return status;
 }
 
-class EncRuntimePhases
+// Runs one change and opens the new state for reading.
+template<class F> NTSTATUS EncWritableChange(enc::State& s,F&& change)
 {
-    LatencyTrace* trace=latency_parent_trace;
-    std::optional<LatencySpan> phase;
-    void Mark(const char* name) noexcept {phase.reset();phase.emplace(trace,name);}
-public:
-    EncRuntimePhases() noexcept {Mark("encrypted.runtime-before-prepare");}
-    bool operator()(std::string_view stage) noexcept
-    {
-        if(!trace)return true;
-        if(stage=="before-encrypted-private-prepare")Mark("encrypted.private-prepare");
-        else if(stage=="after-encrypted-private-prepare")Mark("encrypted.witness-preflight");
-        else if(stage=="after-encrypted-witness-preflight")Mark("encrypted.original-preflight");
-        else if(stage=="after-encrypted-original-preflight")Mark("encrypted.original-accept");
-        else if(stage=="after-encrypted-original-accept")Mark("encrypted.witness-publish");
-        else if(stage=="before-encrypted-cleanup")Mark("encrypted.original-cleanup");
-        else if(stage=="continuation-after-original-spool-barrier")Mark("encrypted.continuation-seal");
-        else if(stage=="continuation-after-intent-flush")Mark("encrypted.continuation-candidates");
-        else if(stage.starts_with("continuation-after-candidate-"))Mark("encrypted.continuation-candidate-flushed");
-        else if(stage.starts_with("continuation-after-old-rename-"))Mark("encrypted.continuation-old-renamed");
-        else if(stage.starts_with("continuation-after-new-rename-"))Mark("encrypted.continuation-new-renamed");
-        else if(stage=="continuation-after-recovery-barrier")Mark("encrypted.continuation-receipts");
-        else if(stage=="continuation-after-completion-receipt")Mark("encrypted.continuation-retire");
-        else if(stage=="continuation-after-retirement-receipt")Mark("encrypted.continuation-ready-receipt");
-        else if(stage.starts_with("continuation-after-retirement-"))Mark("encrypted.continuation-retire");
-        else if(stage.starts_with("continuation-after-control-rename-"))Mark("encrypted.continuation-control-renamed");
-        else if(stage=="continuation-after-certificate-promotion")Mark("encrypted.continuation-validate");
-        else if(stage=="continuation-after-ready-receipt" || stage=="continuation-after-admission")Mark("encrypted.runtime-before-prepare");
-        return true;
-    }
-};
+    using Phase=apfsaccess::catalog::EncryptedImagePhase;
+    if(!s.writer || s.cancelled->load()) return STATUS_CANCELLED;
+    if(s.session) s.session->Close();
+    s.session.reset();s.read_xid=0;
+    std::string error;
+    const bool changed=change(error);
+    const auto phase=s.writer->CachedStatus().phase;
+    if(phase==Phase::Failed || phase==Phase::Closed) {s.Fail(enc::State::Failure::ChangeFailed);return STATUS_IO_DEVICE_ERROR;}
+    const auto refreshed=EncWritableRefresh(s);
+    if(!NT_SUCCESS(refreshed) || changed) return refreshed;
+    if(error==apfsaccess::catalog::EncryptedImageFull)return STATUS_DISK_FULL;
+    if(error.find("TreeCapacity")!=error.npos)return STATUS_FILE_SYSTEM_LIMITATION;
+    if(error.find("Locked")!=error.npos || error.find("ResourceLimit")!=error.npos)return STATUS_INSUFFICIENT_RESOURCES;
+    return STATUS_NOT_SUPPORTED;
+}
 
 NTSTATUS EncWritableApply(enc::State& s,const apfsaccess::catalog::EncryptedMutationRequest& request,
     std::uint64_t* result=nullptr)
 {
-    if(result) *result=0;
-    if(!s.writer || s.cancelled->load()) return STATUS_CANCELLED;
-    if(s.session) s.session->Close();
-    s.session.reset();s.read_xid=0;
-    std::string error;std::uint64_t inode=0;
-    EncRuntimePhases phases;
-    enc::RuntimeProgressObserver progress(s);
-    const auto applied=s.writer->Apply(request,inode,error,std::ref(phases),std::ref(progress));
-    const auto status=s.writer->CachedStatus();
-    if(status.recovery_required || status.closed) {s.Fail(enc::State::Failure::RuntimeApplyDebt);return STATUS_IO_DEVICE_ERROR;}
-    const auto refreshed=EncWritableRefresh(s);
-    if(!NT_SUCCESS(refreshed)) return refreshed;
-    if(!applied) {
-        if(error.find("Locked")!=error.npos || error.find("ResourceLimit")!=error.npos)
-            return STATUS_INSUFFICIENT_RESOURCES;
-        if(error.find("Capacity")!=error.npos || error.find("Exhaust")!=error.npos)
-            return STATUS_DISK_FULL;
-        return STATUS_NOT_SUPPORTED;
-    }
+    std::uint64_t inode=0;
+    const auto status=EncWritableChange(s,[&](std::string& error) {return s.writer->Apply(request,inode,error,enc::State::Operation::Renew);});
     if(result) *result=inode;
+    return status;
+}
+
+// Growing writes zeros, so a large step goes in pieces; if one doesn't fit, the old size comes back.
+NTSTATUS EncWritableResize(enc::State& s,const apfsaccess::catalog::EncryptedNodeInfo& node,std::uint64_t size)
+{
+    apfsaccess::catalog::EncryptedMutationRequest request;
+    request.kind=apfsaccess::catalog::EncryptedMutationKind::Resize;request.inode=node.inode_id;
+    constexpr std::uint64_t piece=apfsaccess::catalog::EncryptedImageRuntime::MaxWriteBytes;
+    request.size=node.size;
+    do {
+        request.size=size>request.size && size-request.size>piece ? (request.size/piece+1)*piece : size;
+        const auto status=EncWritableApply(s,request);
+        if(!NT_SUCCESS(status)) {
+            if(size>node.size) {request.size=node.size;(void)EncWritableApply(s,request);}
+            return status;
+        }
+    } while(request.size!=size);
     return STATUS_SUCCESS;
 }
 
@@ -286,7 +272,7 @@ NTSTATUS EncWritableOpen(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32 ac
     if(out)*out=nullptr;if(info)*info={};
     if(!name || !out || !info) return STATUS_INVALID_PARAMETER;
     if(EncIsCachedRootOpen(fs,name,options,access))return EncCachedRootOpen(fs,out,info);
-    return EncCall(fs,"EncryptedWritableOpen",[&](MountContext&,enc::State& s) {
+    return EncCall(fs,"EncryptedWritableOpen",[&](MountContext& c,enc::State& s) {
         auto h=std::make_unique<enc::Handle>();
         auto status=EncResolve(s,name,*h);if(!NT_SUCCESS(status)) return status;
         constexpr UINT32 writes=FILE_WRITE_DATA|FILE_APPEND_DATA|FILE_WRITE_EA|FILE_WRITE_ATTRIBUTES|
@@ -308,7 +294,7 @@ NTSTATUS EncWritableOpen(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32 ac
             }
             else s.SetDeletePending(*h->open_entry,true);
         }
-        EncInfo(*h,info);*out=h.release();return STATUS_SUCCESS;
+        EncInfo(*h,info);return EncOpened(c,std::move(h),out);
     });
 }
 
@@ -318,7 +304,7 @@ NTSTATUS EncWritableCreate(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32,
     if(out)*out=nullptr;if(info)*info={};
     if(!name || !out || !info) return STATUS_INVALID_PARAMETER;
     if(attributes&~(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_NORMAL|FILE_ATTRIBUTE_ARCHIVE)) return STATUS_NOT_SUPPORTED;
-    return EncCall(fs,"EncryptedWritableCreate",[&](MountContext&,enc::State& s) {
+    return EncCall(fs,"EncryptedWritableCreate",[&](MountContext& c,enc::State& s) {
         if(std::wstring_view(name).find(L':')!=std::wstring_view::npos) {
             if(options&FILE_DIRECTORY_FILE)return STATUS_NOT_A_DIRECTORY;
             auto h=std::make_unique<enc::Handle>();bool exists=false;
@@ -341,7 +327,7 @@ NTSTATUS EncWritableCreate(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32,
                 if(NT_SUCCESS(status))status=EncWritableStreamDeletePending(s,*h,true);
                 if(!NT_SUCCESS(status)){EncWritableUnregister(s,*h);return status;}
             }
-            EncInfo(*h,info);*out=h.release();return STATUS_SUCCESS;
+            EncInfo(*h,info);return EncOpened(c,std::move(h),out);
         }
         std::uint64_t parent=0;std::string leaf;
         ScopeExit wipe{[&](){enc::Wipe(leaf);}};
@@ -360,7 +346,7 @@ NTSTATUS EncWritableCreate(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32,
         status=EncWritableInfo(s,*h,info);if(!NT_SUCCESS(status)) return status;
         status=EncWritableRegister(s,*h);if(!NT_SUCCESS(status)) return status;
         if(options&FILE_DELETE_ON_CLOSE) s.SetDeletePending(*h->open_entry,true);
-        *out=h.release();return STATUS_SUCCESS;
+        return EncOpened(c,std::move(h),out);
     });
 }
 
@@ -378,7 +364,7 @@ bool PrepareEncryptedWritableMount(MountContext& c,HANDLE parent,const char** fa
         options.image={c.args.device,c.args.device_offset_bytes,o.store_size,c.args.volume_object_id,
             o.bag_length==L"includes-header" ? KeybagLength::IncludesHeader : KeybagLength::EntriesOnly};
         options.recovery_directory=o.write_root;
-        stage("ExclusiveRuntime");std::string error;
+        stage("ExclusiveRuntime");auto& error=c.encrypted_startup_error;
         s.writer=EncryptedImageRuntime::Open(options,error);if(!s.writer)return false;
         s.Watch([&c,parent](){return !g_exit.load() && OwningParentIsAlive(parent) && LifetimeFileExists(c.args);},
             [&c](){return c.active_callback_count.load(std::memory_order_acquire)!=0;});
@@ -386,7 +372,7 @@ bool PrepareEncryptedWritableMount(MountContext& c,HANDLE parent,const char** fa
         stage("ExactSourceSelection");
         if(s.writer->SourceIdentity()!=WideToUtf8(o.source_id) || s.writer->ContainerUuid()!=WideToUtf8(c.args.container_id) ||
             s.writer->VolumeUuid()!=WideToUtf8(o.volume_uuid) || s.writer->VolumeObjectId()!=c.args.volume_object_id ||
-            s.writer->CachedStatus().image.checkpoint_xid!=o.checkpoint)return false;
+            s.writer->CachedStatus().checkpoint_xid!=o.checkpoint)return false;
         stage("Credential");
         auto input=GetStdHandle(STD_INPUT_HANDLE);SetStdHandle(STD_INPUT_HANDLE,nullptr);
         auto credential=apfsaccess::transport::ReceiveCredential(input,std::chrono::milliseconds(5000),*s.cancelled);
@@ -402,6 +388,8 @@ bool PrepareEncryptedWritableMount(MountContext& c,HANDLE parent,const char** fa
             uuid(selected->user_uuid)!=WideToUtf8(o.user_uuid) || selected->container_bag.oid!=o.container_bag_oid ||
             selected->container_bag.xid!=o.container_bag_xid || selected->volume_bag.oid!=o.volume_bag_oid ||
             selected->volume_bag.xid!=o.volume_bag_xid || selected->length!=options.image.keybag_length)return false;
+        stage("CannotChange");
+        if(!s.writer->CanChange(error))return false;
         stage("Namespace");
         if(!NT_SUCCESS(EncWritableRefresh(s)) || !s.Writable())return false;
         s.label=c.args.volume.empty() ? L"APFS encrypted volume" : BuildExplorerVolumeLabel(c.args.volume);
@@ -418,9 +406,8 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
             if(!info || !c || !c->encrypted || !c->encrypted->writer) return STATUS_INVALID_PARAMETER;
             ScopedCallbackActivity activity(c,"EncryptedWritableGetVolumeInfo");
             const auto status=c->encrypted->writer->CachedStatus();
-            info->TotalSize=status.image.container_bytes;
-            info->FreeSize=status.image.free_space_valid && !status.image.recovery_required && !status.closed
-                ? status.image.free_bytes : 0;
+            info->TotalSize=status.container_bytes;
+            info->FreeSize=status.free_space_valid ? status.free_bytes : 0;
             const auto length=(std::min)(c->label.size(),std::size_t{31});
             info->VolumeLabelLength=static_cast<UINT16>(length*sizeof(WCHAR));
             std::memcpy(info->VolumeLabel,c->label.data(),info->VolumeLabelLength);return STATUS_SUCCESS;
@@ -464,17 +451,14 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
                 if(append) offset=h.node.size;
                 auto count=static_cast<std::size_t>(length);
                 if(constrained) count=offset>=h.node.size ? 0 : static_cast<std::size_t>((std::min<std::uint64_t>)(count,h.node.size-offset));
-                if(s.session)s.session->Close();s.session.reset();s.read_xid=0;
-                std::size_t completed=0;std::string error;
-                EncRuntimePhases phases;
-                enc::RuntimeProgressObserver progress(s);
-                const auto applied=s.writer->Write(h.node.inode_id,offset,
-                    std::span(static_cast<const std::byte*>(buffer),count),completed,error,std::ref(phases),std::ref(progress));
+                std::size_t completed=0;
+                status=EncWritableChange(s,[&](std::string& error) {
+                    return s.writer->Write(h.node.inode_id,offset,std::span(static_cast<const std::byte*>(buffer),count),
+                        completed,error,enc::State::Operation::Renew);
+                });
                 *done=static_cast<ULONG>(completed);
-                if(s.writer->CachedStatus().recovery_required) {s.Fail(enc::State::Failure::RuntimeWriteDebt);return STATUS_IO_DEVICE_ERROR;}
-                status=EncWritableRefresh(s);if(!NT_SUCCESS(status)) return status;
-                status=EncWritableInfo(s,h,info);if(!NT_SUCCESS(status)) return status;
-                return applied || completed ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+                const auto known=EncWritableInfo(s,h,info);
+                return NT_SUCCESS(status) ? known : status;
             });
         };
         i.SetFileSize=[](FSP_FILE_SYSTEM* fs,PVOID handle,UINT64 size,BOOLEAN allocation,FSP_FSCTL_FILE_INFO* info)->NTSTATUS {
@@ -500,9 +484,7 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
                 if(h.node.IsDirectory()) return STATUS_FILE_IS_A_DIRECTORY;
                 auto status=EncWritableInfo(s,h,nullptr);if(!NT_SUCCESS(status)) return status;
                 if((!allocation || size<h.node.size) && size!=h.node.size) {
-                    apfsaccess::catalog::EncryptedMutationRequest request;
-                    request.kind=apfsaccess::catalog::EncryptedMutationKind::Resize;request.inode=h.node.inode_id;request.size=size;
-                    status=EncWritableApply(s,request);if(!NT_SUCCESS(status)) return status;
+                    status=EncWritableResize(s,h.node,size);if(!NT_SUCCESS(status)) return status;
                 }
                 return EncWritableInfo(s,h,info);
             });
@@ -519,9 +501,7 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
                     const auto status=EncWritableSetStream(s,h,empty);return NT_SUCCESS(status)?EncWritableInfo(s,h,info):status;
                 }
                 if(h.node.IsDirectory()) return STATUS_FILE_IS_A_DIRECTORY;
-                apfsaccess::catalog::EncryptedMutationRequest request;
-                request.kind=apfsaccess::catalog::EncryptedMutationKind::Resize;request.inode=h.node.inode_id;
-                const auto status=EncWritableApply(s,request);return NT_SUCCESS(status) ? EncWritableInfo(s,h,info) : status;
+                const auto status=EncWritableResize(s,h.node,0);return NT_SUCCESS(status) ? EncWritableInfo(s,h,info) : status;
             });
         };
         i.SetBasicInfo=[](FSP_FILE_SYSTEM* fs,PVOID handle,UINT32 attributes,UINT64 created,UINT64 accessed,
@@ -674,7 +654,7 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
             if(!EncWritableReleaseStream(*h))s.Fail(enc::State::Failure::StreamActiveCounterUnderflow);
             if(h->stream_delete_pending && !h->StreamRemoved() && !s.cancelled->load()) {
                 try {
-                    enc::State::Operation io(s,true);
+                    enc::State::Operation io(s);
                     auto status=EncWritableDeleteAdmission(s,*h);
                     if(NT_SUCCESS(status))status=EncWritableSetStream(s,*h,{},true);
                     if(!NT_SUCCESS(status))s.Fail(enc::State::Failure::CloseRemoveFailure);
@@ -683,7 +663,7 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
             }
             if(entry.handles==1 && entry.delete_pending && !entry.unlinked && !s.cancelled->load()) {
                 try {
-                    enc::State::Operation io(s,true);
+                    enc::State::Operation io(s);
                     if(!NT_SUCCESS(EncWritableUnlink(s,*h)))s.Fail(enc::State::Failure::CloseUnlinkFailure);
                 } catch(...) {s.Fail(enc::State::Failure::CloseOperationException);}
             }
@@ -695,8 +675,7 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedWritableServeInterface()
                 FSP_FSCTL_FILE_INFO ignored{};return EncCachedRootInfo(fs,info ? info : &ignored);
             }
             return EncCall(fs,"EncryptedWritableFlush",[&](MountContext&,enc::State& s) {
-                const auto status=s.writer->CachedStatus();
-                if(status.recovery_required || status.accepted!=status.durable || status.durable!=status.cleaned) return STATUS_IO_DEVICE_ERROR;
+                if(!s.Writable()) return STATUS_IO_DEVICE_ERROR; // Every finished change is on the disk already.
                 return handle && info ? EncWritableInfo(s,*static_cast<enc::Handle*>(handle),info) : STATUS_SUCCESS;
             });
         };

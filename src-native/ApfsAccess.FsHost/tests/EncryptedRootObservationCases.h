@@ -158,7 +158,7 @@ void Run()
     rejected([](Request& r){r.Get().Req.Create.AllocationSize=1;});
     rejected([](Request& r){r.Get().Req.Create.NamedStream=1;});
     rejected([](Request& r){--r.Get().Size;});
-    c.args.fusion.enabled=true;CHECK(!IsCachedRootObservationRequest(c,fs,eligible.Get()));c.args.fusion.enabled=false;
+    
     c.args.snapshot_xid=1;CHECK(!IsCachedRootObservationRequest(c,fs,eligible.Get()));c.args.snapshot_xid=0;
     fs.OpGuardStrategy=FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_COARSE;
     CHECK(!IsCachedRootObservationRequest(c,fs,eligible.Get()));fs.OpGuardStrategy=FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE;

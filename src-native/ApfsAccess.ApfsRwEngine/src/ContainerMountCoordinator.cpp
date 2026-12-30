@@ -2,14 +2,12 @@
 // identity, serialized commits, shared extent ledger, independent sessions.
 
 #include "ContainerMountCoordinator.h"
-#include "NativeApfsReader.h"
 
 #include "ApfsContainerCatalog.h"
+#include "ApfsSharedSpace.h"
 #include "BlockDevice.h"
-#include "CheckpointDelta.h"
 #include "ExtentAllocator.h"
 #include "MetadataStore.h"
-#include "RawSnapshotRuntimeAuthority.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1010,8 +1008,21 @@ struct ContainerMountCoordinator::SessionState
     bool requested_write = false;
     bool use_canonical_transaction = false;
     bool prepared_for_commit = false;
+    // It was prepared, and since then only other volumes of the container saved.
+    bool others_saved = false;
     std::uint64_t prepared_generation = 0;
     std::uint64_t prepared_state_epoch = 0;
+    // 2.0 amortized deferred-capacity admission: the last pending set the
+    // full planner verified, bound to one store state, source and generation.
+    // A finished save leaves a receipt for zero pending changes.
+    std::size_t capacity_receipt_pending = 0;
+    std::uint64_t capacity_receipt_epoch = 0;
+    std::uint64_t capacity_receipt_xid = 0;
+    std::uint64_t capacity_receipt_generation = 0;
+    // The planner's exact block need for that set and its content bound, so
+    // later admissions only budget what arrived since (see CommitNoLock).
+    std::optional<std::uint64_t> capacity_receipt_blocks;
+    std::uint64_t capacity_receipt_content = 0;
     std::unique_ptr<MetadataStore> store;
 };
 
@@ -1467,15 +1478,6 @@ std::unique_ptr<ContainerMountCoordinator> ContainerMountCoordinator::Open(
         catalog_load_policy, require_writable_lease, require_checkpoint_census);
 }
 
-std::unique_ptr<ContainerMountCoordinator> ContainerMountCoordinator::OpenRepairImage(
-    std::shared_ptr<apfsaccess::rw::BlockDevice> image, std::string& error)
-{
-    if (!image || !image->IsRegularFile() || !image->HasWriteHandle() || image->BaseOffsetBytes() != 0) {
-        error = "Held repair image required"; return nullptr;
-    }
-    return OpenHeldImage(std::move(image), 0, error, CatalogLoadPolicy::StrictApple, true, true);
-}
-
 std::unique_ptr<ContainerMountCoordinator> ContainerMountCoordinator::OpenHeldImage(
     std::shared_ptr<apfsaccess::rw::BlockDevice> lease, std::uint64_t device_offset_bytes, std::string& out_error,
     CatalogLoadPolicy catalog_load_policy, bool require_writable_lease, bool require_checkpoint_census)
@@ -1562,9 +1564,7 @@ std::unique_ptr<ContainerMountCoordinator> ContainerMountCoordinator::OpenHeldIm
     return coordinator;
 }
 
-ContainerMountCoordinator::~ContainerMountCoordinator() {
-    for(const auto& weak:snapshot_readers_)if(auto reader=weak.lock())reader->Close();
-}
+ContainerMountCoordinator::~ContainerMountCoordinator() = default;
 
 bool ContainerMountCoordinator::CheckpointCensusRequired() const noexcept
 {
@@ -1575,6 +1575,104 @@ std::vector<VolumeCheckpointPins> ContainerMountCoordinator::CheckpointCensusSna
 {
     std::lock_guard<std::timed_mutex> commit_guard(commit_mutex_);
     return volume_checkpoint_pins_;
+}
+
+namespace
+{
+// Every change is written to a new place first, so a completely full container
+// could not even delete a file. New data leaves this much for that.
+std::uint64_t BlocksForNewData(const catalog::ApfsSharedSpaceProjection& space, std::uint64_t siblings, std::uint64_t limit)
+{
+    const auto cleanup = (std::min)((8ull << 20) / space.allocation_unit_bytes, space.total.blocks / 64);
+    const auto shared = space.free.blocks + space.returning_blocks - siblings;
+    return (std::min)(limit, shared > cleanup ? shared - cleanup : 0);
+}
+
+std::uint64_t BlocksForNewData(const catalog::ApfsSharedSpaceProjection& space, const catalog::ApfsVolumeSpaceProjection& volume)
+{
+    const auto limit = !volume.quota ? UINT64_MAX : volume.quota->blocks > volume.allocated.blocks
+        ? volume.quota->blocks - volume.allocated.blocks : 0;
+    return BlocksForNewData(space, volume.sibling_reserve_remaining.blocks, limit);
+}
+
+bool StoresNewData(const MetadataStore::MutationRequest& request)
+{
+    using Operation = MetadataStore::MutationOperation;
+    switch (request.operation)
+    {
+    case Operation::CreateFile:
+    case Operation::CreateDirectory:
+    case Operation::Write:
+    case Operation::SetSymbolicLinkTarget:
+    case Operation::SetExtendedAttribute:
+    case Operation::SetAllocationSize:
+    case Operation::RewriteCompressedContent:
+        return true;
+    default:
+        return false;
+    }
+}
+}
+
+namespace
+{
+// The plan just measured by the store may not use up the clean-up space with new data.
+bool LeavesCleanupSpace(const MetadataStore& store, std::span<const MetadataStore::MutationRequest> requests)
+{
+    const auto planned = store.LastCapacityPlanBlocks();
+    const auto* checkpoint = store.AuthoritativeAppleCheckpointView();
+    if (!planned || !checkpoint || std::none_of(requests.begin(), requests.end(), StoresNewData)) return true;
+    if (checkpoint->container.superblock.block_count < 512) return true; // Too small to hold anything back.
+    catalog::ApfsSharedSpaceProjection space;
+    std::string error;
+    return !catalog::TryProjectAppleSharedSpace(*checkpoint, space, error) || space.allocation_unit_bytes == 0 ||
+        *planned <= BlocksForNewData(space, 0, UINT64_MAX);
+}
+}
+
+bool ContainerMountCoordinator::AcceptedWorkLeavesRoomFor(std::uint64_t volume_object_id,
+    std::span<const MetadataStore::MutationRequest> requests)
+{
+    std::lock_guard<std::timed_mutex> commit_guard(commit_mutex_);
+    const auto session = std::find_if(sessions_.begin(), sessions_.end(),
+        [&](const auto& candidate) { return candidate->volume_object_id == volume_object_id; });
+    if (session == sessions_.end() || !(*session)->store) return true;
+    auto& store = *(*session)->store;
+    const auto pending = store.PendingMutationCount();
+    std::uint64_t content_bytes = 0;
+    for (const auto& request : requests)
+        if (request.operation == MetadataStore::MutationOperation::Write) content_bytes += request.length;
+    const auto* checkpoint = store.AuthoritativeAppleCheckpointView();
+    if (pending == 0 || !checkpoint) return true;
+    catalog::ApfsSharedSpaceProjection space;
+    std::string error;
+    if (!catalog::TryProjectAppleSharedSpace(*checkpoint, space, error) || space.allocation_unit_bytes == 0) return false;
+    const auto volume = std::find_if(space.volumes.begin(), space.volumes.end(),
+        [&](const auto& v) { return v.object_id == volume_object_id; });
+    if (volume == space.volumes.end()) return false;
+    const auto own_unmet = volume->reserve && volume->reserve->blocks > volume->allocated.blocks
+        ? volume->reserve->blocks - volume->allocated.blocks : 0;
+    const auto usable = BlocksForNewData(space, *volume);
+    if (usable <= own_unmet) return false;
+    // Same worst case as amortized admission: the last measured plan, plus
+    // everything newer at 64 blocks a change and twice its content.
+    const std::uint64_t unit = space.allocation_unit_bytes;
+    const auto& receipt = **session;
+    const bool measured = receipt.capacity_receipt_blocks && receipt.capacity_receipt_epoch == store.StateEpoch() &&
+        receipt.capacity_receipt_generation == commit_generation_ && pending >= receipt.capacity_receipt_pending;
+    const auto verified_content = measured ? receipt.capacity_receipt_content : 0;
+    const auto held = store.PendingContentBytesUpperBound();
+    const auto newer = (held > verified_content ? held - verified_content : 0) / unit + content_bytes / unit + 1;
+    const auto changes = pending - (measured ? receipt.capacity_receipt_pending : 0) + requests.size();
+    const auto structures = (std::min)((16ull << 20) / unit, checkpoint->container.superblock.block_count / 32);
+    const auto required = (measured ? *receipt.capacity_receipt_blocks : 0) + 2 * newer + 64ull * changes + structures;
+    if (required <= usable - own_unmet) return true;
+    // Space is short. With many changes waiting, saving them now is cheaper than
+    // measuring each new one; with few, the planner's own answer decides.
+    constexpr std::size_t FewChanges = 64;
+    if (pending > FewChanges) return false;
+    return store.PreflightNativeCapacityMutations(requests, RequiredCheckpointXidUnionNoLock()) == MetadataStore::MutationStatus::Applied &&
+        LeavesCleanupSpace(store, requests);
 }
 
 bool ContainerMountCoordinator::InitializeRequiredCheckpointCensus(
@@ -1766,19 +1864,11 @@ bool ContainerMountCoordinator::MountVolume(
     context.volume_object_id = resolved.object_id;
     context.incompatible_features = resolved.incompatible_features;
     context.shared_container_session = true;
-    const auto slot_it = std::lower_bound(
-        container_volume_oids_.begin(),
-        container_volume_oids_.end(),
-        resolved.object_id);
-    if (slot_it == container_volume_oids_.end() ||
-        *slot_it != resolved.object_id)
+    if (!std::binary_search(container_volume_oids_.begin(), container_volume_oids_.end(), resolved.object_id))
     {
         out_error = "VolumeSlotIdentityMissing";
         return false;
     }
-    context.container_volume_slot_index = static_cast<std::size_t>(
-        std::distance(container_volume_oids_.begin(), slot_it));
-    context.container_volume_slot_count = container_volume_oids_.size();
     context.container_uuid_hex = container_uuid_hex_;
     context.volume_uuid_hex = LowerHex(resolved.volume_uuid_hex);
     auto store =
@@ -1790,27 +1880,15 @@ bool ContainerMountCoordinator::MountVolume(
             NarrowLossy(store->RecoveryReason());
         return false;
     }
-    if (session.use_canonical_transaction)
-    {
-        if (!store->LoadCanonicalState())
-        {
-            InvalidateSharedSpaceNoLock();
-            out_error = "VolumeCanonicalStateLoadFailed: " +
-                NarrowLossy(store->RecoveryReason());
-            return false;
-        }
-    }
-    else if (!store->LoadVolumeState())
+    // Each of these loads and checks the whole volume, so exactly one runs.
+    const bool loaded = session.requested_write ? store->PrepareNativeWritePath()
+        : session.use_canonical_transaction ? store->LoadCanonicalState() : store->LoadVolumeState();
+    if (!loaded)
     {
         InvalidateSharedSpaceNoLock();
-        out_error = "VolumeStateLoadFailed: " +
+        out_error = (session.requested_write ? "VolumeWritePathNotReady: "
+            : session.use_canonical_transaction ? "VolumeCanonicalStateLoadFailed: " : "VolumeStateLoadFailed: ") +
             NarrowLossy(store->RecoveryReason());
-        return false;
-    }
-    if (session.requested_write && !store->PrepareNativeWritePath())
-    {
-        InvalidateSharedSpaceNoLock();
-        out_error = "VolumeWritePathNotReady";
         return false;
     }
     if (const auto xid = store->CheckpointXid(); xid.has_value())
@@ -1831,6 +1909,9 @@ bool ContainerMountCoordinator::MountVolume(
     state->requested_write = session.requested_write;
     state->use_canonical_transaction = session.use_canonical_transaction;
     state->store = std::move(store);
+    state->prepared_for_commit = session.requested_write;
+    state->prepared_generation = commit_generation_;
+    state->prepared_state_epoch = state->store->StateEpoch();
     sessions_.push_back(std::move(state));
     if (const auto* view = sessions_.back()->store->AuthoritativeAppleCheckpointView())
         PublishSharedSpaceNoLock(view, true);
@@ -1879,18 +1960,7 @@ ContainerCommitResult ContainerMountCoordinator::Commit(
     return CommitNoLock(volume_object_id, mutations, prepublication_hook,
         mutation_staging_hook, retention_cleanup_hook, accepted_replay,
         expected_replay_preimage, mutation_preparation_hook,
-        postpublication_verifier_hook, retain_accepted_owner_until_cleanup, defer_publication, {}, {}, started);
-}
-
-ContainerCommitResult ContainerMountCoordinator::CommitRawSnapshot(std::uint64_t oid,
-    const std::vector<MetadataStore::MutationRequest>& mutations,
-    const ContainerPrepublicationHook& accept, const ContainerMutationPreparationHook& prepare,
-    const ContainerPostpublicationVerifierHook& verify,
-    const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>& candidate)
-{
-    const auto started = std::chrono::steady_clock::now();
-    std::lock_guard<std::timed_mutex> commit_guard(commit_mutex_);
-    return CommitNoLock(oid, mutations, accept, {}, {}, false, {}, prepare, verify, true, false, candidate, {}, started);
+        postpublication_verifier_hook, retain_accepted_owner_until_cleanup, defer_publication, started);
 }
 
 ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
@@ -1903,14 +1973,9 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
     const ContainerMutationPreparationHook& mutation_preparation_hook,
     const ContainerPostpublicationVerifierHook& postpublication_verifier_hook,
     bool retain_accepted_owner_until_cleanup, bool defer_publication,
-    const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>& raw_candidate,
-    const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>& raw_recovery,
     std::chrono::steady_clock::time_point commit_started)
 {
     ContainerCommitResult result{};
-    // Allocate the known completion reasons before raw acceptance/publication.
-    std::string raw_completion_reason = raw_candidate ? "RawSnapshotHostCompletionPending" : "";
-    std::string raw_completion_expected = raw_completion_reason;
     ScopedCommitDiagnostics diagnostics_scope{*this, volume_object_id, result,
         commit_started, std::chrono::steady_clock::now()};
     {
@@ -1920,18 +1985,11 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             result.error = "ContainerDraining";
             return diagnostics_scope.Finish();
         }
-        const bool exact_typed_recovery = raw_recovery && raw_recovery == raw_snapshot_recovery_ &&
-            recovery_volume_object_id_ == volume_object_id && recovery_reason_ == raw_snapshot_recovery_reason_;
-        if (recovery_required_ && !exact_typed_recovery)
+        if (recovery_required_)
         {
             result.error = "ContainerRecoveryRequired: " + recovery_reason_;
             result.commit_recovery_required = true;
             result.commit_recovery_reason = WidenUtf8(recovery_reason_);
-            return diagnostics_scope.Finish();
-        }
-        if (raw_snapshot_recovery_ && !exact_typed_recovery)
-        {
-            result.error = "RawSnapshotRetainedRecoveryRequired";
             return diagnostics_scope.Finish();
         }
     }
@@ -1957,7 +2015,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         return store.IsNativeWriteReady() && !store.IsRecoveryRequired() &&
             store.PendingMutationCount() == 0 && store.PendingAllocationCount() == 0 &&
             store.PendingDeallocationCount() == 0 && store.PendingObjectMapUpdateCount() == 0 &&
-            store.PendingBtreeRecordCount() == 0 && store.PendingPayloadByteEstimate() == 0;
+            store.PendingPayloadByteEstimate() == 0;
     };
     if (!session->requested_write)
     {
@@ -1981,7 +2039,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             store.PendingAllocationCount() != 0 ||
             store.PendingDeallocationCount() != 0 ||
             store.PendingObjectMapUpdateCount() != 0 ||
-            store.PendingBtreeRecordCount() != 0 ||
+           
             store.PendingPayloadByteEstimate() != 0 ||
             store.HasUncommittedAllocatorState();
     };
@@ -2033,7 +2091,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         for (const auto& candidate : sessions_) {
             const auto& s = *candidate->store;
             if (s.PendingMutationCount() || s.PendingAllocationCount() || s.PendingDeallocationCount() ||
-                s.PendingPayloadByteEstimate() || s.PendingObjectMapUpdateCount() || s.PendingBtreeRecordCount() ||
+                s.PendingPayloadByteEstimate() || s.PendingObjectMapUpdateCount() ||
                 s.HasUncommittedAllocatorState() || s.IsRecoveryRequired()) {
                 result.error = "VolumeQuotaReserveActiveSessionReservation"; return diagnostics_scope.Finish();
             }
@@ -2042,24 +2100,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             if (pins.unapplied_accepted_work && (!accepted_replay || pins.volume_object_id != volume_object_id)) {
                 result.error = "VolumeQuotaReserveConflictingReplay"; return diagnostics_scope.Finish();
             }
-    }
-    const bool source_bound_management = std::any_of(mutations.begin(), mutations.end(), [](const auto& m) {
-        return m.operation == MetadataStore::MutationOperation::RepairVolumeFileCount ||
-            m.operation == MetadataStore::MutationOperation::CreateSnapshot ||
-            m.operation == MetadataStore::MutationOperation::DeleteSnapshot;
-    });
-    if (source_bound_management) {
-        // Check before any selected-session reload can discard a reservation
-        // added after preparation. Quota has the same full census check above.
-        for (const auto& candidate : sessions_) {
-            const auto& state = *candidate->store;
-            if (state.PendingMutationCount() || state.HasUncommittedAllocatorState() ||
-                state.PendingAllocationCount() || state.PendingDeallocationCount() ||
-                state.PendingObjectMapUpdateCount() || state.PendingBtreeRecordCount() ||
-                state.PendingPayloadByteEstimate() || state.IsRecoveryRequired()) {
-                result.error = "NativeManagementActiveSessionReservation"; return diagnostics_scope.Finish();
-            }
-        }
     }
     const std::uint64_t in_flight =
         in_flight_commits_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2162,12 +2202,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             return diagnostics_scope.Finish();
         }
     }
-    // Reader registration and deletion admission share this serialization lock.
-    // Refuse deletion while any selected-volume reader owns historical storage.
-    for(const auto& mutation:mutations)if(mutation.operation==MetadataStore::MutationOperation::DeleteSnapshot)
-        for(const auto& weak:snapshot_readers_)if(auto reader=weak.lock();reader && reader->volume_==volume_object_id){
-            result.error="SnapshotRuntimeReaderBusy";result.clean_prepublication_refusal=native_staging_clean();return diagnostics_scope.Finish();
-        }
     auto staged_requests = mutations;
     if (mutation_preparation_hook)
     {
@@ -2180,14 +2214,8 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
                 context.device_path, context.device_offset_bytes, context.volume_name,
                 context.container_uuid_hex, context.volume_uuid_hex,
                 context.volume_object_id, context.shared_container_session,
-                context.container_volume_slot_index, context.container_volume_slot_count,
                 context.incompatible_features, context.allow_raw_physical_write,
-                context.integrity_check_on_mount, context.crash_replay_mode,
-                context.allow_legacy_scaffold_for_fixtures,
-                context.disallow_scaffold_commit_on_non_fixture,
-                context.reject_scaffold_replay_blob_on_non_fixture,
-                context.require_canonical_replay_candidate_on_non_fixture,
-                context.allow_legacy_private_checkpoint_writer_for_tests);
+                context.integrity_check_on_mount, context.crash_replay_mode);
         };
         const auto capture = [&]() {
             const auto& store = *session->store;
@@ -2201,11 +2229,11 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
                 checkpoint ? checkpoint->container.superblock_bytes : std::vector<std::byte>{},
                 store.PendingMutationCount(), store.PendingAllocationCount(),
                 store.PendingDeallocationCount(), store.PendingObjectMapUpdateCount(),
-                store.PendingBtreeRecordCount(), store.PendingPayloadByteEstimate(),
+                store.PendingPayloadByteEstimate(),
                 store.DebugWorkingInodeCount(), store.DebugWorkingFreeExtentCount(),
                 store.DebugWorkingFreeExtentTotalBytes(), store.IsNativeWriteReady(),
                 store.IsRecoveryRequired(),
-                apfsaccess::rw::CheckpointDeltaCodec::Encode(store.DebugBuildPendingCheckpointDelta()));
+                store.CapturePendingState());
         };
         std::string preparation_error;
         bool prepared = false;
@@ -2302,6 +2330,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             return diagnostics_scope.Finish();
         }
     }
+    const auto accepted_changes = session->store->PendingMutationCount();
     for (std::size_t mutation_index = 0;
          mutation_index < staged_requests.size();
          ++mutation_index)
@@ -2324,7 +2353,15 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
                 NarrowLossy(result.mutation_staging_failure->reason);
             result.staged_identities.clear();
             std::string rollback_error;
-            if (existing_accepted_pending)
+            if (existing_accepted_pending && !accepted_replay && !mutation_staging_hook && mutation_index == 0 &&
+                (stage == MetadataStore::MutationStatus::AllocationFailed || stage == MetadataStore::MutationStatus::CapacityBlocked ||
+                    stage == MetadataStore::MutationStatus::UnsupportedOperation) &&
+                session->store->PendingMutationCount() == accepted_changes && session->store->IsNativeWriteReady() &&
+                !session->store->IsRecoveryRequired())
+            {
+                result.save_accepted_work_first = true;
+            }
+            else if (existing_accepted_pending)
             {
                 std::lock_guard<std::mutex> guard(mutex_);
                 recovery_required_ = true;
@@ -2427,7 +2464,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
     const auto accepted_worker_owner_current = [&] {
         if (!existing_accepted_pending || !staged_requests.empty() || mutation_preparation_hook || mutation_staging_hook ||
             !require_checkpoint_census_ || !checkpoint_census_initialized_ ||
-            !session->store->Context().allow_native_snapshot_runtime || !preimage_checkpoint_xid ||
+            !preimage_checkpoint_xid ||
             session->store->CheckpointXid() != preimage_checkpoint_xid) return false;
         const auto* own = FindVolumeCheckpointPinsNoLock(volume_object_id);
         if (!own || !own->unapplied_accepted_work ||
@@ -2441,7 +2478,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             if (peer->volume_object_id == volume_object_id) continue;
             const auto& store = *peer->store;
             if (store.IsRecoveryRequired() || store.PendingMutationCount() || store.PendingAllocationCount() ||
-                store.PendingDeallocationCount() || store.PendingObjectMapUpdateCount() || store.PendingBtreeRecordCount() ||
+                store.PendingDeallocationCount() || store.PendingObjectMapUpdateCount() ||
                 store.PendingPayloadByteEstimate() || store.HasUncommittedAllocatorState()) return false;
         }
         return true;
@@ -2467,8 +2504,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             allowed_pins.erase(std::unique(allowed_pins.begin(), allowed_pins.end()), allowed_pins.end());
         }
         auto refreshed_pins = allowed_pins;
-        const auto pending_before = apfsaccess::rw::CheckpointDeltaCodec::Encode(
-            session->store->DebugBuildPendingCheckpointDelta());
+        const auto pending_before = session->store->CapturePendingState();
         const auto mutation_count = session->store->PendingMutationCount();
         bool census_valid = false;
         try { census_valid = retention_cleanup_hook(refreshed_pins, retention_cleanup_failure); }
@@ -2476,7 +2512,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         std::vector<std::uint64_t> normalized_pins;
         if (session->store->CheckpointXid() != preimage_checkpoint_xid ||
             session->store->PendingMutationCount() != mutation_count ||
-            apfsaccess::rw::CheckpointDeltaCodec::Encode(session->store->DebugBuildPendingCheckpointDelta()) != pending_before)
+            session->store->CapturePendingState() != pending_before)
             retention_cleanup_failure = "RetentionCleanupStagingChanged";
         if (!census_valid || !retention_cleanup_failure.empty() || volume_pins == nullptr ||
             !NormalizeRequiredCheckpointXids(refreshed_pins,
@@ -2493,7 +2529,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             volume_pins->required_checkpoint_xids = std::move(normalized_pins);
             status = before_acceptance
                 ? session->store->CheckPendingAppleCapacity(RequiredCheckpointXidUnionNoLock(),
-                    permit_metadata_plan_handoff ? &prepared_metadata_plan : nullptr, accepted_worker_handoff)
+                    permit_metadata_plan_handoff ? &prepared_metadata_plan : nullptr)
                 : session->store->CommitCanonicalTransaction(RequiredCheckpointXidUnionNoLock(), {});
             if (!before_acceptance && status == MetadataStore::CommitStatus::NothingToCommit && !staged_requests.empty())
                 retention_cleanup_failure = "RetentionRetryLostPendingMutation";
@@ -2502,9 +2538,110 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
     };
     // Accepted WAL binds logical mutations and the preimage, not an unpublished
     // allocation layout. Recovery must use the same capacity policy as admission.
-    auto capacity_status = session->store->CheckPendingAppleCapacity(RequiredCheckpointXidUnionNoLock(),
-        permit_metadata_plan_handoff ? &prepared_metadata_plan : nullptr, accepted_worker_handoff);
-    capacity_status = cleanup_retention(capacity_status, true);
+    //
+    // 2.0 amortized admission. The full check below is a dry run of the whole
+    // publication planner over every pending mutation, so a burst of N small
+    // deferred acceptances cost O(N^2) planning (about 80 ms each on a real
+    // volume, growing with the burst). An ordinary-operation acceptance is
+    // admitted against a delayed-allocation style worst-case reservation on top
+    // of the last measured plan (the last save's, or a later dry run), and only
+    // from a single unchanged source with no older retained checkpoint. Unless
+    // space is plentiful, the full planner also verifies the pending set
+    // whenever it reaches double the last verified size. Publication itself
+    // always runs the full planner and every validation before any write.
+    // Kill switch: APFSACCESS_DISABLE_AMORTIZED_CAPACITY_ADMISSION=1.
+    const auto amortized_admission = [&]() -> bool {
+        const auto refuse = [&](std::size_t reason) { ++amortized_capacity_refusals_[reason]; return false; };
+#ifdef _WIN32
+        wchar_t disabled[2]{};
+        if (GetEnvironmentVariableW(L"APFSACCESS_DISABLE_AMORTIZED_CAPACITY_ADMISSION", disabled, 2) == 1 &&
+            disabled[0] == L'1') return refuse(0);
+#endif
+        if (!defer_publication || accepted_replay || permit_metadata_plan_handoff || accepted_worker_handoff ||
+            quota_management || !preimage_checkpoint_xid.has_value()) return refuse(1);
+        const auto& store = *session->store;
+        const auto pending = store.PendingMutationCount();
+        const auto verified = session->capacity_receipt_pending;
+        if (verified == 0 && !session->capacity_receipt_blocks) return refuse(2);
+        if (session->capacity_receipt_epoch != store.StateEpoch()) return refuse(3);
+        if (session->capacity_receipt_xid != preimage_checkpoint_xid.value()) return refuse(4);
+        if (session->capacity_receipt_generation != commit_generation_) return refuse(5);
+        if (pending < verified) return refuse(6);
+        // The index scan alone is not enough: write coalescing erases an older
+        // pending entry and appends the merged write, which can shift this
+        // batch's entries below `verified`. Every batch admitted here is
+        // checked by its own requests, so the pending set stays ordinary.
+        if (!store.PendingMutationsAreOrdinarySince(verified) ||
+            !std::all_of(staged_requests.begin(), staged_requests.end(),
+                [](const auto& request) { return MetadataStore::IsOrdinaryCapacityOperation(request.operation); }))
+            return refuse(7);
+        const auto pins = RequiredCheckpointXidUnionNoLock();
+        if (pins.size() > 1 || (pins.size() == 1 && pins.front() != preimage_checkpoint_xid.value())) return refuse(8);
+        const auto* checkpoint = store.AuthoritativeAppleCheckpointView();
+        catalog::ApfsSharedSpaceProjection space;
+        std::string space_error;
+        if (!checkpoint || !catalog::TryProjectAppleSharedSpace(*checkpoint, space, space_error) ||
+            space.allocation_unit_bytes == 0 || space.checkpoint_xid != preimage_checkpoint_xid.value()) return refuse(9);
+        const auto volume = std::find_if(space.volumes.begin(), space.volumes.end(),
+            [&](const auto& v) { return v.object_id == volume_object_id; });
+        if (volume == space.volumes.end()) return refuse(9);
+        const auto own_unmet = volume->reserve && volume->reserve->blocks > volume->allocated.blocks
+            ? volume->reserve->blocks - volume->allocated.blocks : 0;
+        const auto growth = BlocksForNewData(space, *volume);
+        if (growth <= own_unmet) return refuse(9);
+        const auto usable = growth - own_unmet;
+        const std::uint64_t unit = space.allocation_unit_bytes;
+        const auto content = store.PendingContentBytesUpperBound();
+        // Worst case per mutation: copy-on-write paths with splits through the
+        // filesystem, object-map and extent trees (64 blocks), plus a fixed
+        // 16 MiB for spaceman and checkpoint structures; then a 4x margin.
+        const auto demand = content / unit + 1 + 64ull * pending + (16ull << 20) / unit;
+        // Publication rewrites whole trees, so the last measured plan (which
+        // includes that rewrite) counts too; without it, use the rule below.
+        if (session->capacity_receipt_blocks &&
+            *session->capacity_receipt_blocks + demand <= usable / 4 && usable >= (256ull << 20) / unit) return true;
+        // Large copies and fuller volumes: the verified set's need is exact
+        // (the planner allocated it), so only mutations accepted since the
+        // receipt are budgeted at worst case, with a 2x margin on that delta.
+        // Profiles whose planner never reports its whole allocation (native
+        // snapshot history, fusion, snapshot operations) have no measured
+        // rewrite size, so they keep the full planner; counted on its own.
+        if (!session->capacity_receipt_blocks) return refuse(10);
+        // Space is not plentiful: re-verify at double the verified size, or
+        // after 512 more mutations when the verified set is still small (one
+        // small file is about ten mutations).
+        if (pending >= (std::max)(2 * verified, verified + 512)) return refuse(6);
+        const auto delta_content = content > session->capacity_receipt_content
+            ? content - session->capacity_receipt_content : 0;
+        const auto delta = delta_content / unit + 1 + 64ull * (pending - verified);
+        const auto required = *session->capacity_receipt_blocks + 2 * delta + (16ull << 20) / unit;
+        if (required > usable || usable < (64ull << 20) / unit) return refuse(9);
+        ++incremental_capacity_admissions_;
+        return true;
+    }();
+    auto capacity_status = amortized_admission ? MetadataStore::CommitStatus::NothingToCommit :
+        session->store->CheckPendingAppleCapacity(RequiredCheckpointXidUnionNoLock(),
+            permit_metadata_plan_handoff ? &prepared_metadata_plan : nullptr);
+    if (!amortized_admission) capacity_status = cleanup_retention(capacity_status, true);
+    bool cleanup_space_refusal = false;
+    if (!amortized_admission && capacity_status == MetadataStore::CommitStatus::NothingToCommit && !accepted_replay &&
+        !existing_accepted_pending && !LeavesCleanupSpace(*session->store, staged_requests))
+    {
+        capacity_status = MetadataStore::CommitStatus::CapacityBlocked;
+        cleanup_space_refusal = true;
+    }
+    if (!amortized_admission && capacity_status == MetadataStore::CommitStatus::NothingToCommit && defer_publication &&
+        preimage_checkpoint_xid.has_value())
+    {
+        session->capacity_receipt_pending = session->store->PendingMutationCount();
+        session->capacity_receipt_epoch = session->store->StateEpoch();
+        session->capacity_receipt_xid = preimage_checkpoint_xid.value();
+        session->capacity_receipt_generation = commit_generation_;
+        session->capacity_receipt_blocks = session->store->LastCapacityPlanBlocks();
+        session->capacity_receipt_content = session->store->PendingContentBytesUpperBound();
+    }
+    if (amortized_admission) ++amortized_capacity_admissions_;
+    else if (defer_publication) ++full_capacity_admissions_;
     if (capacity_status != MetadataStore::CommitStatus::NothingToCommit)
     {
         result.commit_status_code = static_cast<int>(capacity_status);
@@ -2512,6 +2649,7 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         result.error = "CommitCapacityAdmissionRefused: " +
             NarrowLossy(session->store->LastCommitFailureReason()) + " | " +
             NarrowLossy(session->store->LastCommitFailureDetail());
+        if (cleanup_space_refusal) result.error += "CleanupSpaceProtected";
         if (!retention_cleanup_failure.empty()) result.error += " | " + retention_cleanup_failure;
         result.staged_identities.clear();
         std::string rollback_error;
@@ -2542,7 +2680,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
                 native_staging_clean() && session->store->CheckpointXid() == preimage_checkpoint_xid;
         return diagnostics_scope.Finish();
     }
-    bool raw_acceptance_completed = false;
     if (prepublication_hook)
     {
         std::string hook_error;
@@ -2564,26 +2701,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         catch (...)
         {
             hook_error = "PrepublicationHookException";
-        }
-        if (raw_candidate && !hook_succeeded && !raw_candidate->AcceptanceStarted())
-        {
-            // The opaque private runtime receipt proves Begin was not entered.
-            // Preserve the original census on a source/evidence refusal.
-            result.error = hook_error;
-            result.commit_stage = "raw-snapshot-before-acceptance";
-            result.commit_status_code = static_cast<int>(MetadataStore::CommitStatus::RetentionBlocked);
-            std::string rollback_error;
-            if (!ReloadSessionForCommitNoLock(*session, rollback_error))
-            {
-                std::lock_guard<std::mutex> guard(mutex_);
-                recovery_required_ = true;
-                recovery_volume_object_id_ = volume_object_id;
-                recovery_reason_ = "RawSnapshotCapacityRollbackFailed: " + rollback_error;
-                result.commit_recovery_required = true;
-                InvalidateSharedSpaceNoLock();
-            }
-            else result.clean_prepublication_refusal = native_staging_clean();
-            return diagnostics_scope.Finish();
         }
         // In required mode a hook failure may occur after WAL acceptance but
         // before its rescan can refresh the output. Retaining the exact source
@@ -2671,7 +2788,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
             }
             return diagnostics_scope.Finish();
         }
-        raw_acceptance_completed = raw_candidate != nullptr;
     }
     if (defer_publication)
     {
@@ -2687,11 +2803,9 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         result.committed = false;
         return diagnostics_scope.Finish();
     }
-    const apfsaccess::rw::CheckpointDelta pending =
-        session->store->DebugBuildPendingCheckpointDelta();
     std::vector<ExtentRange> ranges;
-    ranges.reserve(pending.spaceman_allocations.size());
-    for (const auto& extent : pending.spaceman_allocations)
+    ranges.reserve(session->store->PendingAllocations().size());
+    for (const auto& extent : session->store->PendingAllocations())
     {
         if (extent.bytes == 0)
         {
@@ -2703,8 +2817,8 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         ranges.push_back(range);
     }
     std::vector<ExtentRange> deallocations;
-    deallocations.reserve(pending.spaceman_deallocations.size());
-    for (const auto& extent : pending.spaceman_deallocations)
+    deallocations.reserve(session->store->PendingDeallocations().size());
+    for (const auto& extent : session->store->PendingDeallocations())
     {
         if (extent.bytes == 0)
         {
@@ -2794,31 +2908,6 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         // A rollback reload may have projected a checkpoint. The failed
         // publication attempt remains conservative until a fresh later load.
         InvalidateSharedSpaceNoLock();
-        // Only this private raw acceptance route records provenance. Transport,
-        // ledger, rollback, and unknown failures cannot mint a recovery entry.
-        const auto& receipt = raw_recovery ? raw_recovery : raw_candidate;
-        const bool accepted_raw_prepublication = raw_candidate && !raw_recovery && raw_acceptance_completed &&
-            !raw_snapshot_recovery_ && recovery_required_ && recovery_volume_object_id_ == volume_object_id &&
-            recovery_reason_ == "AcceptedWorkPublicationFailed" &&
-            status == MetadataStore::CommitStatus::PersistFailed &&
-            session->store->LastCommitStage() == "apple-publish-stage-blocked" &&
-            !session->store->IsRecoveryRequired() && preimage_checkpoint_xid.has_value() &&
-            session->store->CheckpointXid() == preimage_checkpoint_xid &&
-            retention_cleanup_failure.empty();
-        const bool known_snapshot_failure =
-            (snapshot_failure == L"AppleCommitInterruptedBeforePublish" &&
-                (!recovery_required_ || accepted_raw_prepublication || (raw_recovery && recovery_volume_object_id_ == volume_object_id &&
-                    recovery_reason_ == raw_snapshot_recovery_reason_))) ||
-            (snapshot_failure == L"AppleCommitInterruptedAfterPublish" &&
-                recovery_required_ && recovery_volume_object_id_ == volume_object_id &&
-                recovery_reason_ == "SessionCommitRecoveryRequired: AppleCommitInterruptedAfterPublish");
-        if (receipt && (raw_acceptance_completed || raw_recovery) && known_snapshot_failure &&
-            session->use_canonical_transaction)
-        {
-            raw_snapshot_recovery_ = receipt;
-            raw_snapshot_recovery_reason_ = recovery_reason_;
-            receipt->CaptureSelectedState(*session->store);
-        }
         return diagnostics_scope.Finish();
     }
     if (const auto xid = session->store->CheckpointXid(); xid.has_value())
@@ -2911,36 +3000,22 @@ ContainerCommitResult ContainerMountCoordinator::CommitNoLock(
         ++commit_generation_;
         for (const auto& candidate : sessions_)
         {
-            candidate->prepared_for_commit = candidate.get() == session;
-            candidate->prepared_generation = candidate.get() == session
-                ? commit_generation_ : 0;
-            candidate->prepared_state_epoch = candidate.get() == session
-                ? candidate->store->StateEpoch() : 0;
+            const bool saved = candidate.get() == session;
+            candidate->others_saved = !saved && (candidate->prepared_for_commit || candidate->others_saved);
+            candidate->prepared_for_commit = saved;
+            candidate->prepared_generation = saved ? commit_generation_ : 0;
+            if (!candidate->others_saved) candidate->prepared_state_epoch = saved ? candidate->store->StateEpoch() : 0;
         }
+        // This save measured what rewriting the volume costs, so the next
+        // change needs no dry run to know it fits.
+        session->capacity_receipt_pending = 0;
+        session->capacity_receipt_content = 0;
+        session->capacity_receipt_epoch = session->store->StateEpoch();
+        session->capacity_receipt_xid = session->store->CheckpointXid().value_or(0);
+        session->capacity_receipt_generation = commit_generation_;
+        session->capacity_receipt_blocks = session->store->LastCapacityPlanBlocks();
     }
     result.committed = true;
-    if (raw_candidate && raw_acceptance_completed && status == MetadataStore::CommitStatus::Committed)
-    {
-        const bool receipt_verified = raw_candidate->CaptureVerifiedPublication(*session->store);
-        std::lock_guard<std::mutex> guard(mutex_);
-        recovery_required_ = true;
-        recovery_volume_object_id_ = volume_object_id;
-        InvalidateSharedSpaceNoLock();
-        if (receipt_verified)
-        {
-            raw_snapshot_recovery_ = raw_candidate;
-            recovery_reason_.swap(raw_completion_reason);
-            raw_snapshot_recovery_reason_.swap(raw_completion_expected);
-        }
-        else
-        {
-            recovery_reason_ = "RawSnapshotPublicationReceiptInvalid";
-            result.commit_status_code = static_cast<int>(MetadataStore::CommitStatus::InvariantFailed);
-        }
-        result.commit_recovery_required = true;
-        result.commit_recovery_reason = WidenUtf8(recovery_reason_);
-        return diagnostics_scope.Finish();
-    }
     PublishSharedSpaceNoLock(session->store->AuthoritativeAppleCheckpointView(), true);
     return diagnostics_scope.Finish();
 }
@@ -2953,7 +3028,7 @@ bool ContainerMountCoordinator::RefreshSessionForRecovery(
     SessionState* selected = nullptr;
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (draining_ || recovery_required_ || raw_snapshot_recovery_)
+        if (draining_ || recovery_required_)
         {
             out_error = "ContainerRecoveryRefreshUnavailable";
             return false;
@@ -2966,7 +3041,7 @@ bool ContainerMountCoordinator::RefreshSessionForRecovery(
         const auto& state = *selected->store;
         if (state.PendingMutationCount() || state.HasUncommittedAllocatorState() ||
             state.PendingAllocationCount() || state.PendingDeallocationCount() ||
-            state.PendingObjectMapUpdateCount() || state.PendingBtreeRecordCount() || state.PendingPayloadByteEstimate())
+            state.PendingObjectMapUpdateCount() || state.PendingPayloadByteEstimate())
         {
             out_error = "RecoveryRefreshUnexpectedPendingState";
             return false;
@@ -2989,27 +3064,24 @@ bool ContainerMountCoordinator::RefreshCheckpointFromSession(
         {
             continue;
         }
-        if (const auto xid = session->store->CheckpointXid();
-            xid.has_value())
+        const auto xid = session->store->CheckpointXid();
+        if (!xid || *xid != checkpoint_xid_.load(std::memory_order_relaxed))
         {
+            // Saved past the coordinator: every volume must be loaded again before its next save.
             std::uint64_t prior =
                 checkpoint_xid_.load(std::memory_order_relaxed);
-            while (xid.value() > prior &&
+            while (xid.value_or(0) > prior &&
                 !checkpoint_xid_.compare_exchange_weak(
                     prior, xid.value(), std::memory_order_relaxed))
             {
             }
-        }
-        // This API observes a checkpoint from outside the coordinator's
-        // normal publication path. Treat that observation as a new owner
-        // generation and invalidate every prepared session; the next commit
-        // must reload instead of trusting a borrowed store/XID pair.
-        ++commit_generation_;
-        for (const auto& candidate : sessions_)
-        {
-            candidate->prepared_for_commit = false;
-            candidate->prepared_generation = 0;
-            candidate->prepared_state_epoch = 0;
+            ++commit_generation_;
+            for (const auto& candidate : sessions_)
+            {
+                candidate->prepared_for_commit = candidate->others_saved = false;
+                candidate->prepared_generation = 0;
+                candidate->prepared_state_epoch = 0;
+            }
         }
         // This store may still hold the checkpoint preceding a sibling commit.
         // It is not proof of a fresh load and cannot clear an invalidation.
@@ -3038,15 +3110,6 @@ ContainerShutdownResult ContainerMountCoordinator::DrainAndStop(
         result.error = "ContainerDrainTimeout";
         return result;
     }
-    // Keep the device and pin census until every active read has finished.
-    // Readers never acquire coordinator locks, so this order cannot cycle.
-    for(const auto& weak:snapshot_readers_)if(auto reader=weak.lock()) {
-        if(!reader->CloseUntil(deadline)) {
-            result.error="ContainerSnapshotReaderDrainTimeout";
-            return result;
-        }
-    }
-    snapshot_readers_.clear();
     {
         std::lock_guard<std::mutex> guard(mutex_);
         InvalidateSharedSpaceNoLock();
@@ -3108,8 +3171,9 @@ std::optional<ContainerVolumeSpaceSnapshot> ContainerMountCoordinator::LookupSha
         });
     if (found == snapshot->volumes.end() || found->object_id != volume_object_id ||
         shared_space_stopped_.load(std::memory_order_acquire)) return std::nullopt;
-    return ContainerVolumeSpaceSnapshot{volume_object_id, snapshot->checkpoint_xid,
-        snapshot->total.bytes, found->available.bytes, snapshot->allocation_unit_bytes};
+    const auto total = found->quota ? (std::min)(found->quota->bytes, snapshot->total.bytes) : snapshot->total.bytes;
+    return ContainerVolumeSpaceSnapshot{volume_object_id, snapshot->checkpoint_xid, total,
+        BlocksForNewData(*snapshot, *found) * snapshot->allocation_unit_bytes, snapshot->allocation_unit_bytes};
 }
 
 void ContainerMountCoordinator::InvalidateSharedSpaceNoLock() noexcept
@@ -3201,37 +3265,6 @@ MetadataStore* ContainerMountCoordinator::FindSessionStore(
     return nullptr;
 }
 
-bool ContainerMountCoordinator::SessionCanonicalJournalIdentity(
-    std::uint64_t volume_object_id, std::string& out_identity) const
-{
-    out_identity.clear();
-    std::lock_guard<std::mutex> guard(mutex_);
-    for (const auto& session : sessions_)
-    {
-        if (session->volume_object_id == volume_object_id &&
-            !session->canonical_journal_identity.empty())
-        {
-            out_identity = session->canonical_journal_identity;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool ContainerMountCoordinator::SessionRecoveryIdentity(
-    std::uint64_t volume_object_id, std::string& out_identity) const
-{
-    out_identity.clear();
-    std::lock_guard<std::mutex> guard(mutex_);
-    for (const auto& session : sessions_)
-        if (session->volume_object_id == volume_object_id && !session->recovery_identity.empty())
-        {
-            out_identity = session->recovery_identity;
-            return true;
-        }
-    return false;
-}
-
 bool ContainerMountCoordinator::InspectCurrentSession(std::uint64_t oid,
     const std::function<bool(const MetadataStore&, std::string&)>& inspect, std::string& error, bool accepted_replay)
 {
@@ -3240,7 +3273,7 @@ bool ContainerMountCoordinator::InspectCurrentSession(std::uint64_t oid,
     const MetadataStore* store = nullptr;
     {
         std::lock_guard<std::mutex> guard(mutex_);
-        if (draining_ || recovery_required_ || raw_snapshot_recovery_ || !device_ || !require_checkpoint_census_ ||
+        if (draining_ || recovery_required_ || !device_ || !require_checkpoint_census_ ||
             !checkpoint_census_initialized_) { error = "InspectionOwnerNotReady"; return false; }
         for (const auto& session : sessions_) if (session->volume_object_id == oid) {
             if (!session->use_canonical_transaction) { error = "InspectionCanonicalSessionRequired"; return false; }
@@ -3262,7 +3295,7 @@ bool ContainerMountCoordinator::InspectCurrentSession(std::uint64_t oid,
     }
     if (!store || store->PendingMutationCount() || store->PendingAllocationCount() ||
         store->PendingDeallocationCount() || store->PendingObjectMapUpdateCount() ||
-        store->PendingBtreeRecordCount() || store->PendingPayloadByteEstimate() || !store->IsNativeWriteReady() ||
+        store->PendingPayloadByteEstimate() || !store->IsNativeWriteReady() ||
         store->IsRecoveryRequired() || store->CheckpointXid() != checkpoint_xid_.load(std::memory_order_relaxed) || !inspect) {
         error = "InspectionCurrentCleanSessionRequired"; return false;
     }
@@ -3272,50 +3305,26 @@ bool ContainerMountCoordinator::InspectCurrentSession(std::uint64_t oid,
     } catch (...) { error = "InspectionFailed"; return false; }
 }
 
-bool ContainerMountCoordinator::InspectPublishedCheckpointForVerification(std::uint64_t oid,
-    const std::function<bool(const MetadataStore&, const AppleCheckpointView&, std::string&)>& inspect,
-    std::string& error)
+bool ContainerMountCoordinator::ReadSnapshots(std::uint64_t volume, std::vector<AppleSnapshotRecord>& out, std::string& error)
 {
-    error.clear();
-    std::lock_guard<std::timed_mutex> commit_guard(commit_mutex_);
-    const MetadataStore* selected = nullptr;
-    const AppleCheckpointView* current = nullptr;
+    std::lock_guard<std::timed_mutex> between_saves(commit_mutex_);
+    std::lock_guard<std::mutex> guard(mutex_);
+    const AppleCheckpointView* newest = nullptr;
+    for (const auto& session : sessions_)
     {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if (draining_ || recovery_required_ || raw_snapshot_recovery_ || !device_ || !require_checkpoint_census_ ||
-            !checkpoint_census_initialized_ || !inspect)
-        { error = "VerificationInspectionOwnerNotReady"; return false; }
-        for (const auto& pins : volume_checkpoint_pins_) if (pins.unapplied_accepted_work)
-        { error = "VerificationInspectionAcceptedWork"; return false; }
-        const auto xid = checkpoint_xid_.load(std::memory_order_relaxed);
-        for (const auto& session : sessions_)
-        {
-            const auto& store = *session->store;
-            const auto* view = store.AuthoritativeAppleCheckpointView();
-            if (!session->use_canonical_transaction || !view || &store.Device() != device_.get() ||
-                store.IsImmutableSnapshotView() || !store.IsNativeWriteReady() || store.IsRecoveryRequired() ||
-                store.HasUncommittedAllocatorState() || store.PendingMutationCount() || store.PendingAllocationCount() ||
-                store.PendingDeallocationCount() || store.PendingObjectMapUpdateCount() || store.PendingBtreeRecordCount() ||
-                store.PendingPayloadByteEstimate() || store.CheckpointXid() != view->container.superblock.xid ||
-                view->container.superblock.xid > xid || view->container.superblock.uuid_hex != container_uuid_hex_)
-            { error = "VerificationInspectionCleanSessionRequired"; return false; }
-            if (session->volume_object_id == oid) selected = &store;
-            if (view->container.superblock.xid == xid) current = view;
-        }
+        const auto* view = session->store->AuthoritativeAppleCheckpointView();
+        if (view && (!newest || view->container.superblock.xid > newest->container.superblock.xid)) newest = view;
     }
-    if (!selected || !current) { error = "VerificationInspectionPublishedViewRequired"; return false; }
-    const auto* previous = selected->AuthoritativeAppleCheckpointView();
-    const auto find_volume = [oid](const AppleCheckpointView& view) {
-        return std::find_if(view.volumes.begin(), view.volumes.end(),
-            [oid](const auto& volume) { return volume.superblock.object_id == oid; });
-    };
-    const auto old_volume = find_volume(*previous);
-    const auto new_volume = find_volume(*current);
-    if (old_volume == previous->volumes.end() || new_volume == current->volumes.end() ||
-        old_volume->superblock.uuid_hex != new_volume->superblock.uuid_hex)
-    { error = "VerificationInspectionVolumeIdentityChanged"; return false; }
-    try { return inspect(*selected, *current, error) && error.empty(); }
-    catch (...) { error = "VerificationInspectionFailed"; return false; }
+    if (draining_ || !device_ || !newest) { error = "SnapshotListNotReady"; return false; }
+    struct Source final : RandomAccessSource
+    {
+        const rw::BlockDevice& device;
+        explicit Source(const rw::BlockDevice& d) : device(d) {}
+        std::uint64_t SizeBytes() const override { return device.GetGeometry().total_bytes; }
+        bool Read(std::uint64_t at, std::size_t size, std::vector<std::byte>& bytes) const override
+        { return device.Read(at, size, bytes) && bytes.size() == size; }
+    } const source(*device_);
+    return ApfsSnapshotStore::List(source, *newest, volume, out, error);
 }
 
 bool ContainerMountCoordinator::IsRecoveryRequired() const noexcept
@@ -3411,7 +3420,6 @@ std::vector<std::uint64_t>
 ContainerMountCoordinator::RequiredCheckpointXidUnionNoLock() const
 {
     std::vector<std::uint64_t> required_checkpoint_xids;
-    for(const auto& weak:snapshot_readers_)if(auto reader=weak.lock())required_checkpoint_xids.push_back(reader->checkpoint_);
     for (const VolumeCheckpointPins& pins : volume_checkpoint_pins_)
     {
         required_checkpoint_xids.insert(
@@ -3428,51 +3436,16 @@ ContainerMountCoordinator::RequiredCheckpointXidUnionNoLock() const
     return required_checkpoint_xids;
 }
 
-std::vector<ContainerMountCoordinator::RawSnapshotPeerObservation>
-ContainerMountCoordinator::ObserveRawSnapshotPeersNoLock() const
-{
-    std::vector<RawSnapshotPeerObservation> peers;
-    if (!require_checkpoint_census_ || !checkpoint_census_initialized_) return peers;
-    for (const auto& session : sessions_)
-    {
-        const auto* pins = FindVolumeCheckpointPinsNoLock(session->volume_object_id);
-        if (!pins) return {};
-        peers.push_back({session->volume_object_id, session->store.get(),
-            session->canonical_journal_identity, session->recovery_identity, *pins,
-            session->requested_write && session->use_canonical_transaction});
-    }
-    return peers;
-}
-
-bool ContainerMountCoordinator::ReloadRawSnapshotRecoveryNoLock(std::uint64_t oid, std::string& error)
-{
-    for (const auto& session : sessions_)
-        if (session->volume_object_id == oid && session->requested_write && session->use_canonical_transaction)
-            return ReloadSessionForCommitNoLock(*session, error, ReloadReason::Recovery);
-    error = "SnapshotRuntimeRawRecoverySessionChanged";
-    return false;
-}
-
-void ContainerMountCoordinator::AccountRawSnapshotRecoveryNoLock(std::uint64_t xid)
-{
-    checkpoint_xid_.store(xid, std::memory_order_relaxed);
-    ++commit_generation_;
-    for (const auto& session : sessions_)
-    {
-        session->prepared_for_commit = false;
-        session->prepared_state_epoch = 0;
-        session->prepared_generation = 0;
-    }
-    InvalidateSharedSpaceNoLock();
-}
-
 bool ContainerMountCoordinator::ReloadSessionForCommitNoLock(
     SessionState& session, std::string& out_error, ReloadReason reason)
 {
     ScopedReloadDiagnostics diagnostics_scope{*this, session.volume_object_id, reason};
     out_error.clear();
     InvalidateSharedSpaceNoLock();
-    if (!session.store->PrepareNativeWritePath())
+    const bool follow = reason == ReloadReason::BeforeCommit && session.others_saved &&
+        session.prepared_state_epoch == session.store->StateEpoch();
+    session.others_saved = false;
+    if (!(follow && session.store->FollowOtherVolumes()) && !session.store->PrepareNativeWritePath())
     {
         session.prepared_for_commit = false;
         session.prepared_state_epoch = 0;
@@ -3655,36 +3628,3 @@ bool ContainerMountCoordinator::RangesOverlap(
 }
 
 } // namespace apfsaccess::catalog
-
-// Snapshot reader ownership is kept in the canonical coordinator, independently
-// of WAL cleanup. Weak registrations expire only when the final reader releases.
-namespace apfsaccess::catalog {
-std::vector<std::uint64_t> ContainerMountCoordinator::SnapshotRuntimeCheckpointPins() const {
-    std::lock_guard<std::timed_mutex> lock(commit_mutex_);
-    return RequiredCheckpointXidUnionNoLock();
-}
-std::shared_ptr<const SnapshotRuntimeReader> ContainerMountCoordinator::AcquireSnapshotReader(const ApfsSnapshotIdentity& id,std::string& error) {
-    std::lock_guard<std::timed_mutex> lock(commit_mutex_);
-    {
-        std::lock_guard<std::mutex> guard(mutex_);
-        if(draining_||!device_||!require_checkpoint_census_||!checkpoint_census_initialized_||recovery_required_||id.scope.checkpoint_xid!=checkpoint_xid_.load()||id.scope.container_uuid_hex!=container_uuid_hex_){error="SnapshotRuntimeReaderOwnerNotReady";return {};}
-    }
-    for(const auto&p:volume_checkpoint_pins_)if(p.unapplied_accepted_work){error="SnapshotRuntimeReaderRecoveryPending";return {};}
-    class Source final:public RandomAccessSource {const apfsaccess::rw::BlockDevice&d;public:explicit Source(const apfsaccess::rw::BlockDevice&v):d(v){}std::uint64_t SizeBytes()const override{return d.GetGeometry().total_bytes;}bool Read(std::uint64_t o,std::size_t n,std::vector<std::byte>&b)const override{return d.Read(o,n,b)&&b.size()==n;}} source(*device_);
-    auto reader=std::make_shared<SnapshotRuntimeReader>();
-    if(!apfsaccess::rw::NativeApfsReader::TryLoadSnapshotProjection(source,id,reader->projection_,error))return {};
-    reader->closed_=false;reader->device_=device_;reader->checkpoint_=id.scope.checkpoint_xid;reader->volume_=id.scope.volume_oid;
-    snapshot_readers_.erase(std::remove_if(snapshot_readers_.begin(),snapshot_readers_.end(),[](const auto&w){return w.expired();}),snapshot_readers_.end());
-    if(snapshot_readers_.size()>=64){error="SnapshotRuntimeReaderLimit";return {};}
-    snapshot_readers_.push_back(reader);return reader;
-}
-bool SnapshotRuntimeReader::Read(std::uint64_t inode,std::uint64_t offset,std::size_t size,std::vector<std::byte>&out)const {
-    std::lock_guard<std::timed_mutex> lock(read_mutex_);out.clear();if(closed_)return false;const auto&view=projection_->View();const auto file=std::find_if(view.inodes.begin(),view.inodes.end(),[&](const auto&i){return i.object_id==inode;});
-    if(file==view.inodes.end()||offset>file->logical_size||size>file->logical_size-offset||size>(64u<<20))return false;
-    const auto it=view.read_extents_by_inode.find(inode);if(size&&it==view.read_extents_by_inode.end())return false;
-    out.resize(size);std::uint64_t done=0;
-    if(size)for(const auto&e:it->second){const auto start=(std::max)(offset,e.logical_offset);const auto end=(std::min)(offset+size,e.logical_offset+e.bytes);
-        if(start>=end)continue;std::vector<std::byte>b;if(e.physical_address){if(!device_->Read(e.physical_address+start-e.logical_offset,static_cast<std::size_t>(end-start),b)){out.clear();return false;}std::copy(b.begin(),b.end(),out.begin()+start-offset);}done+=end-start;}
-    if(done!=size){out.clear();return false;}return true;
-}
-}

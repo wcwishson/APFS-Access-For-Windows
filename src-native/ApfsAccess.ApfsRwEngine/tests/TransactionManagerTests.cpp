@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1063,6 +1064,52 @@ bool TestPoisonedManagerRejectsFurtherMutationAndReuse(const std::filesystem::pa
                "an idle manager with poisoned recovery state must not begin another transaction");
 }
 
+// The note written before a save's last step survives a restart, covers exactly the work accepted by
+// then, and disappears once that work is known to be on the drive.
+bool TestPublicationNoteSurvivesRestart(const std::filesystem::path& run_root)
+{
+    using Tx = apfsaccess::rw::TransactionManager;
+    const auto path = (run_root / "publication-note.wal").wstring();
+    const auto accept = [](Tx& tx, const wchar_t* name) {
+        return tx.Begin() && tx.RecordMutation(MakeMetadataMutation(name)) && tx.Accept(); };
+    std::array<std::uint8_t, 32> first{}, second{};
+    first.fill(0x11);
+    second.fill(0x22);
+    std::uint64_t covered_first = 0, covered_second = 0, later = 0;
+    {
+        Tx tx(L"DeferredContent");
+        tx.SetVolumeIdentity(L"publication-note");
+        tx.SetJournalPath(path);
+        if (!Require(!tx.NotePublication(7, first), "a note without waiting work should be refused") ||
+            !Require(tx.RecoveryStateValid(), "a refused note should not harm the journal") ||
+            !Require(accept(tx, L"\\one.txt"), "first change should be accepted")) return false;
+        covered_first = tx.Watermarks().accepted_sequence;
+        if (!Require(!tx.NotePublication(0, first), "a note needs a checkpoint") ||
+            !Require(tx.NotePublication(7, first), "first note should be written") ||
+            !Require(accept(tx, L"\\two.txt"), "second change should be accepted")) return false;
+        covered_second = tx.Watermarks().accepted_sequence;
+        if (!Require(tx.NotePublication(8, second), "second note should be written") ||
+            !Require(accept(tx, L"\\three.txt"), "third change should be accepted")) return false;
+        later = tx.Watermarks().accepted_sequence;
+    }
+    Tx tx(L"DeferredContent");
+    tx.SetVolumeIdentity(L"publication-note");
+    tx.SetJournalPath(path);
+    const auto notes = tx.PublicationNotes();
+    if (!Require(tx.RecoveryStateValid() && tx.Watermarks().accepted_sequence == later, "journal with notes should reopen") ||
+        !Require(notes.size() == 2 && notes[0].accepted_sequence == covered_first && notes[0].checkpoint_xid == 7 &&
+            notes[0].superblock_sha256 == first && notes[1].accepted_sequence == covered_second &&
+            notes[1].checkpoint_xid == 8 && notes[1].superblock_sha256 == second, "both notes should be read back exactly") ||
+        !Require(tx.MarkApfsDurableThrough(covered_first) && tx.PublicationNotes().size() == 1,
+            "a note should go once its work is marked as saved")) return false;
+    std::vector<Tx::AcceptedTransaction> waiting;
+    if (!Require(tx.MarkApfsDurableThrough(covered_second) && tx.PublicationNotes().empty() &&
+            tx.LoadUnappliedAcceptedTransactions(waiting) && waiting.size() == 1 && waiting.front().accepted_sequence == later,
+            "work accepted after the note should still be waiting")) return false;
+    return Require(tx.MarkApfsDurableThrough(later) && tx.MarkCleanedThrough(later) && accept(tx, L"\\four.txt"),
+        "the journal should go on normally");
+}
+
 bool TestPoisonedManagerRejectsDurabilityWatermarks(const std::filesystem::path& run_root)
 {
     const auto run_case = [&](std::string_view stem, bool cleanup_watermark, bool no_op)
@@ -1440,6 +1487,58 @@ bool TestDirectCommitSurvivesBudgetCompaction(const std::filesystem::path& run_r
         pins == std::vector<std::uint64_t>{710, 711}, "successful later acceptance preserves both preimages: " + error);
 }
 
+// Power loss: changes accepted after the last flush may be lost, even with newer ones behind the gap.
+bool TestGapAfterLastFlushKeepsFlushedChanges(const std::filesystem::path& run_root)
+{
+    using Tx = apfsaccess::rw::TransactionManager;
+    for (const bool gap_was_flushed : {false, true})
+    {
+        const auto path = run_root / (gap_was_flushed ? "gap-flushed.wal" : "gap-unflushed.wal");
+        const auto start = [&](Tx& tx)
+        {
+            tx.SetVolumeIdentity(L"gap-volume");
+            tx.SetJournalPath(path.wstring());
+        };
+        std::uint64_t first = 0;
+        std::uintmax_t gap = 0;
+        {
+            Tx tx(L"DeferredContent");
+            start(tx);
+            const auto change = [&](const wchar_t* name, std::uint64_t* sequence)
+            {
+                return tx.Begin() && tx.RecordMutation(MakeMetadataMutation(name)) && tx.AcceptForDeferredCommit(sequence, 901);
+            };
+            std::uint64_t second = 0;
+            if (!Require(change(L"\\first.txt", &first) && tx.FlushDeferredAcceptanceDurabilityNow(first),
+                    "the first change is flushed")) return false;
+            gap = std::filesystem::file_size(path);
+            if (!Require(change(L"\\second.txt", &second) &&
+                    (!gap_was_flushed || tx.FlushDeferredAcceptanceDurabilityNow(second)) && change(L"\\third.txt", nullptr),
+                    "two more changes are accepted")) return false;
+        }
+        {
+            std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+            file.seekp(static_cast<std::streamoff>(gap));
+            const std::array<char, 64> zeros{};
+            if (!file.write(zeros.data(), zeros.size())) return false;
+        }
+        Tx reopened(L"DeferredContent");
+        start(reopened);
+        std::vector<Tx::AcceptedTransaction> accepted;
+        if (gap_was_flushed)
+        {
+            if (!Require(!reopened.RecoveryStateValid(), "a gap in flushed changes stays damage")) return false;
+            continue;
+        }
+        if (!Require(reopened.RecoveryStateValid() && reopened.LoadUnappliedAcceptedTransactions(accepted) &&
+                accepted.size() == 1 && accepted.front().accepted_sequence == first,
+                "everything up to the last flush is kept") ||
+            !Require(reopened.Begin() && reopened.RecordMutation(MakeMetadataMutation(L"\\fourth.txt")) &&
+                reopened.AcceptForDeferredCommit(nullptr, 901), "the volume takes new changes")) return false;
+    }
+    return true;
+}
+
 bool TestAcceptedPinCensusAvoidsHistoryReads(const std::filesystem::path& run_root)
 {
     using Tx = apfsaccess::rw::TransactionManager;
@@ -1592,6 +1691,15 @@ bool TestAcceptedSnapshotPinsRetireAtExactCleanup(const std::filesystem::path& r
         cold.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty(), "only durable cleanup retires final pins");
 }
 
+void DamageByte(const std::filesystem::path& path, std::streamoff at)
+{
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(at);
+    const auto value = file.get();
+    file.seekp(at);
+    file.put(static_cast<char>(value ^ 0x5a));
+}
+
 bool TestUntrustedAcceptedPinCensusFallsBack(const std::filesystem::path& run_root)
 {
     using Tx = apfsaccess::rw::TransactionManager;
@@ -1619,7 +1727,8 @@ bool TestUntrustedAcceptedPinCensusFallsBack(const std::filesystem::path& run_ro
         Wal wal({path, "pin-untrusted", 1024 * 1024});
         if (!Require(wal.Compact(1), "completed receipt fixture")) return false;
     }
-    Tx tx(L"DeferredContent");
+    std::optional<Tx> held(std::in_place, L"DeferredContent");
+    auto& tx = *held;
     tx.SetVolumeIdentity(L"pin-untrusted");
     tx.SetJournalPath(path.wstring());
     if (!Require(tx.Begin() && tx.RecordMutation(MakeMetadataMutation(L"\\owned.txt")) && tx.Accept(910),
@@ -1636,8 +1745,23 @@ bool TestUntrustedAcceptedPinCensusFallsBack(const std::filesystem::path& run_ro
     auto receipt = path;
     receipt += L".compact.intent";
     { std::ofstream torn(receipt, std::ios::binary | std::ios::app); torn.put('!'); }
-    return Require(!tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty() && scans != 0,
-        "malformed owned receipt cannot reuse accepted pin cache");
+    // The owner holds the journal exclusively and knows its own pins. A half-written last byte is what a
+    // power cut leaves: the next owner drops it. Damage inside the receipt makes it refuse.
+    if (!Require(tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins == std::vector<std::uint64_t>{910} &&
+        scans == 0, "the owner still answers from what it accepted itself")) return false;
+    held.reset();
+    held.emplace(L"DeferredContent");
+    held->SetVolumeIdentity(L"pin-untrusted");
+    held->SetJournalPath(path.wstring());
+    if (!Require(held->LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins == std::vector<std::uint64_t>{910},
+        "a new owner drops a half-written receipt byte")) return false;
+    held.reset();
+    DamageByte(receipt, 40);
+    Tx next(L"DeferredContent");
+    next.SetVolumeIdentity(L"pin-untrusted");
+    next.SetJournalPath(path.wstring());
+    return Require(!next.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty(),
+        "a new owner refuses a damaged receipt");
 }
 
 bool TestAcceptedPinCensusOwnershipAndAmbiguousAppend(const std::filesystem::path& run_root)
@@ -1691,7 +1815,7 @@ bool TestBoundedAcceptedPinCensus(const std::filesystem::path& run_root)
     {
         const auto path = run_root / (snapshot_limit ? "pin-entry-cap.wal" : "pin-boundary-cap.wal");
         const auto count = snapshot_limit ? Tx::MaxCachedCheckpointPinEntries() / 64 + 1 :
-            Tx::MaxCachedCheckpointPinBoundaries() + 1;
+            Tx::MaxCachedCheckpointPinRuns() + 1;
         std::vector<Wal::Record> records;
         std::vector<std::uint64_t> expected;
         for (std::size_t i = 0; i < count; ++i)
@@ -1858,7 +1982,7 @@ bool TestIncrementalPinCensusCapAndReseed(const std::filesystem::path& run_root)
         Tx tx(L"DeferredContent");
         tx.SetVolumeIdentity(L"pin-incremental-cap");
         tx.SetJournalPath(path.wstring());
-        for (std::size_t i = 0; i < Tx::MaxCachedCheckpointPinBoundaries(); ++i)
+        for (std::size_t i = 0; i < Tx::MaxCachedCheckpointPinRuns(); ++i)
         {
             if (!tx.Begin() || !tx.RecordMutation(MakeMetadataMutation(L"\\cap.txt")) ||
                 !tx.AcceptForDeferredCommit(nullptr, 10000 + i)) return false;
@@ -1873,7 +1997,7 @@ bool TestIncrementalPinCensusCapAndReseed(const std::filesystem::path& run_root)
         std::string error;
         if (!Require(tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins == expected && scans == 0,
             "incremental census retains exactly the bounded maximum")) return false;
-        const auto extra = 10000 + Tx::MaxCachedCheckpointPinBoundaries();
+        const auto extra = 10000 + Tx::MaxCachedCheckpointPinRuns();
         if (!Require(tx.Begin() && tx.RecordMutation(MakeMetadataMutation(L"\\extra.txt")) &&
             tx.AcceptForDeferredCommit(nullptr, extra), "cache overflow cannot reject valid WAL acceptance")) return false;
         expected.push_back(extra);
@@ -1895,6 +2019,41 @@ bool TestIncrementalPinCensusCapAndReseed(const std::filesystem::path& run_root)
     cold.SetJournalFaultInjectionHook([](std::string_view stage) { return stage == "read-all-exclusive"; });
     return Require(cold.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) &&
         pins == std::vector<std::uint64_t>{20000}, "reseeded cache resumes avoiding history reads");
+}
+
+// A copy of about 820 small files makes more than 4096 accepted changes on one
+// checkpoint. Every later change used to read the whole journal back.
+bool TestLongBurstOnOneCheckpointKeepsPinCensus(const std::filesystem::path& run_root)
+{
+    using Tx = apfsaccess::rw::TransactionManager;
+    Tx tx(L"DeferredContent");
+    tx.SetVolumeIdentity(L"pin-long-burst");
+    tx.SetJournalPath((run_root / "pin-long-burst.wal").wstring());
+    std::uint64_t middle = 0;
+    const auto burst = Tx::MaxCachedCheckpointPinRuns() + 200;
+    const auto accept = [&](std::uint64_t xid, std::uint64_t* sequence) {
+        return tx.Begin() && tx.RecordMutation(MakeMetadataMutation(L"\\burst.txt")) &&
+            tx.AcceptForDeferredCommit(sequence, xid);
+    };
+    for (std::size_t i = 0; i < burst; ++i)
+        if (!accept(700, i == burst / 2 ? &middle : nullptr)) return false;
+    if (!accept(701, nullptr)) return false;
+    unsigned scans = 0;
+    tx.SetJournalFaultInjectionHook([&](std::string_view stage) {
+        if (stage == "read-all-exclusive") { ++scans; return true; }
+        return false;
+    });
+    std::vector<std::uint64_t> pins;
+    std::string error;
+    if (!Require(tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && scans == 0 &&
+        pins == std::vector<std::uint64_t>{700, 701}, "a long burst on one checkpoint never rereads the journal")) return false;
+    if (!Require(tx.MarkApfsDurableThrough(middle) && tx.MarkCleanedThrough(middle) &&
+        tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && scans == 0 &&
+        pins == std::vector<std::uint64_t>{700, 701}, "cleaning part of a burst keeps its remaining pin")) return false;
+    const auto last = tx.Watermarks().accepted_sequence;
+    return Require(tx.MarkApfsDurableThrough(last) && tx.MarkCleanedThrough(last) &&
+        tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && scans == 0 && pins.empty(),
+        "cleaning the whole burst releases every pin");
 }
 
 bool TestCompletedCompactionRetainsCleanCensusProof(const std::filesystem::path& run_root)
@@ -1919,7 +2078,8 @@ bool TestCompletedCompactionRetainsCleanCensusProof(const std::filesystem::path&
     auto intent = path;
     intent += L".compact.intent";
     if (!Require(std::filesystem::exists(intent), "completed compaction retains its durable receipt")) return false;
-    Tx recovered(L"DeferredContent");
+    std::optional<Tx> held(std::in_place, L"DeferredContent");
+    auto& recovered = *held;
     recovered.SetVolumeIdentity(L"compacted-clean-census");
     recovered.SetJournalPath(path.wstring());
     unsigned scans = 0;
@@ -1938,8 +2098,15 @@ bool TestCompletedCompactionRetainsCleanCensusProof(const std::filesystem::path&
         tamper.put('!');
         if (!Require(static_cast<bool>(tamper), "receipt tamper probe appended a torn byte")) return false;
     }
-    return Require(!recovered.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty() &&
-        !error.empty() && scans != 0, "changed receipt refuses cached proof and requires complete validation");
+    if (!Require(recovered.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty() && scans == 0,
+        "the owner that validated the receipt keeps its own proof")) return false;
+    held.reset();
+    DamageByte(intent, 40);
+    Tx next(L"DeferredContent");
+    next.SetVolumeIdentity(L"compacted-clean-census");
+    next.SetJournalPath(path.wstring());
+    return Require(!next.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) && pins.empty() && !error.empty(),
+        "a new owner refuses the damaged receipt");
 }
 
 bool TestEmptyCommittedPreimageCensus(const std::filesystem::path& run_root)
@@ -2365,6 +2532,7 @@ int main()
     ok &= TestAllocationSizeAcceptanceOrder(run_root);
     ok &= TestDirectoryRestoreAcceptance(run_root);
     ok &= TestPoisonedManagerRejectsFurtherMutationAndReuse(run_root);
+    ok &= TestPublicationNoteSurvivesRestart(run_root);
     ok &= TestPoisonedManagerRejectsDurabilityWatermarks(run_root);
     ok &= TestRecoveryClearingRequiresCurrentWriterGeneration(run_root);
     ok &= TestConfigurationOrderAndLeaseTransfer(run_root);
@@ -2380,6 +2548,7 @@ int main()
     ok &= TestMixedCheckpointedBoundaryRejectsCleanShortcut(run_root);
     ok &= TestDirectCommitSurvivesBudgetCompaction(run_root);
     ok &= TestAcceptedPinCensusAvoidsHistoryReads(run_root);
+    ok &= TestGapAfterLastFlushKeepsFlushedChanges(run_root);
     ok &= TestAcceptedSnapshotPinsRetireAtExactCleanup(run_root);
     ok &= TestUntrustedAcceptedPinCensusFallsBack(run_root);
     ok &= TestAcceptedPinCensusOwnershipAndAmbiguousAppend(run_root);
@@ -2387,6 +2556,7 @@ int main()
     ok &= TestIncompleteCompactedPinHistoryFallsBack(run_root);
     ok &= TestAcceptedPinsSurvivePreparationCompaction(run_root);
     ok &= TestIncrementalPinCensusCapAndReseed(run_root);
+    ok &= TestLongBurstOnOneCheckpointKeepsPinCensus(run_root);
     ok &= TestCompletedCompactionRetainsCleanCensusProof(run_root);
     ok &= Require(tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle, "Initial state should be idle");
     ok &= Require(tx.Begin(), "Begin should succeed from idle state");

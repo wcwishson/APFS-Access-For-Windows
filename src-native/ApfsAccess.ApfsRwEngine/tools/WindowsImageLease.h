@@ -2,19 +2,39 @@
 #include "RandomAccessSource.h"
 #include <windows.h>
 #include <mutex>
+#include <string_view>
 #include <stdexcept>
 #include <algorithm>
 #include <utility>
 
 namespace apfsaccess::transport
 {
-// Shared observer/read-tool lease. Ordinary local drive-absolute paths only.
+// Shared observer/read-tool lease: an image file at an ordinary local path, or a whole drive.
 // All I/O addresses the acquired file object; a path is never reopened for reads.
+// Nothing here can write.
 class WindowsImageLease final : public catalog::RandomAccessSource
 {
 public:
+    // \\.\PhysicalDriveN
+    static bool IsDrive(const std::wstring& path)
+    {
+        constexpr std::wstring_view prefix = LR"(\\.\PhysicalDrive)";
+        return path.size() > prefix.size() && path.size() < prefix.size() + 5 && path.starts_with(prefix) &&
+            std::all_of(path.begin() + prefix.size(), path.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
+    }
     explicit WindowsImageLease(const std::wstring& path, bool require_local_image_path = true)
     {
+        if (IsDrive(path))
+        {
+            // Other programs may use other parts of the drive. The handle stays with this drive:
+            // once it is unplugged every read fails, also when another one gets its number.
+            Handle drive{CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                OPEN_EXISTING, 0, nullptr)};
+            if (drive.value == INVALID_HANDLE_VALUE) throw std::runtime_error("ImageLeaseDenied");
+            for (const auto c : path) if (c >= L'0' && c <= L'9') drive_ += static_cast<char>(c);
+            handle_ = std::exchange(drive.value, INVALID_HANDLE_VALUE);
+            return;
+        }
         auto admitted_path = path;
         if (require_local_image_path)
         {
@@ -68,10 +88,12 @@ public:
     ~WindowsImageLease() override { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
     WindowsImageLease(const WindowsImageLease&) = delete;
     WindowsImageLease& operator=(const WindowsImageLease&) = delete;
+    // The size of a drive is not asked for: a read behind its end fails by itself.
     std::uint64_t SizeBytes() const override
-    { return (std::uint64_t(identity_.nFileSizeHigh) << 32) | identity_.nFileSizeLow; }
+    { return !drive_.empty() ? INT64_MAX : (std::uint64_t(identity_.nFileSizeHigh) << 32) | identity_.nFileSizeLow; }
     std::string Identity() const
     {
+        if (!drive_.empty()) return "windows-drive:" + drive_;
         return "windows-file:" + std::to_string(identity_.dwVolumeSerialNumber) + ":" +
             std::to_string((std::uint64_t(identity_.nFileIndexHigh) << 32) | identity_.nFileIndexLow) + ":" +
             std::to_string(SizeBytes()) + ":" +
@@ -79,6 +101,7 @@ public:
     }
     bool VerifyUnchanged() const
     {
+        if (!drive_.empty()) return true;
         BY_HANDLE_FILE_INFORMATION now{};
         return GetFileInformationByHandle(handle_, &now) && now.dwVolumeSerialNumber == identity_.dwVolumeSerialNumber &&
             now.nFileIndexHigh == identity_.nFileIndexHigh && now.nFileIndexLow == identity_.nFileIndexLow &&
@@ -90,11 +113,17 @@ public:
         std::lock_guard lock(io_);
         bytes.clear();
         if (offset > SizeBytes() || size > SizeBytes() - offset || size > MAXDWORD || offset > INT64_MAX) return false;
-        LARGE_INTEGER at{}; at.QuadPart = static_cast<LONGLONG>(offset);
+        // A drive only reads whole sectors.
+        const auto head = drive_.empty() ? 0 : static_cast<std::size_t>(offset % 4096);
+        const auto length = drive_.empty() ? size : (head + size + 4095) / 4096 * 4096;
+        if (length > MAXDWORD) return false;
+        LARGE_INTEGER at{}; at.QuadPart = static_cast<LONGLONG>(offset - head);
         if (!SetFilePointerEx(handle_, at, nullptr, FILE_BEGIN)) return false;
-        bytes.resize(size); DWORD read = 0;
-        if (!::ReadFile(handle_, bytes.data(), static_cast<DWORD>(size), &read, nullptr) || read != size)
+        bytes.resize(length); DWORD read = 0;
+        if (!::ReadFile(handle_, bytes.data(), static_cast<DWORD>(length), &read, nullptr) || read != length)
         { bytes.clear(); return false; }
+        if (head) bytes.erase(bytes.begin(), bytes.begin() + head);
+        bytes.resize(size);
         return true;
     }
 private:
@@ -132,6 +161,7 @@ private:
     std::vector<Handle> directories_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
     BY_HANDLE_FILE_INFORMATION identity_{};
+    std::string drive_; // the number of a drive; empty for a file
     mutable std::mutex io_;
 };
 }

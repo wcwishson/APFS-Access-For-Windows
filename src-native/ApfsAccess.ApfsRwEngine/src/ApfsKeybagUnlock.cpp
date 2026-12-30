@@ -1,8 +1,5 @@
 #include "ApfsKeybagUnlock.h"
 #include "ApfsSoftwareKeybagMaintenance.h"
-#include "ApfsSoftwareKeybagEra.h"
-#include "SoftwareVolumeTransition.h"
-#include "SoftwareKeybagEncodingProfile.h"
 #include "ApfsEncryptedReadSession.h"
 #include "ApfsFormat.h"
 #define WIN32_LEAN_AND_MEAN
@@ -393,19 +390,6 @@ bool ReadBlock(const RandomAccessSource& source, std::uint64_t block,
 }
 } // namespace
 
-std::optional<SoftwareKeyRecordEncoding> ObserveSoftwareKeyRecordEncoding(Bytes vek_der, Bytes kek_der)
-{
-    Record vek, kek;
-    if (ParseRecord(vek_der, false, vek) != UnlockError::None || ParseRecord(kek_der, true, kek) != UnlockError::None)
-        return std::nullopt;
-    SoftwareKeyRecordEncoding result;
-    result.vek_envelope_integer = vek.envelope_integer; result.vek_body_integer = vek.body_integer;
-    result.kek_envelope_integer = kek.envelope_integer; result.kek_body_integer = kek.body_integer;
-    result.vek_info.assign(vek.info.begin(), vek.info.end()); result.kek_info.assign(kek.info.begin(), kek.info.end());
-    result.iterations = kek.iterations; result.vek_key_bytes = vek.key_bytes; result.kek_key_bytes = kek.key_bytes;
-    return result;
-}
-
 bool PasswordUnlockBudget::Begin() noexcept
 {
     const auto now = std::chrono::steady_clock::now();
@@ -482,14 +466,6 @@ static PasswordRecordRewrapResult RewrapRecords(Bytes vek_der, Bytes kek_der,
         return {UnlockError::None, std::move(changed)};
     }
     catch (const std::bad_alloc&) { return fail(UnlockError::ResourceLimit); }
-}
-
-PasswordRecordRewrapResult RewrapPasswordKeyRecords(Bytes vek_der, Bytes kek_der,
-    const SecureBytes& old_password, const SecureBytes& new_password,
-    PasswordUnlockBudget& budget) noexcept
-{
-    if (!budget.Begin()) return {UnlockError::RateLimited, {}};
-    return RewrapRecords(vek_der, kek_der, old_password, new_password, budget);
 }
 
 static CryptoResult TransformUuidKeybagBlock(const KeybagUuid& uuid, std::uint64_t block,
@@ -734,10 +710,9 @@ PasswordUnlockResult UnlockPasswordKeybags(const RandomAccessSource& source,
     catch (const std::bad_alloc&) { return fail(UnlockError::ResourceLimit); }
 }
 
-static std::optional<PasswordKeybagMetadata> InspectMetadata(
-    const RandomAccessSource& source, std::uint64_t volume_oid,
-    KeybagLength length, UnlockError& error, std::optional<std::uint64_t> xid,
-    std::uint64_t* container_owner = nullptr, std::uint64_t* volume_owner = nullptr)
+std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadata(
+    const RandomAccessSource& source, const ContainerCheckpointView& checkpoint, std::uint64_t volume_oid,
+    KeybagLength length, UnlockError& error)
 {
     error = UnlockError::None;
     const auto fail = [&](UnlockError value) -> std::optional<PasswordKeybagMetadata> {
@@ -750,14 +725,12 @@ static std::optional<PasswordKeybagMetadata> InspectMetadata(
     try
     {
         std::string detail;
-        auto checkpoint = LoadContainerCheckpointView(source, 0, source.SizeBytes(), detail, xid);
-        if (!checkpoint) return fail(budget->Failed() ? UnlockError::ResourceLimit : UnlockError::IntegrityFailure);
-        const auto& nx = checkpoint->superblock;
+        const auto& nx = checkpoint.superblock;
         if (nx.block_count > UINT64_MAX / nx.block_size || nx.block_count * nx.block_size != source.SizeBytes())
             return fail(UnlockError::IdentityMismatch);
         if (nx.readonly_features || (nx.incompatible_features & ~kNxSupportedIncompatibleFeaturesMask))
             return fail(UnlockError::UnsupportedFormat);
-        auto view = LoadAppleReadOnlyVolumeView(source, *checkpoint, detail);
+        auto view = LoadAppleReadOnlyVolumeView(source, checkpoint, detail);
         if (!view) return fail(budget->Failed() ? UnlockError::ResourceLimit : UnlockError::IntegrityFailure);
         const auto volume = std::find_if(view->volumes.begin(), view->volumes.end(),
             [&](const auto& value) { return value.superblock.object_id == volume_oid; });
@@ -767,7 +740,7 @@ static std::optional<PasswordKeybagMetadata> InspectMetadata(
         PasswordKeybagMetadata result;
         auto& selected = result.selection;
         selected.checkpoint_xid = nx.xid; selected.volume_oid = volume_oid; selected.length = length;
-        std::copy_n(checkpoint->superblock_bytes.begin()+72, 16, selected.container_uuid.begin());
+        std::copy_n(checkpoint.superblock_bytes.begin()+72, 16, selected.container_uuid.begin());
         WipedVector volume_bytes;
         if (!ReadBlock(source,volume->superblock_object.physical_block,
                 nx.block_size,nx.block_count,volume_bytes.bytes))
@@ -777,8 +750,8 @@ static std::optional<PasswordKeybagMetadata> InspectMetadata(
         std::copy_n(volume_bytes.bytes.begin()+0xF0,16,selected.volume_uuid.begin());
         if (BytesToHexLower(selected.volume_uuid.data(),16) != apsb.uuid_hex)
             return fail(UnlockError::IdentityMismatch);
-        const auto block = ReadU64LE(checkpoint->superblock_bytes,0x510).value_or(0);
-        if (ReadU64LE(checkpoint->superblock_bytes,0x518) != std::uint64_t{1})
+        const auto block = ReadU64LE(checkpoint.superblock_bytes,0x510).value_or(0);
+        if (ReadU64LE(checkpoint.superblock_bytes,0x518) != std::uint64_t{1})
             return fail(UnlockError::UnsupportedFormat);
         WipedVector ciphertext;
         if (!ReadBlock(source,block,nx.block_size,nx.block_count,ciphertext.bytes))
@@ -815,131 +788,36 @@ static std::optional<PasswordKeybagMetadata> InspectMetadata(
             result.users.push_back(uuid);
         }
         if (result.users.empty()) return fail(UnlockError::IdentityMismatch);
-        if (container_owner) *container_owner = block;
-        if (volume_owner) *volume_owner = volume_block;
+        result.container_block = block; result.volume_block = volume_block;
         return result;
     }
     catch (const std::bad_alloc&) { return fail(UnlockError::ResourceLimit); }
+}
+static std::optional<PasswordKeybagMetadata> InspectMetadata(const RandomAccessSource& source, std::uint64_t volume_oid,
+    KeybagLength length, UnlockError& error, std::optional<std::uint64_t> xid,
+    std::uint64_t* container_block = nullptr, std::uint64_t* volume_block = nullptr)
+{
+    error = UnlockError::ResourceLimit;
+    if (!volume_oid) { error = UnlockError::InvalidArgument; return {}; }
+    const auto budget = source.ReadBudget();
+    if (!budget || budget->Failed()) return {};
+    try
+    {
+        std::string detail;
+        const auto checkpoint = LoadContainerCheckpointView(source, 0, source.SizeBytes(), detail, xid);
+        if (!checkpoint) { if (!budget->Failed()) error = UnlockError::IntegrityFailure; return {}; }
+        auto result = InspectPasswordKeybagMetadata(source, *checkpoint, volume_oid, length, error);
+        if (result && container_block) { *container_block = result->container_block; *volume_block = result->volume_block; }
+        return result;
+    }
+    catch (const std::bad_alloc&) { error = UnlockError::ResourceLimit; return {}; }
 }
 std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadata(
     const RandomAccessSource& source, std::uint64_t volume_oid, KeybagLength length, UnlockError& error)
 {
     return InspectMetadata(source, volume_oid, length, error, {});
 }
-std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadataAtCheckpoint(
-    const RandomAccessSource& source, std::uint64_t volume_oid, KeybagLength length,
-    std::uint64_t xid, UnlockError& error, std::uint64_t& container_block, std::uint64_t& volume_block)
-{
-    container_block = 0; volume_block = 0;
-    if (!xid) { error = UnlockError::InvalidArgument; return {}; }
-    return InspectMetadata(source, volume_oid, length, error, xid, &container_block, &volume_block);
-}
 
-std::unique_ptr<SoftwareKeybagEraAuthority> SoftwareKeybagEraAuthority::Prove(
-    const ImmutableEncryptedReadSource& identity_source, const RandomAccessSource& source,
-    const std::string& identity, std::uint64_t revision, const PasswordUnlockResult& admitted,
-    const ContainerCheckpointView& admitted_checkpoint, const ApsbVolume& admitted_volume,
-    std::uint64_t historical_xid, std::string& error)
-{
-    error.clear();
-    const auto fail = [&](const char* why) -> std::unique_ptr<SoftwareKeybagEraAuthority> { error = why; return {}; };
-    const auto bound = [&] { return identity_source.SourceIdentity() == identity &&
-        identity_source.Revision() == revision && identity_source.SizeBytes() == source.SizeBytes(); };
-    const auto budget = source.ReadBudget();
-    if (identity.empty() || !bound() || !admitted || !admitted.xts_key.IsLocked() ||
-        !historical_xid || historical_xid >= admitted.checkpoint_xid)
-        return fail("SoftwareKeybagEraSourceOrAdmissionMismatch");
-    if (!budget || budget->Failed()) return fail("SoftwareKeybagEraResourceLimit");
-    try {
-        std::string detail;
-        auto latest = LoadContainerCheckpointView(source, 0, source.SizeBytes(), detail);
-        if (!latest || latest->superblock.xid != admitted.checkpoint_xid ||
-            latest->superblock_bytes != admitted_checkpoint.superblock_bytes ||
-            admitted.volume_oid != admitted_volume.object_id || admitted.volume_xid != admitted_volume.xid)
-            return fail("SoftwareKeybagEraCurrentCanonicalAdmissionRequired");
-        struct Era {
-            PasswordUnlockRequest selection;
-            ContainerCheckpointView checkpoint;
-            ApsbVolume volume;
-            std::vector<std::byte> apsb;
-            crypto::SecureBytes container, users;
-            Bytes vek_der;
-            Record vek, kek;
-            std::uint64_t container_block = 0, volume_block = 0;
-        };
-        const auto load = [&](std::uint64_t xid, Era& era) {
-            auto cp = LoadContainerCheckpointView(source, 0, source.SizeBytes(), detail, xid);
-            if (!cp || cp->superblock.block_size != 4096 || cp->superblock.fs_oids != std::vector<std::uint64_t>{admitted.volume_oid} ||
-                cp->superblock.readonly_features || cp->superblock.xp_desc_noncontiguous || cp->superblock.xp_data_noncontiguous ||
-                ReadU32LE(cp->superblock_bytes, 24) != (kObjectEphemeral | kNxSuperblockObjectType) ||
-                ReadU32LE(cp->superblock_bytes, 28) != 0u)
-                return false;
-            std::uint64_t container_block = 0, volume_block = 0; UnlockError status{};
-            auto metadata = InspectMetadata(source, admitted.volume_oid, KeybagLength::IncludesHeader, status,
-                xid, &container_block, &volume_block);
-            if (!metadata || metadata->users != std::vector<KeybagUuid>{admitted.user_uuid} ||
-                metadata->selection.container_uuid != admitted.container_uuid || metadata->selection.volume_uuid != admitted.volume_uuid)
-                return false;
-            auto view = LoadAppleReadOnlyVolumeView(source, *cp, detail);
-            if (!view || view->volumes.size() != 1) return false;
-            const auto& selected = view->volumes.front(); const auto& volume = selected.superblock;
-            if (volume.object_id != admitted.volume_oid || volume.fs_flags != kFsFlagOneKey || volume.readonly_features ||
-                volume.features != admitted_volume.features || volume.incompatible_features != admitted_volume.incompatible_features ||
-                volume.role_raw != admitted_volume.role_raw || volume.fext_tree_oid || volume.snap_meta_ext_oid ||
-                !ReadBlock(source, selected.superblock_object.physical_block, 4096, cp->superblock.block_count, era.apsb) ||
-                !ObjectMatches(era.apsb, {volume.object_id, volume.xid}, kObjectTypeFs, xid) ||
-                ReadU64LE(era.apsb, 0xA0).value_or(~0ULL) || ReadU64LE(era.apsb, 0xA8).value_or(~0ULL) ||
-                ReadU64LE(era.apsb, 0xD8).value_or(~0ULL) || ReadU64LE(era.apsb, 0x3D0).value_or(~0ULL))
-                return false;
-            WipedVector raw;
-            if (!ReadBlock(source, container_block, 4096, cp->superblock.block_count, raw.bytes)) return false;
-            auto container = DecryptApfsUuidKeybagBlock(admitted.container_uuid, container_block, raw.bytes);
-            if (!container || !ObjectMatches(container.bytes.Bytes(), metadata->selection.container_bag, 0x6B657973, xid, true))
-                return false;
-            Locker containers;
-            if (ParseLocker(container.bytes.Bytes(), KeybagKind::Container, KeybagLength::IncludesHeader, containers, *budget) != UnlockError::None ||
-                containers.count != 2) return false;
-            const auto* vek = Find(containers, admitted.volume_uuid, 2);
-            const auto* reference = Find(containers, admitted.volume_uuid, 3);
-            if (!vek || !reference || Le(reference->payload.first(8)) != volume_block || Le(reference->payload.last(8)) != 1 ||
-                ParseRecord(vek->payload, false, era.vek) != UnlockError::None) return false;
-            if (!ReadBlock(source, volume_block, 4096, cp->superblock.block_count, raw.bytes)) return false;
-            auto users = DecryptApfsUuidKeybagBlock(admitted.volume_uuid, volume_block, raw.bytes);
-            if (!users || !ObjectMatches(users.bytes.Bytes(), metadata->selection.volume_bag, 0x72656373, xid, true)) return false;
-            Locker locker;
-            if (ParseLocker(users.bytes.Bytes(), KeybagKind::Volume, KeybagLength::IncludesHeader, locker, *budget) != UnlockError::None)
-                return false;
-            const auto* kek = Find(locker, admitted.user_uuid, 3);
-            if (!kek || ParseRecord(kek->payload, true, era.kek) != UnlockError::None) return false;
-            era.vek_der = vek->payload; era.selection = metadata->selection; era.selection.user_uuid = admitted.user_uuid;
-            era.checkpoint = std::move(*cp); era.volume = volume;
-            era.container_block = container_block; era.volume_block = volume_block;
-            era.container = std::move(container.bytes); era.users = std::move(users.bytes);
-            return true;
-        };
-        Era current, historical;
-        if (!load(admitted.checkpoint_xid, current) || !load(historical_xid, historical))
-            return fail(budget->Failed() ? "SoftwareKeybagEraResourceLimit" : "SoftwareKeybagEraCanonicalProfileMismatch");
-        if (current.volume.xid != admitted.volume_xid || current.checkpoint.superblock_bytes != admitted_checkpoint.superblock_bytes ||
-            !Equal(current.vek_der, historical.vek_der) || current.vek.key_bytes != historical.vek.key_bytes ||
-            !Equal(current.vek.key_uuid, historical.vek.key_uuid) ||
-            !Equal(current.kek.info, historical.kek.info) || !Equal(current.kek.key_uuid, historical.kek.key_uuid) ||
-            current.kek.iterations != historical.kek.iterations ||
-            !Equal(Bytes(current.apsb).subspan(0x60, 0x18), Bytes(historical.apsb).subspan(0x60, 0x18)))
-            return fail("SoftwareKeybagEraWrappedKeyOrCryptoStateChanged");
-        if (!bound() || budget->Failed()) return fail("SoftwareKeybagEraSourceOrBudgetChanged");
-        if (!budget->Materialize(1, sizeof(SoftwareKeybagEraAuthority))) return fail("SoftwareKeybagEraResourceLimit");
-        auto proof = std::unique_ptr<SoftwareKeybagEraAuthority>(new SoftwareKeybagEraAuthority);
-        proof->selection_ = historical.selection; proof->checkpoint_ = std::move(historical.checkpoint);
-        proof->volume_ = historical.volume;
-        proof->container_block_ = historical.container_block; proof->volume_block_ = historical.volume_block;
-        proof->current_container_block_ = current.container_block; proof->current_volume_block_ = current.volume_block;
-        return proof;
-    } catch (const std::bad_alloc&) { return fail("SoftwareKeybagEraResourceLimit"); }
-      catch (...) { return fail("SoftwareKeybagEraReadFailure"); }
-}
-
-#include "SoftwareKeybagSnapshotEra.inc"
 
 bool SoftwareKeybagRewrap::RelocateBags(std::uint64_t new_container, std::uint64_t new_volume,
     std::uint64_t xid, std::vector<std::byte>& container_out,
@@ -981,106 +859,4 @@ bool SoftwareKeybagRewrap::RelocateBags(std::uint64_t new_container, std::uint64
     return true;
 }
 
-#include "SoftwarePristineKeybagConstruction.inc"
-
-bool SoftwareVolumeTransition::InitializeRetainedKeybags(const RandomAccessSource& source,
-    const PasswordUnlockRequest& selected, std::uint64_t new_container, std::uint64_t new_volume,
-    std::uint64_t xid, const SecureBytes& password, PasswordUnlockBudget& budget,
-    SecureBytes& volume_key, std::vector<std::byte>& container_out,
-    std::vector<std::byte>& volume_out, std::string& error)
-{
-    volume_key.Clear(); container_out.clear(); volume_out.clear();
-    const auto fail = [&](const char* reason) { error = reason; return false; };
-    if (!source.ReadBudget() || !password.IsLocked() || !PasswordValid(password.Bytes()) || !password.Size() ||
-        !xid || xid <= selected.checkpoint_xid || !new_container || !new_volume || new_container == new_volume ||
-        new_container >= source.SizeBytes() / 4096 || new_volume >= source.SizeBytes() / 4096 || !budget.Begin())
-        return fail("SoftwareTransitionKeyInitializationScopeInvalid");
-    try {
-        UnlockError status{}; std::uint64_t old_container = 0, old_volume = 0;
-        auto metadata = InspectPasswordKeybagMetadataAtCheckpoint(source, selected.volume_oid, selected.length,
-            selected.checkpoint_xid, status, old_container, old_volume);
-        if (!metadata || metadata->selection.container_uuid != selected.container_uuid ||
-            metadata->selection.volume_uuid != selected.volume_uuid || metadata->selection.container_bag.oid != selected.container_bag.oid ||
-            metadata->selection.container_bag.xid != selected.container_bag.xid || metadata->selection.volume_bag.oid != selected.volume_bag.oid ||
-            metadata->selection.volume_bag.xid != selected.volume_bag.xid || metadata->users != std::vector<KeybagUuid>{selected.user_uuid})
-            return fail("SoftwareTransitionRetainedBagTemplateChanged");
-        WipedVector raw;
-        if (!source.Read(old_container * 4096, 4096, raw.bytes) || raw.bytes.size() != 4096)
-            return fail("SoftwareTransitionRetainedBagReadFailed");
-        auto container = DecryptApfsUuidKeybagBlock(selected.container_uuid, old_container, raw.bytes);
-        if (!source.Read(old_volume * 4096, 4096, raw.bytes) || raw.bytes.size() != 4096)
-            return fail("SoftwareTransitionRetainedBagReadFailed");
-        auto users = DecryptApfsUuidKeybagBlock(selected.volume_uuid, old_volume, raw.bytes);
-        if (!container || !users || !ObjectMatches(container.bytes.Bytes(), selected.container_bag, 0x6B657973, selected.checkpoint_xid, true) ||
-            !ObjectMatches(users.bytes.Bytes(), selected.volume_bag, 0x72656373, selected.checkpoint_xid, true))
-            return fail("SoftwareTransitionRetainedBagObjectInvalid");
-        Locker container_locker, user_locker;
-        if (ParseLocker(container.bytes.Bytes(), KeybagKind::Container, selected.length, container_locker, *source.ReadBudget()) != UnlockError::None ||
-            ParseLocker(users.bytes.Bytes(), KeybagKind::Volume, selected.length, user_locker, *source.ReadBudget()) != UnlockError::None ||
-            container_locker.count != 2 || user_locker.count != 1)
-            return fail("SoftwareTransitionRetainedBagProfileUnsupported");
-        const auto* reference = Find(container_locker, selected.volume_uuid, 3);
-        const auto* vek_entry = Find(container_locker, selected.volume_uuid, 2);
-        const auto* kek_entry = Find(user_locker, selected.user_uuid, 3);
-        if (!reference || !vek_entry || !kek_entry || Le(reference->payload.first(8)) != old_volume || Le(reference->payload.last(8)) != 1)
-            return fail("SoftwareTransitionRetainedBagSelectionInvalid");
-        Record vek, kek;
-        if (ParseRecord(vek_entry->payload, false, vek) != UnlockError::None || ParseRecord(kek_entry->payload, true, kek) != UnlockError::None ||
-            vek.key_bytes != 32 || kek.key_bytes != 32 || Le(vek.info.first(4)) != 0 || Le(kek.info.first(4)) != 0)
-            return fail("SoftwareTransitionFreshKeyProfileUnsupported");
-        auto new_vek = SecureBytes::Allocate(32), new_kek = SecureBytes::Allocate(32);
-        const auto random = [](std::span<std::byte> bytes) {
-            return Cng([&] { return BCryptGenRandom(nullptr, Out(bytes), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG); }) >= 0;
-        };
-        if (!new_vek || !new_kek || !random(new_vek.bytes.Bytes()) || !random(new_kek.bytes.Bytes()) ||
-            Equal(new_vek.bytes.Bytes().first(16), new_vek.bytes.Bytes().last(16)))
-            return fail("SoftwareTransitionFreshLockedKeyGenerationFailed");
-        const auto field = [](SecureBytes& object, Bytes old) {
-            return object.Bytes().subspan(static_cast<std::size_t>(old.data() - object.Bytes().data()), old.size());
-        };
-        if (!random(field(container.bytes, vek.key_uuid)) || !random(field(users.bytes, kek.key_uuid)) ||
-            !random(field(container.bytes, vek.checksum_salt)) || !random(field(users.bytes, kek.checksum_salt)) ||
-            !random(field(users.bytes, kek.salt)) || !budget.Charge(kek.iterations))
-            return fail("SoftwareTransitionFreshRecordGenerationFailed");
-        auto derived = crypto::Pbkdf2HmacSha256(password.Bytes(), kek.salt, kek.iterations, 32);
-        if (!derived) return fail("SoftwareTransitionFreshPasswordDerivationFailed");
-        auto wrapped_kek = WrapKek(derived.bytes.Bytes(), new_kek.bytes.Bytes());
-        auto wrapped_vek = WrapKek(new_kek.bytes.Bytes(), new_vek.bytes.Bytes());
-        derived.bytes.Clear(); new_kek.bytes.Clear();
-        if (!wrapped_kek || !wrapped_vek) return fail("SoftwareTransitionFreshKeyWrapFailed");
-        std::copy(wrapped_kek.bytes.Bytes().begin(), wrapped_kek.bytes.Bytes().end(), field(users.bytes, kek.wrapped).begin());
-        std::copy(wrapped_vek.bytes.Bytes().begin(), wrapped_vek.bytes.Bytes().end(), field(container.bytes, vek.wrapped).begin());
-        const auto authenticate = [&](SecureBytes& object, const Record& record) {
-            std::array<std::byte, 14> cookie_salt{std::byte{1}, std::byte{0x16}, std::byte{0x20}, std::byte{0x17}, std::byte{0x15}, std::byte{5}};
-            std::copy(record.checksum_salt.begin(), record.checksum_salt.end(), cookie_salt.begin() + 6);
-            auto key = Digest(cookie_salt);
-            if (!key) return false;
-            auto checksum = Digest(record.authenticated, key.bytes.Bytes());
-            if (!checksum) return false;
-            std::copy(checksum.bytes.Bytes().begin(), checksum.bytes.Bytes().end(), field(object, record.checksum).begin());
-            return true;
-        };
-        if (!authenticate(container.bytes, vek) || !authenticate(users.bytes, kek))
-            return fail("SoftwareTransitionFreshRecordChecksumFailed");
-        auto verified = DecodeRecords(vek_entry->payload, kek_entry->payload, password.Bytes(), budget);
-        if (!verified || !Equal(verified.xts_key.Bytes(), new_vek.bytes.Bytes()))
-            return fail("SoftwareTransitionFreshKeyRoundTripFailed");
-        const auto put = [](std::span<std::byte> bytes, std::size_t at, std::uint64_t value) {
-            for (unsigned i = 0; i < 8; ++i) bytes[at + i] = static_cast<std::byte>(value >> (8 * i));
-        };
-        put(container.bytes.Bytes(), static_cast<std::size_t>(reference->payload.data() - container.bytes.Bytes().data()), new_volume);
-        for (auto* object : {&container.bytes, &users.bytes}) {
-            put(object->Bytes(), 16, xid);
-            const auto checksum = Fletcher64(object->Bytes().data() + 8, object->Size() - 8);
-            if (!checksum) return fail("SoftwareTransitionFreshBagChecksumFailed");
-            put(object->Bytes(), 0, *checksum);
-        }
-        auto encrypted_container = EncryptApfsUuidKeybagBlock(selected.container_uuid, new_container, container.bytes.Bytes());
-        auto encrypted_volume = EncryptApfsUuidKeybagBlock(selected.volume_uuid, new_volume, users.bytes.Bytes());
-        if (!encrypted_container || !encrypted_volume) return fail("SoftwareTransitionFreshBagEncryptionFailed");
-        container_out.assign(encrypted_container.bytes.Bytes().begin(), encrypted_container.bytes.Bytes().end());
-        volume_out.assign(encrypted_volume.bytes.Bytes().begin(), encrypted_volume.bytes.Bytes().end());
-        volume_key = std::move(new_vek.bytes); return true;
-    } catch (...) { return fail("SoftwareTransitionFreshBagResourceFailure"); }
-}
 } // namespace apfsaccess::catalog

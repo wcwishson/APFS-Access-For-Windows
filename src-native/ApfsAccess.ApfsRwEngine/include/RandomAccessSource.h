@@ -87,6 +87,9 @@ private:
     RefusedReservation refused_;
 };
 
+struct AppleSpacemanChunkView;
+using KnownSpaceChunks = std::shared_ptr<const std::vector<AppleSpacemanChunkView>>;
+
 class RandomAccessSource
 {
 public:
@@ -97,6 +100,10 @@ public:
     // Views forward this exact object. A source advertising a budget must
     // reserve each read before allocating or dispatching it to its backing IO.
     [[nodiscard]] virtual std::shared_ptr<ApfsReadBudget> ReadBudget() const { return {}; }
+
+    // The space map of the last loaded checkpoint, if the owner of this source keeps it. A chunk
+    // whose table entry is unchanged has unchanged bits: they are not read again.
+    [[nodiscard]] virtual KnownSpaceChunks KnownChunks() const { return {}; }
 
     // Reads exactly `size` bytes at `offset`. Returns false (leaving
     // `out_bytes` empty) on any short read, overflow, or I/O failure.
@@ -116,6 +123,7 @@ public:
         : inner_(inner), budget_(budget ? std::move(budget) : inner.ReadBudget()) {}
     std::uint64_t SizeBytes() const override { return inner_.SizeBytes(); }
     std::shared_ptr<ApfsReadBudget> ReadBudget() const override { return budget_; }
+    KnownSpaceChunks KnownChunks() const override { return inner_.KnownChunks(); }
     bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override
     {
         out.clear();
@@ -182,7 +190,7 @@ class FileRandomAccessSource final : public RandomAccessSource
         , size_bytes_(0)
         , open_(false)
     {
-        std::ifstream probe(std::filesystem::u8path(path_), std::ios::in | std::ios::binary | std::ios::ate);
+        std::ifstream probe(std::filesystem::path(std::u8string(path_.begin(), path_.end())), std::ios::in | std::ios::binary | std::ios::ate);
         if (!probe.is_open())
         {
             return;
@@ -224,7 +232,7 @@ class FileRandomAccessSource final : public RandomAccessSource
         {
             return false;
         }
-        std::ifstream stream(std::filesystem::u8path(path_), std::ios::in | std::ios::binary);
+        std::ifstream stream(std::filesystem::path(std::u8string(path_.begin(), path_.end())), std::ios::in | std::ios::binary);
         if (!stream.is_open())
         {
             return false;
@@ -267,7 +275,7 @@ public:
         , size_bytes_(0)
         , open_(false)
     {
-        const auto native_path = std::filesystem::u8path(path_);
+        const auto native_path = std::filesystem::path(std::u8string(path_.begin(), path_.end()));
         stream_.open(native_path, std::ios::in | std::ios::binary);
         if (!stream_.is_open())
         {
@@ -345,7 +353,7 @@ public:
             return false;
         }
         std::error_code code;
-        const auto native_path = std::filesystem::u8path(path_);
+        const auto native_path = std::filesystem::path(std::u8string(path_.begin(), path_.end()));
         const auto current_size = std::filesystem::file_size(native_path, code);
         const auto current_time = std::filesystem::last_write_time(native_path, code);
         if (code)
@@ -379,6 +387,7 @@ public:
     {
         return inner_ ? inner_->ReadBudget() : nullptr;
     }
+    KnownSpaceChunks KnownChunks() const override { return inner_ && !base_offset_ ? inner_->KnownChunks() : nullptr; }
     OffsetRandomAccessSource(
         const RandomAccessSource* inner, std::uint64_t base_offset, std::uint64_t view_size)
         : inner_(inner)

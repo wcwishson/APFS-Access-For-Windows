@@ -82,6 +82,46 @@ snapshot-runtime-run-*/
 scripts/*_selftest.*
 scripts/build_observer_child.ps1
 
-# Python cache files
+# Rust build output
+rust/target/
+
+# CLI golden cases whose names match runtime-evidence patterns above
+!rust/golden/cli/live-snapshot-*/
 __pycache__/
 *.pyc
+
+# Secrets and personal configuration
+.env
+.env.*
+*.pem
+*.pfx
+*.p12
+*.key
+id_rsa*
+id_ed25519*
+
+# AI assistant and planning files
+.claude/
+.codex/
+/AGENTS.md
+/CLAUDE.md
+*MASTER-PLAN*
+*EXECUTION-LOG*
+/HELPERS.md
+
+# Other temporary and generated files
+temp/
+.cache/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.orig
+*.swp
+*-win-x64-click-run.zip
+APFSAccess-*-sha256.txt
+APFS.Access.exe
+node_modules/
+.venv/
+.pytest_cache/

@@ -121,8 +121,8 @@ bool TestBasicInfoNoopCleanup626(std::string_view scenario)
                 wal == ReadFileBytes(c.session_root / "accepted.wal"),
                 "626: queued time belongs to reader inode and leaves original image/WAL unchanged")) return false;
     }
-    else if (!Require(info.ChangeTime > before->change_time_utc && publications > publications_before_cleanup &&
-            c.deferred_access_times.empty(), "626: control cleanup retains synchronous ctime semantics")) return false;
+    else if (!Require(info.ChangeTime > before->change_time_utc && c.deferred_access_times.empty(),
+            "626: the change time moves at once; the drive gets it with the next save")) return false;
     const auto expected_ctime = info.ChangeTime;
     const auto expected_atime = info.LastAccessTime;
     if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "626: ordinary durability boundary succeeds")) return false;
@@ -134,7 +134,16 @@ bool TestBasicInfoNoopCleanup626(std::string_view scenario)
     if (scenario == "delete")
     {
         CB_Close(&fs, handle); handle = nullptr;
-        return Require(!c.metadata_store->LookupCommittedInodeByPath(path), "626: requested unlink survives cleanup");
+        // 2.0 defers a single-file delete: cleanup accepts it into the WAL
+        // (durable, replayed after a crash) and the next grouped checkpoint
+        // publishes it. The flush above ran while the deleted file was still
+        // open, so cross one more durability boundary before reading the image.
+        if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS,
+                "626: post-close durability boundary succeeds")) return false;
+        apfsaccess::rw::MetadataStore fresh_delete(owned.fixture.volume);
+        return Require(!c.metadata_store->LookupCommittedInodeByPath(path) &&
+            fresh_delete.PrepareNativeWritePath() && !fresh_delete.LookupCommittedInodeByPath(path),
+            "626: requested unlink survives cleanup");
     }
     apfsaccess::rw::MetadataStore fresh(owned.fixture.volume);
     if (!fresh.PrepareNativeWritePath()) return false;

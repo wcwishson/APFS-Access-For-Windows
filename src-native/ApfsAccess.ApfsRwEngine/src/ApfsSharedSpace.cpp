@@ -43,6 +43,8 @@ bool TryProjectAppleSharedSpace(const AppleCheckpointView& checkpoint,
         !amount(device.free_count, candidate.free) ||
         !amount(nx.block_count - device.free_count, candidate.used))
         return fail("SharedSpaceByteOverflow");
+    if (sm.free_queues.size() > 1)
+        candidate.returning_blocks = (std::min)(sm.free_queues[1].block_count, candidate.used.blocks);
 
     std::uint64_t unmet_reserves = 0;
     std::unordered_set<std::uint64_t> oids;

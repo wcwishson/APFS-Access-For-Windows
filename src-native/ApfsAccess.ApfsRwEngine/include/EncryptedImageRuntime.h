@@ -1,118 +1,91 @@
 #pragma once
-
-#include "ApfsEncryptedImageWriteSession.h"
+#include "ApfsEncryptedReadSession.h"
+#include "AppleCheckpointPublisher.h"
 #include <filesystem>
-#include <functional>
+#include <memory>
+#include <optional>
 
 namespace apfsaccess::catalog
 {
-// One runtime owns the exclusive image, original WAL, protected payload spool
-// and publication witness. Recovery and ordinary commits use the same gate.
+enum class EncryptedImagePhase { Locked, Ready, Writing, Failed, Closed };
+
+// One encrypted volume in an image file, for reading and changing. The file is held alone until
+// Close. Every change is one new checkpoint: it is written beside the old state and becomes
+// valid with the last block, so an interruption leaves the state before or after it.
 class EncryptedImageRuntime final
 {
+    struct Impl;
 public:
-    static constexpr std::size_t MaxWriteBytes = 65536;
+    static constexpr std::size_t MaxWriteBytes = 1u << 20;
     static constexpr std::size_t MaxEmbeddedXattrBytes = 3804;
+    struct Image
+    {
+        std::wstring path;
+        std::uint64_t offset = 0, bytes = 0, volume_oid = 0;
+        KeybagLength keybag_length = KeybagLength::IncludesHeader;
+    };
     struct Options
     {
-        ApfsEncryptedImageWriteSession::Image image;
+        Image image;
+        // Where version 1.0.7 kept its journal of this image; may be missing.
         std::filesystem::path recovery_directory;
-        std::uint64_t journal_bytes = 64ull << 20;
-        std::uint64_t payload_bytes = 64ull << 20;
     };
     struct Status
     {
-        EncryptedImageWriteStatus image;
-        std::uint64_t accepted = 0, durable = 0, cleaned = 0;
-        bool recovery_required = false, closed = false;
+        EncryptedImagePhase phase = EncryptedImagePhase::Locked;
+        std::uint64_t checkpoint_xid = 0, container_bytes = 0, free_bytes = 0, commits = 0;
+        bool free_space_valid = false;
     };
-    enum class DurableBoundary : std::uint8_t
-    {
-        OriginalSpoolBarrier, IntentFlushed, RecoveryBarrier, ControlRenamed,
-        CertificatePromoted, CandidateFlushed, OldRenamed, NewRenamed,
-        CompletionReceipt, RetirementReceipt, ReadyReceipt, PublicationReconciled
-    };
-    // Borrowed only during one synchronous Apply. Diagnostic stage strings do
-    // not construct these completed-barrier observations.
-    class DurableProgress final
+    // Keeps the bytes of an open file readable after its name is gone.
+    class ReadInode final
     {
     public:
-        DurableProgress(const DurableProgress&) = delete;
-        DurableProgress(DurableProgress&&) = delete;
-        DurableProgress& operator=(const DurableProgress&) = delete;
-        DurableProgress& operator=(DurableProgress&&) = delete;
-        const EncryptedImageRuntime* Owner() const noexcept { return owner_; }
-        std::uint64_t Invocation() const noexcept { return invocation_; }
-        std::uint64_t Ordinal() const noexcept { return ordinal_; }
-        std::uint8_t Slot() const noexcept { return slot_; }
-        DurableBoundary Boundary() const noexcept { return boundary_; }
+        ~ReadInode();
+        std::uint64_t Inode() const noexcept;
+        ReadInode(const ReadInode&) = delete;
+        ReadInode& operator=(const ReadInode&) = delete;
     private:
         friend class EncryptedImageRuntime;
-        DurableProgress(const EncryptedImageRuntime* owner, std::uint64_t invocation,
-            std::uint64_t ordinal, std::uint8_t slot, DurableBoundary boundary)
-            : owner_(owner), invocation_(invocation), ordinal_(ordinal), slot_(slot), boundary_(boundary) {}
-        const EncryptedImageRuntime* owner_;
-        std::uint64_t invocation_, ordinal_;
-        std::uint8_t slot_;
-        DurableBoundary boundary_;
+        friend struct Impl;
+        struct State;
+        explicit ReadInode(std::shared_ptr<State>);
+        const std::shared_ptr<State> state_;
     };
-    using ProgressHook = std::function<bool(const DurableProgress&)>;
 
     static std::unique_ptr<EncryptedImageRuntime> Open(const Options&, std::string& error);
     ~EncryptedImageRuntime();
     EncryptedImageRuntime(const EncryptedImageRuntime&) = delete;
     EncryptedImageRuntime& operator=(const EncryptedImageRuntime&) = delete;
 
-    bool Unlock(const crypto::SecureBytes&, PasswordUnlockBudget&, std::string& error);
-    // Complete private software-keybag maintenance under this runtime's image
-    // and protected journal gate. Success leaves the owner locked; callers must
-    // unlock again with the newly published canonical password before data I/O.
-    bool ChangePassword(const crypto::SecureBytes& old_password,
-        const crypto::SecureBytes& new_password, PasswordUnlockBudget&, std::string& error,
-        const rw::AppleCheckpointStageHook& hook = {});
-    bool Encrypt(const crypto::SecureBytes&, PasswordUnlockBudget&, std::string& error,
-        const rw::AppleCheckpointStageHook& hook = {});
-    bool Decrypt(const crypto::SecureBytes&, PasswordUnlockBudget&, std::string& error,
-        const rw::AppleCheckpointStageHook& hook = {});
-    bool RotateVolumeKey(const crypto::SecureBytes& old_password, const crypto::SecureBytes& new_password,
+    bool Unlock(const crypto::SecureBytes& password, PasswordUnlockBudget&, std::string& error);
+    // Plans a small change without writing it: tells whether this image can be changed at all.
+    bool CanChange(std::string& error);
+    // Leaves the image locked; unlock it again with the new password.
+    bool ChangePassword(const crypto::SecureBytes& old_password, const crypto::SecureBytes& new_password,
         PasswordUnlockBudget&, std::string& error, const rw::AppleCheckpointStageHook& hook = {});
-    // One Write is bounded by MaxWriteBytes; callers split larger I/O and report
-    // each completed prefix. Success includes APFS publication and cleanup.
-    // Failed preparation leaves the original WAL unaccepted.
+    // One change of at most MaxWriteBytes, on the disk when this returns true. If it returns
+    // false and the image is still Ready, nothing was written.
     bool Apply(const EncryptedMutationRequest&, std::uint64_t& result_inode,
         std::string& error, const rw::AppleCheckpointStageHook& hook = {});
-    bool Apply(const EncryptedMutationRequest&, std::uint64_t& result_inode,
-        std::string& error, const rw::AppleCheckpointStageHook&, const ProgressHook&);
-    // Each completed prefix is durable. On failure, completed_bytes excludes
-    // the failed transaction and lets a mounted caller report a short write.
+    // Any size, piece by piece; completed_bytes counts what is on the disk.
     bool Write(std::uint64_t inode, std::uint64_t offset, std::span<const std::byte>,
-        std::size_t& completed_bytes, std::string& error,
-        const rw::AppleCheckpointStageHook& hook = {});
-    bool Write(std::uint64_t inode, std::uint64_t offset, std::span<const std::byte>,
-        std::size_t& completed_bytes, std::string& error,
-        const rw::AppleCheckpointStageHook&, const ProgressHook&);
-    bool Recover(std::string& error, const rw::AppleCheckpointStageHook& hook = {});
+        std::size_t& completed_bytes, std::string& error, const rw::AppleCheckpointStageHook& hook = {});
+    // Views end with the next change.
     std::shared_ptr<ApfsEncryptedReadSession> OpenReadView(EncryptedReadError& error);
-    using ReadInode = ApfsEncryptedImageWriteSession::ReadInode;
-    std::shared_ptr<ReadInode> RetainReadInode(std::uint64_t inode, std::string& error);
     std::shared_ptr<ApfsEncryptedReadSession> OpenReadView(const ReadInode&, EncryptedReadError& error);
+    std::shared_ptr<ReadInode> RetainReadInode(std::uint64_t inode, std::string& error);
     Status CachedStatus() const noexcept;
-    bool CachedPersistenceStateValid() const noexcept;
     const std::string& SourceIdentity() const noexcept;
     const std::string& ContainerUuid() const noexcept;
     const std::string& VolumeUuid() const noexcept;
     std::uint64_t VolumeObjectId() const noexcept;
     std::optional<PasswordUnlockRequest> UnlockedSelection() const;
-    // Public selectors only, observed on the held image at an authenticated clean boundary.
-    bool ObserveKeyManagementEndpoint(ImageKeyManagementEndpoint&, std::string& error);
-    // Sticky signal for the out-of-provider watchdog. Does not wait for the
-    // serialized commit gate; Close subsequently drains and releases ownership.
+    // Stops reads and writes from any thread without waiting for them.
     void Cancel() noexcept;
     void Lock() noexcept;
     void Close() noexcept;
 
 private:
-    struct Impl;
     explicit EncryptedImageRuntime(std::unique_ptr<Impl>);
     std::unique_ptr<Impl> impl_;
 };

@@ -93,7 +93,6 @@ MetadataStore::VolumeContext Expected(const Image& image, const AppleCheckpointV
     expected.volume_object_id = checkpoint.volumes.front().superblock.object_id;
     expected.container_uuid_hex = checkpoint.container.superblock.uuid_hex;
     expected.volume_uuid_hex = checkpoint.volumes.front().superblock.uuid_hex;
-    expected.allow_legacy_scaffold_for_fixtures = false;
     expected.integrity_check_on_mount = false;
     return expected;
 }
@@ -101,7 +100,7 @@ MetadataStore::VolumeContext Expected(const Image& image, const AppleCheckpointV
 bool Empty(const NativeApfsVolumeProjection& projection)
 {
     return projection.checkpoint_xid == 0 && projection.volume_object_id == 0 &&
-        projection.inodes.empty() && projection.btree_records.empty() &&
+        projection.inodes.empty() &&
         projection.attribute_stream_extents.empty();
 }
 
@@ -135,7 +134,7 @@ bool TestReadsAndInvocation()
     ok &= Check(NativeApfsReader::TryLoadVolumeProjection(*image.device, expected.volume_object_id,
         ordinary, native_error, checkpoint->container.superblock.xid) &&
         ordinary.checkpoint_xid == projection.checkpoint_xid && ordinary.root_tree_block == projection.root_tree_block &&
-        ordinary.inodes.size() == projection.inodes.size() && ordinary.btree_records.size() == projection.btree_records.size(),
+        ordinary.inodes == projection.inodes && ordinary.directory_links == projection.directory_links,
         "public exact-XID projection remains identical");
     CountingSource metadata_source(*image.device);
     MetadataStore metadata(expected, image.device);

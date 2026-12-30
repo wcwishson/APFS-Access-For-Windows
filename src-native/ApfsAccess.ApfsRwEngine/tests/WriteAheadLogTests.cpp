@@ -1237,9 +1237,8 @@ bool TestLongPathWalDurabilityAndBinding(const std::filesystem::path& root)
     }
     {
         Wal reopened({path, kVolume, 0});
-        std::string error;
-        if (!Require(reopened.AcquireExistingRepairLease(error) && ReadLongPathBytes(path) == first,
-                "long WAL existing-only repair fence opens without changing bytes") ||
+        if (!Require(reopened.AcquireExclusiveWriterLease() && ReadLongPathBytes(path) == first,
+                "long WAL writer lease opens without changing bytes") ||
             !Require(reopened.Compact(2), "long WAL compaction publishes derived files durably")) return false;
         const auto compacted = reopened.ReadAll();
         const auto intent = CompactionIntentPath(path);
@@ -1551,6 +1550,102 @@ bool TestTornTailRecovery(const std::filesystem::path& root)
            Require(reread.records.size() == 2, "recovered WAL should accept later appends");
 }
 
+bool TestPowerLossGapBeforeNewerRecords(const std::filesystem::path& root)
+{
+    using Wal = apfsaccess::rw::WriteAheadLog;
+    const auto path = root / "power-loss-gap.wal";
+    // Changes 1, 3, 5 ..., each closed by its accepted marker 2, 4, 6 ...
+    const auto journal = [&](std::uint64_t flushed_field, std::size_t& gap_start, std::size_t& gap_end)
+    {
+        std::vector<std::uint8_t> bytes;
+        for (std::uint64_t n = 1; n <= 4; ++n)
+        {
+            auto change = MakeRecord(2 * n - 1);
+            change.transaction_id = n;
+            change.path_utf8.assign(3000, 'p');
+            Wal::Record marker{};
+            marker.volume_identity = kVolume;
+            marker.transaction_id = n;
+            marker.sequence = 2 * n;
+            marker.operation = Wal::OperationKind::TransactionMarker;
+            marker.state = Wal::RecordState::Accepted;
+            marker.flags = 0x8;
+            marker.logical_length = 1;
+            marker.logical_offset = n < 3 ? 1 : flushed_field;
+            if (n == 3) gap_start = bytes.size();
+            for (const auto& record : {change, marker})
+            {
+                const auto encoded = Wal::EncodeForTest(record);
+                bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+            }
+            if (n == 3) gap_end = bytes.size();
+        }
+        return bytes;
+    };
+    const auto read = [&](std::uint64_t flushed_field, std::size_t from, std::size_t length, std::uint8_t fill)
+    {
+        std::size_t start = 0, end = 0;
+        auto bytes = journal(flushed_field, start, end);
+        const auto first = bytes.begin() + static_cast<std::ptrdiff_t>(start + from);
+        std::fill(first, first + static_cast<std::ptrdiff_t>((std::min)(length, end - start - from)), fill);
+        return WriteBytes(path, bytes, std::ios::trunc) ? Wal::ReadAll(path, kVolume) : Wal::ReadResult{};
+    };
+    for (const std::size_t from : {std::size_t{0}, std::size_t{8}, std::size_t{600}})
+    {
+        for (const std::uint8_t fill : {std::uint8_t{0}, std::uint8_t{0xA7}})
+        {
+            const auto lost = read(5, from, 1024, fill); // flushed through 4, gap in 5
+            if (!Require(lost.status == Wal::ReadStatus::Ok && lost.recovered_torn_tail && lost.records.size() == 4,
+                    "a gap after the last flush ends the journal there")) return false;
+            const auto damaged = read(6, from, 1024, fill); // flushed through 5
+            if (!Require(damaged.status != Wal::ReadStatus::Ok, "a gap in flushed records is damage")) return false;
+            const auto unknown = read(0, from, 1024, fill); // written by an older version
+            if (!Require(unknown.status != Wal::ReadStatus::Ok, "a gap nothing explains is damage")) return false;
+        }
+    }
+    // The leased reader cuts the file there and goes on.
+    (void)read(5, 600, 1024, 0);
+    Wal wal({ path, kVolume, 0 });
+    return Require(wal.ReadAllWithExclusiveWriterLease().recovered_torn_tail, "the leased reader cuts at the gap") &&
+        Require(wal.Append(MakeRecord(5)), "the journal takes new records after the cut") &&
+        Require(wal.ReadAll().status == Wal::ReadStatus::Ok && wal.ReadAll().records.size() == 5, "nothing old is left behind the cut");
+}
+
+bool TestPowerLossTailOfZerosIsCutOff(const std::filesystem::path& root)
+{
+    using Wal = apfsaccess::rw::WriteAheadLog;
+    const auto path = root / "power-loss.wal";
+    const auto first = Wal::EncodeForTest(MakeRecord(1));
+    auto last = MakeRecord(2);
+    last.path_utf8.assign(400, 'p');
+    const auto second = Wal::EncodeForTest(last);
+    // The disk got the first `written` bytes of the second record; the file length got further.
+    for (const std::size_t written : {std::size_t{0}, std::size_t{5}, std::size_t{40}, second.size() / 2})
+    {
+        for (const std::size_t beyond : {std::size_t{0}, std::size_t{8192}})
+        {
+            auto bytes = first;
+            bytes.insert(bytes.end(), second.begin(), second.begin() + static_cast<std::ptrdiff_t>(written));
+            bytes.resize(first.size() + second.size() + beyond);
+            if (!WriteBytes(path, bytes, std::ios::trunc)) return false;
+            const auto read = Wal::ReadAll(path, kVolume);
+            if (!Require(read.status == Wal::ReadStatus::Ok && read.recovered_torn_tail && read.records.size() == 1,
+                    "zeros left by a power loss are a cut-off end")) return false;
+            // The same gap with a later record behind it is damage, never a cut-off end.
+            bytes.insert(bytes.end(), first.begin(), first.end());
+            if (!WriteBytes(path, bytes, std::ios::trunc)) return false;
+            if (!Require(Wal::ReadAll(path, kVolume).status != Wal::ReadStatus::Ok,
+                    "a gap before later records stays an error")) return false;
+        }
+    }
+    auto flipped = first;
+    flipped.insert(flipped.end(), second.begin(), second.end());
+    flipped[first.size() + second.size() / 2] ^= 0x5A;
+    return WriteBytes(path, flipped, std::ios::trunc) &&
+        Require(Wal::ReadAll(path, kVolume).status == Wal::ReadStatus::ChecksumMismatch,
+            "a damaged complete last record stays an error");
+}
+
 bool TestExclusiveLeaseReadRepairsTornTail(const std::filesystem::path& root)
 {
     const auto path = root / "exclusive-lease-torn-tail.wal";
@@ -1808,7 +1903,7 @@ bool TestReadOnlyAppendObservationRetainsCompletedCompaction(const std::filesyst
     if (!Require(generation != 0 && original.size() == 1 && !original.front().second.empty() &&
             !std::filesystem::exists(CompactionIntentPath(path)),
             "no-receipt control has the original WAL and nonzero owner generation") ||
-        !Require(owner.ValidatedAppendLeaseGeneration(true) == generation && capture() == original,
+        !Require(owner.ValidatedAppendLeaseGeneration() == generation && capture() == original,
             "read-only observation accepts a valid owner without creating a receipt")) return false;
 
     if (!Require(owner.CompactWithResult(2, generation) == Wal::CompactionResult::Succeeded,
@@ -1836,13 +1931,13 @@ bool TestReadOnlyAppendObservationRetainsCompletedCompaction(const std::filesyst
 
     for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (!Require(owner.ValidatedAppendLeaseGeneration(true) == generation,
+        if (!Require(owner.ValidatedAppendLeaseGeneration() == generation,
                 "bounded observation authenticates the original completed receipt and live append owner") ||
             !Require(capture() == before,
                 "bounded observation preserves all WAL and sidecar names and bytes") ||
             !Require(owner.HasExclusiveWriterLease() && owner.ExclusiveWriterLeaseGeneration() == generation &&
                 owner.ValidatedAppendLeaseGeneration() == generation &&
-                owner.ValidatedAppendLeaseGeneration(true) == generation && capture() == before,
+                owner.ValidatedAppendLeaseGeneration() == generation && capture() == before,
                 "bounded and default observation retain the same original append owner")) return false;
     }
     auto receipt_bytes = ReadLongPathBytes(receipt);
@@ -1850,15 +1945,15 @@ bool TestReadOnlyAppendObservationRetainsCompletedCompaction(const std::filesyst
     corrupt.back() ^= 1;
     if (!Require(WriteBytes(receipt, corrupt, std::ios::trunc), "inject real corrupt completion receipt")) return false;
     const auto corrupt_files = capture();
-    if (!Require(owner.ValidatedAppendLeaseGeneration(true) == 0 && capture() == corrupt_files,
+    if (!Require(owner.ValidatedAppendLeaseGeneration() == 0 && capture() == corrupt_files,
         "corrupt completed evidence refuses without changing any WAL or sidecar bytes")) return false;
     std::vector<std::uint8_t> oversized((1u << 20) + 1, 0);
     if (!Require(WriteBytes(receipt, oversized, std::ios::trunc), "inject oversized completion evidence")) return false;
     const auto oversized_files = capture();
-    if (!Require(owner.ValidatedAppendLeaseGeneration(true) == 0 && capture() == oversized_files,
+    if (!Require(owner.ValidatedAppendLeaseGeneration() == 0 && capture() == oversized_files,
         "bounded receipt budget refuses before proportional allocation and preserves evidence")) return false;
     if (!Require(WriteBytes(receipt, receipt_bytes, std::ios::trunc) &&
-        owner.ValidatedAppendLeaseGeneration(true) == generation && capture() == before,
+        owner.ValidatedAppendLeaseGeneration() == generation && capture() == before,
         "restored original completed receipt authenticates without cleanup or reopening")) return false;
     const auto after = owner.SnapshotCounters();
     return Require(after.append_handle_open_count == counters.append_handle_open_count &&
@@ -1866,725 +1961,26 @@ bool TestReadOnlyAppendObservationRetainsCompletedCompaction(const std::filesyst
         "observations neither reopen nor flush the retained append handle");
 }
 
-struct StartupEvidenceFile
-{
-    std::filesystem::path name;
-    std::vector<std::uint8_t> bytes;
-    DWORD volume_serial = 0;
-    std::uint64_t file_id = 0;
-    bool operator==(const StartupEvidenceFile&) const = default;
-};
-
-bool CaptureStartupEvidence(
-    const std::filesystem::path& directory,
-    std::vector<StartupEvidenceFile>& files)
-{
-    files.clear();
-    std::error_code ec;
-    std::filesystem::directory_iterator entry(directory, ec), end;
-    if (!Require(!ec, "startup namespace enumeration opens successfully")) return false;
-    for (; entry != end; entry.increment(ec))
-    {
-        if (!Require(!ec, "startup namespace enumeration advances successfully")) return false;
-        auto handle = CreateFileW(entry->path().wstring().c_str(), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (!Require(handle != INVALID_HANDLE_VALUE, "every startup evidence file can be read")) return false;
-        BY_HANDLE_FILE_INFORMATION info{};
-        LARGE_INTEGER size{};
-        bool ok = GetFileInformationByHandle(handle, &info) && GetFileSizeEx(handle, &size) &&
-            !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-            size.QuadPart >= 0 && size.QuadPart <= (2ll << 20);
-        StartupEvidenceFile file{};
-        if (ok)
-        {
-            file.name = entry->path().filename();
-            file.volume_serial = info.dwVolumeSerialNumber;
-            file.file_id = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
-            file.bytes.resize(static_cast<std::size_t>(size.QuadPart));
-            std::size_t offset = 0;
-            while (ok && offset < file.bytes.size())
-            {
-                DWORD read = 0;
-                ok = ReadFile(handle, file.bytes.data() + offset,
-                    static_cast<DWORD>(file.bytes.size() - offset), &read, nullptr) && read != 0;
-                offset += read;
-            }
-        }
-        const bool closed = CloseHandle(handle) != FALSE;
-        if (!Require(ok && closed, "snapshot captures complete bytes and original file identity")) return false;
-        files.push_back(std::move(file));
-    }
-    if (!Require(!ec, "startup namespace enumeration completes successfully")) return false;
-    std::sort(files.begin(), files.end(), [](const auto& left, const auto& right)
-    {
-        return left.name < right.name;
-    });
-    return true;
-}
-
-bool SameStartupWatermarks(
-    const apfsaccess::rw::TransactionManager::DurabilityWatermarks& left,
-    const apfsaccess::rw::TransactionManager::DurabilityWatermarks& right)
-{
-    return left.accepted_sequence == right.accepted_sequence &&
-        left.apfs_durable_sequence == right.apfs_durable_sequence &&
-        left.cleanup_sequence == right.cleanup_sequence;
-}
-
-bool AppendStartupTransaction(apfsaccess::rw::TransactionManager& owner)
-{
-    apfsaccess::rw::TransactionManager::MutationIntent mutation{};
-    mutation.kind = apfsaccess::rw::TransactionManager::MutationKind::SetBasicInfo;
-    mutation.path = L"\\startup.txt";
-    mutation.timestamp_utc = 123456789;
-    return Require(owner.Begin() && owner.RecordMutation(mutation) && owner.Accept(),
-        "admitted owner appends a complete transaction through the production API");
-}
-
-bool SeedStartupJournal(
-    const std::filesystem::path& path,
-    const std::wstring& identity,
-    apfsaccess::rw::TransactionManager::DurabilityWatermarks& watermarks)
-{
-    apfsaccess::rw::TransactionManager producer(L"DeferredContent");
-    producer.SetVolumeIdentity(identity);
-    producer.SetJournalPath(path.wstring());
-    if (!AppendStartupTransaction(producer)) return false;
-    const auto accepted = producer.Watermarks().accepted_sequence;
-    if (!Require(accepted != 0 && producer.MarkApfsDurableThrough(accepted) &&
-            producer.MarkCleanedThrough(accepted),
-            "production fixture records acceptance, durability and cleanup watermarks")) return false;
-    watermarks = producer.Watermarks();
-    return true;
-}
-
-bool StartupAppendHandleFencesFile(const std::filesystem::path& path)
-{
-    for (const auto access : {DWORD{GENERIC_WRITE}, DWORD{DELETE}})
-    {
-        auto handle = CreateFileW(path.wstring().c_str(), access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        const auto error = GetLastError();
-        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-        if (!Require(handle == INVALID_HANDLE_VALUE && error == ERROR_SHARING_VIOLATION,
-                "startup owner retains the original canonical append handle against write and delete")) return false;
-    }
-    return true;
-}
-
-bool StartupRefusalPreservesEvidence(const std::filesystem::path& path)
+bool TestACleanEndLeavesOneFileThatCanBeMoved(const std::filesystem::path& root)
 {
     using Wal = apfsaccess::rw::WriteAheadLog;
-    using Tx = apfsaccess::rw::TransactionManager;
-    std::vector<StartupEvidenceFile> before, after;
-    if (!CaptureStartupEvidence(path.parent_path(), before)) return false;
+    const auto here = root / "clean-end", there = root / "clean-end-moved";
+    std::filesystem::create_directories(here);
+    std::filesystem::create_directories(there);
+    const auto path = here / "write-ahead.wal";
     {
-        Wal reader({path, kVolume, 0});
-        for (int attempt = 0; attempt < 2; ++attempt)
-        {
-            if (!Require(reader.ReadStartupEvidence({64ull << 20, 1000000}, 256ull << 20).status !=
-                    Wal::ReadStatus::Ok &&
-                    reader.ReadAllWithExclusiveWriterLease().status != Wal::ReadStatus::Ok,
-                    "startup primitive and subsequent strict reads refuse unsafe original evidence") ||
-                !CaptureStartupEvidence(path.parent_path(), after) ||
-                !Require(after == before, "refused WAL reads preserve every name, byte and file identity")) return false;
-        }
+        Wal wal({path, kVolume, 0});
+        if (!Require(wal.RemoveCompactionLeftovers() && wal.Append(MakeRecord(1), false) && wal.Append(MakeRecord(2)) && wal.Compact(2) &&
+                HasCompletedCompactionProof(path), "clean end: a journal that was shortened") ||
+            !Require(wal.RemoveCompactionLeftovers() && wal.RemoveCompactionLeftovers() && wal.Append(MakeRecord(3)), "clean end: helper files go, writing goes on")) return false;
     }
-    {
-        Tx owner(L"DeferredContent");
-        const auto watermarks = owner.Watermarks();
-        const auto next_sequence = owner.NextMutationSequence();
-        std::string error;
-        for (int attempt = 0; attempt < 2; ++attempt)
-        {
-            if (!Require(!owner.OpenStartupJournal(path.wstring(), L"volume-A", error) && !error.empty(),
-                    "startup Open repeatedly refuses unsafe evidence") ||
-                !CaptureStartupEvidence(path.parent_path(), after) ||
-                !Require(after == before && SameStartupWatermarks(owner.Watermarks(), watermarks),
-                    "refused Open preserves the namespace, all bytes and all watermarks")) return false;
-            std::vector<Tx::AcceptedTransaction> transactions(1);
-            if (!Require(!owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) &&
-                    !error.empty() && transactions.empty() && !owner.RecoveryStateValid() && !owner.Begin(),
-                    "history load after startup refusal returns no partial work and Begin stays blocked") ||
-                !CaptureStartupEvidence(path.parent_path(), after) ||
-                !Require(after == before && SameStartupWatermarks(owner.Watermarks(), watermarks) &&
-                    owner.NextMutationSequence() == next_sequence && owner.CurrentTransactionId() == 0,
-                    "refused history loads and Begin leave bytes, watermarks and sequence allocation unchanged")) return false;
-        }
-    }
-    return CaptureStartupEvidence(path.parent_path(), after) &&
-        Require(after == before, "destroying refused owners also preserves the original evidence");
-}
-
-bool StartupRefusedOwnerRejectsLegacySuccessors(const std::filesystem::path& path)
-{
-    using Wal = apfsaccess::rw::WriteAheadLog;
-    using Tx = apfsaccess::rw::TransactionManager;
-    std::vector<StartupEvidenceFile> before, after;
-    if (!CaptureStartupEvidence(path.parent_path(), before)) return false;
-    {
-        Tx owner(L"DeferredContent");
-        const auto watermarks = owner.Watermarks();
-        const auto next_sequence = owner.NextMutationSequence();
-        std::string error;
-        if (!Require(!owner.OpenStartupJournal(path.wstring(), L"volume-A", error) && !error.empty() &&
-                !owner.RecoveryStateValid(), "transfer regression retains an actually refused startup owner")) return false;
-        const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-        const auto opens = owner.JournalAppendHandleOpenCount();
-        const auto flushes = owner.JournalAppendHandleFlushCount();
-        if (!Require(generation != 0 && opens == 1 && flushes == 0,
-                "refused owner retains the production writer lease and original canonical append handle")) return false;
-        const auto unchanged = [&]
-        {
-            return Require(owner.OwnsJournalForMaintenance(path.wstring(), L"volume-A") &&
-                    owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                    owner.JournalAppendHandleOpenCount() == opens && owner.JournalAppendHandleFlushCount() == flushes &&
-                    SameStartupWatermarks(owner.Watermarks(), watermarks) &&
-                    owner.NextMutationSequence() == next_sequence && !owner.RecoveryStateValid() && !owner.Begin(),
-                    "legacy successors retain the original refused owner, writer generation and blocked transaction state") &&
-                CaptureStartupEvidence(path.parent_path(), after) &&
-                Require(after == before, "legacy successor attempts preserve all original names, bytes and file IDs");
-        };
-        if (!unchanged()) return false;
-        const auto alias = path.parent_path() / "." / "OWNER.WAL";
-        for (const auto& candidate : {path, alias})
-        for (const auto& successor_identity : {std::wstring(L"volume-A"), std::wstring(L"volume-B")})
-        {
-            std::cout << "[INFO] Retained startup owner successor " <<
-                (candidate == path ? "same-path" : "lexical-alias") << std::endl;
-            {
-                Wal successor({candidate, std::string(successor_identity.begin(), successor_identity.end()), 0});
-                const auto read = successor.ReadAllWithExclusiveWriterLease();
-                if (!Require(read.status != Wal::ReadStatus::Ok && read.records.empty() &&
-                        !successor.HasExclusiveWriterLease() && successor.ExclusiveWriterLeaseGeneration() == 0 &&
-                        successor.SnapshotCounters().append_handle_open_count == 0,
-                        "legacy strict read cannot take a preserving owner's registered handles") ||
-                    !unchanged()) return false;
-            }
-            if (!unchanged()) return false;
-            for (bool identity_first : {true, false})
-            {
-                {
-                    Tx successor(L"DeferredContent");
-                    if (identity_first)
-                    {
-                        successor.SetVolumeIdentity(successor_identity);
-                        successor.SetJournalPath(candidate.wstring());
-                    }
-                    else
-                    {
-                        successor.SetJournalPath(candidate.wstring());
-                        successor.SetVolumeIdentity(successor_identity);
-                    }
-                    if (!Require(!successor.RecoveryStateValid() &&
-                            successor.ObservedJournalWriterLeaseGeneration() == 0 &&
-                            successor.JournalAppendHandleOpenCount() == 0 && !successor.Begin(),
-                            "ordinary transaction setters in either order cannot transfer preserving ownership") ||
-                        !unchanged()) return false;
-                    std::vector<Tx::AcceptedTransaction> transactions(1);
-                    if (!Require(!successor.LoadAcceptedTransactionsSinceCleanup(transactions, &error) &&
-                            !error.empty() && transactions.empty(),
-                            "legacy transaction successor cannot load accepted history after transfer refusal") ||
-                        !unchanged()) return false;
-                }
-                if (!unchanged()) return false;
-            }
-        }
-    }
-    return CaptureStartupEvidence(path.parent_path(), after) &&
-        Require(after == before, "successor and refused startup owner destruction preserve the original evidence");
-}
-
-bool TestStartupJournalEvidencePreservation(const std::filesystem::path& root)
-{
-    using Wal = apfsaccess::rw::WriteAheadLog;
-    using Tx = apfsaccess::rw::TransactionManager;
-    if (!Require(root.is_absolute() && (root.root_name() == L"D:" || root.root_name() == L"d:"),
-            "startup evidence tests require the existing runner to set TEMP and TMP on D:")) return false;
-    const auto directory = root / "startup-evidence";
-    std::filesystem::create_directories(directory);
-    std::vector<StartupEvidenceFile> before, after;
-    for (bool compact : {false, true})
-    {
-        const auto fixture = directory / (compact ? "completed-compaction" : "clean-nonempty");
-        std::filesystem::create_directories(fixture);
-        const auto path = fixture / "owner.wal";
-        Tx::DurabilityWatermarks expected{};
-        if (!SeedStartupJournal(path, L"volume-A", expected)) return false;
-        if (compact)
-        {
-            Wal producer({path, kVolume, 0});
-            if (!Require(producer.CompactWithResult(1) == Wal::CompactionResult::Succeeded &&
-                    HasCompletedCompactionProof(path),
-                    "completed fixture uses production compaction and its durable original receipt")) return false;
-        }
-        if (!CaptureStartupEvidence(fixture, before) ||
-            !Require(before.size() == (compact ? 3u : 1u) && !ReadLongPathBytes(path).empty(),
-                "positive fixture contains a nonempty WAL and only its expected compaction evidence")) return false;
-        const auto original_history = Wal::ReadAll(path, kVolume);
-        if (!Require(original_history.status == Wal::ReadStatus::Ok && !original_history.records.empty(),
-                "positive fixture has independently readable complete history")) return false;
-        std::uint64_t max_sequence = 0, max_transaction_id = 0;
-        for (const auto& record : original_history.records)
-        {
-            max_sequence = (std::max)(max_sequence, record.sequence);
-            max_transaction_id = (std::max)(max_transaction_id, record.transaction_id);
-        }
-        {
-            Tx owner(L"DeferredContent");
-            std::string error;
-            if (!Require(owner.OpenStartupJournal(path.wstring(), L"volume-A", error) && error.empty() &&
-                    owner.RecoveryStateValid() && SameStartupWatermarks(owner.Watermarks(), expected),
-                    "fresh startup owner admits healthy evidence and recovers every watermark") ||
-                !StartupAppendHandleFencesFile(path)) return false;
-            const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-            const auto opens = owner.JournalAppendHandleOpenCount();
-            const auto flushes = owner.JournalAppendHandleFlushCount();
-            const auto next_sequence = owner.NextMutationSequence();
-            if (!Require(generation != 0 && opens == 1 && flushes == 0 && next_sequence == max_sequence + 1 &&
-                    owner.ObservedJournalAppendLeaseGeneration() == generation,
-                    "startup acquires a real lease and one original append handle without flushing") ||
-                !CaptureStartupEvidence(fixture, after) ||
-                !Require(after == before, "startup admission preserves the entire original namespace and bytes")) return false;
-            for (int attempt = 0; attempt < 2; ++attempt)
-            {
-                std::vector<Tx::AcceptedTransaction> transactions(1);
-                if (!Require(owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) && error.empty() &&
-                        transactions.empty() && SameStartupWatermarks(owner.Watermarks(), expected) &&
-                        owner.NextMutationSequence() == next_sequence &&
-                        owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                        owner.ObservedJournalAppendLeaseGeneration() == generation &&
-                        owner.JournalAppendHandleOpenCount() == opens &&
-                        owner.JournalAppendHandleFlushCount() == flushes,
-                        "later history reads preserve the cleaned state and original unflushed append owner") ||
-                    !CaptureStartupEvidence(fixture, after) ||
-                    !Require(after == before, "later history reads retain original completed receipts and tombstones")) return false;
-            }
-            if (!Require(!owner.OpenStartupJournal(path.wstring(), L"volume-A", error) && !error.empty() &&
-                    owner.RecoveryStateValid() && SameStartupWatermarks(owner.Watermarks(), expected),
-                    "startup admission refuses reuse of an already configured owner") ||
-                !CaptureStartupEvidence(fixture, after) || !Require(after == before,
-                    "fresh-owner refusal preserves healthy original evidence")) return false;
-            if (!Require(!owner.MaterializeAbsentStartupJournal(error) && !error.empty(),
-                    "existing healthy history and compaction proof cannot authorize empty materialization") ||
-                !CaptureStartupEvidence(fixture, after) ||
-                !Require(after == before && SameStartupWatermarks(owner.Watermarks(), expected) &&
-                    owner.ObservedJournalWriterLeaseGeneration() == generation,
-                    "refused materialization preserves existing history, proof and owner")) return false;
-            if (!AppendStartupTransaction(owner) ||
-                !Require(owner.Watermarks().accepted_sequence > expected.accepted_sequence &&
-                    owner.Watermarks().apfs_durable_sequence == expected.apfs_durable_sequence &&
-                    owner.Watermarks().cleanup_sequence == expected.cleanup_sequence &&
-                    owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                    owner.JournalAppendHandleOpenCount() == opens,
-                    "admitted owner can legitimately append using its retained original lease and handle")) return false;
-            std::vector<StartupEvidenceFile> appended;
-            if (!CaptureStartupEvidence(fixture, appended) ||
-                !Require(appended.size() == before.size(), "legitimate append retains the original sidecar namespace")) return false;
-            for (std::size_t i = 0; i < before.size(); ++i)
-            {
-                const auto& original = before[i];
-                const auto& actual = appended[i];
-                if (original.name == path.filename())
-                {
-                    if (!Require(actual.name == original.name && actual.volume_serial == original.volume_serial &&
-                            actual.file_id == original.file_id && actual.bytes.size() > original.bytes.size() &&
-                            std::equal(original.bytes.begin(), original.bytes.end(), actual.bytes.begin()),
-                            "legitimate append extends only the original canonical file and preserves its full prefix")) return false;
-                }
-                else if (!Require(actual == original, "legitimate append preserves completed receipt and tombstone bytes")) return false;
-            }
-            const auto appended_watermarks = owner.Watermarks();
-            std::vector<Tx::AcceptedTransaction> transactions;
-            if (!Require(owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) && error.empty() &&
-                    transactions.size() == 1 && transactions.front().transaction_id == max_transaction_id + 1 &&
-                    transactions.front().accepted_sequence == owner.Watermarks().accepted_sequence &&
-                    transactions.front().mutations.size() == 1 &&
-                    transactions.front().mutations.front().sequence == next_sequence &&
-                    transactions.front().mutations.front().path_utf8 == "\\startup.txt",
-                    "history after legitimate append returns precisely the newly accepted transaction") ||
-                !CaptureStartupEvidence(fixture, after) ||
-                !Require(after == appended && SameStartupWatermarks(owner.Watermarks(), appended_watermarks) &&
-                    owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                    owner.JournalAppendHandleOpenCount() == opens,
-                    "post-append history reads preserve all bytes, watermarks and the original owner")) return false;
-        }
-    }
-
-    const auto missing_directory = directory / "missing";
-    std::filesystem::create_directories(missing_directory);
-    const auto missing = missing_directory / "owner.wal";
-    if (!CaptureStartupEvidence(missing_directory, before) ||
-        !Require(before.empty(), "missing fixture begins with an empty namespace")) return false;
-    {
-        Tx owner(L"DeferredContent");
-        const auto watermarks = owner.Watermarks();
-        std::string error;
-        if (!Require(owner.OpenStartupJournal(missing.wstring(), L"volume-A", error) && error.empty(),
-                "fresh startup owner admits a genuinely missing journal")) return false;
-        const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-        for (int attempt = 0; attempt < 2; ++attempt)
-        {
-            std::vector<Tx::AcceptedTransaction> transactions(1);
-            if (!Require(owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) && error.empty() &&
-                    transactions.empty() && SameStartupWatermarks(owner.Watermarks(), watermarks) &&
-                    generation != 0 && owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                    owner.JournalAppendHandleOpenCount() == 0 && owner.JournalAppendHandleFlushCount() == 0,
-                    "missing startup and later history reads retain ownership without opening or flushing a file") ||
-                !CaptureStartupEvidence(missing_directory, after) ||
-                !Require(after == before, "missing WAL and every sidecar stay absent through history reads")) return false;
-        }
-    }
-    if (!CaptureStartupEvidence(missing_directory, after) ||
-        !Require(after == before, "missing WAL stays absent after its startup owner is destroyed")) return false;
-    {
-        Tx writer(L"DeferredContent");
-        std::string error;
-        if (!Require(writer.OpenStartupJournal(missing.wstring(), L"volume-A", error) && error.empty(),
-                "another fresh owner admits the still absent journal") ||
-            !CaptureStartupEvidence(missing_directory, after) ||
-            !Require(after == before, "readmission also leaves the missing WAL absent") ||
-            !Require(writer.MaterializeAbsentStartupJournal(error) && error.empty(),
-                "explicit startup materialization creates a genuinely absent empty journal") ||
-            !CaptureStartupEvidence(missing_directory, after) ||
-            !Require(after.size() == 1 && after.front().name == missing.filename() && after.front().bytes.empty() &&
-                writer.Watermarks().accepted_sequence == 0 && writer.Watermarks().apfs_durable_sequence == 0 &&
-                writer.Watermarks().cleanup_sequence == 0 && writer.NextMutationSequence() == 1 &&
-                writer.JournalAppendHandleOpenCount() == 1 && writer.JournalAppendHandleFlushCount() == 0,
-                "materialization writes zero records and retains one empty canonical file") ||
-            !AppendStartupTransaction(writer) || !CaptureStartupEvidence(missing_directory, after) ||
-            !Require(after.size() == 1 && after.front().name == missing.filename() &&
-                !after.front().bytes.empty() && writer.Watermarks().accepted_sequence != 0 &&
-                writer.JournalAppendHandleOpenCount() == 1,
-                "a legitimate accepted transaction appends after explicit empty materialization")) return false;
-    }
-
-    for (const std::string_view kind : {"torn-tail", "checksum-corrupt", "foreign-rid",
-            "numeric-orphan", "unknown-orphan", "incomplete-receipt", "corrupt-receipt", "oversized-receipt",
-            "missing-canonical-completed", "missing-canonical-unfinished"})
-    {
-        std::cout << "[INFO] Startup refusal fixture " << kind << std::endl;
-        const auto fixture = directory / kind;
-        std::filesystem::create_directories(fixture);
-        const auto path = fixture / "owner.wal";
-        Tx::DurabilityWatermarks expected{};
-        if (!SeedStartupJournal(path, kind == "foreign-rid" ? L"startup-foreign-rid" : L"volume-A", expected)) return false;
-        if (kind == "torn-tail" || kind == "checksum-corrupt")
-        {
-            auto bytes = ReadLongPathBytes(path);
-            if (!Require(!bytes.empty(), "malformed fixture starts from production journal bytes")) return false;
-            if (kind == "torn-tail") bytes.pop_back();
-            else bytes.back() ^= 1;
-            if (!Require(WriteBytes(path, bytes, std::ios::trunc), "inject malformed original journal tail")) return false;
-        }
-        else if (kind == "numeric-orphan" || kind == "unknown-orphan")
-        {
-            auto orphan = path;
-            orphan += kind == "numeric-orphan" ? L".compact.4242.1" : L".compact.unknown";
-            if (!Require(WriteBytes(orphan, ReadLongPathBytes(path), std::ios::trunc),
-                    "orphan fixture contains original production bytes in an unproven sibling")) return false;
-        }
-        else if (kind == "incomplete-receipt" || kind == "corrupt-receipt" || kind == "oversized-receipt" ||
-            kind == "missing-canonical-completed" || kind == "missing-canonical-unfinished")
-        {
-            Wal producer({path, kVolume, 0});
-            const bool unfinished = kind == "incomplete-receipt" || kind == "missing-canonical-unfinished";
-            bool injected = false;
-            if (unfinished)
-                producer.SetFaultInjectionHook([&](std::string_view stage)
-                {
-                    if (stage != "compact-after-replace") return false;
-                    injected = true;
-                    return true;
-                });
-            const auto result = producer.CompactWithResult(1);
-            producer.SetFaultInjectionHook({});
-            if (unfinished)
-            {
-                if (!Require(injected && result == Wal::CompactionResult::BytesMayHavePersisted &&
-                        std::filesystem::exists(CompactionIntentPath(path)) && !HasCompletedCompactionProof(path),
-                        "production compaction leaves a real unfinished receipt and predecessor evidence")) return false;
-            }
-            else
-            {
-                if (!Require(result == Wal::CompactionResult::Succeeded && HasCompletedCompactionProof(path),
-                        "receipt refusal fixture starts with production completed compaction")) return false;
-                if (kind == "corrupt-receipt" || kind == "oversized-receipt")
-                {
-                    auto bytes = ReadLongPathBytes(CompactionIntentPath(path));
-                    if (kind == "oversized-receipt") bytes.resize((1u << 20) + 1, 0);
-                    else bytes.back() ^= 1;
-                    if (!Require(WriteBytes(CompactionIntentPath(path), bytes, std::ios::trunc),
-                            "inject invalid original completed receipt bytes")) return false;
-                }
-            }
-        }
-        if (kind == "missing-canonical-completed" || kind == "missing-canonical-unfinished")
-        {
-            const auto relocated = fixture / "relocated-original.bin";
-            std::error_code ec;
-            std::filesystem::rename(path, relocated, ec);
-            if (!Require(!ec && !std::filesystem::exists(path) && std::filesystem::exists(relocated) &&
-                    std::filesystem::exists(CompactionIntentPath(path)),
-                    "after producer destruction, missing canonical fixture retains real sidecars and the relocated original")) return false;
-        }
-        if (!StartupRefusalPreservesEvidence(path)) return false;
-        if ((kind == "torn-tail" || kind == "numeric-orphan") &&
-            !StartupRefusedOwnerRejectsLegacySuccessors(path)) return false;
-    }
-
-    const auto bounded_directory = directory / "bounded";
-    std::filesystem::create_directories(bounded_directory);
-    const auto bounded_path = bounded_directory / "owner.wal";
-    Tx::DurabilityWatermarks expected{};
-    if (!SeedStartupJournal(bounded_path, L"volume-A", expected) ||
-        !CaptureStartupEvidence(bounded_directory, before)) return false;
-    const auto history = Wal::ReadAll(bounded_path, kVolume);
-    if (!Require(history.status == Wal::ReadStatus::Ok && history.records.size() > 1 &&
-            before.size() == 1 && before.front().bytes.size() > 1,
-            "bounded evidence fixture contains a complete production history")) return false;
-    {
-        Wal owner({bounded_path, kVolume, 0});
-        for (const auto limits : {apfsaccess::rw::WalReadLimits{before.front().bytes.size() - 1, 1000000},
-                apfsaccess::rw::WalReadLimits{64ull << 20, history.records.size() - 1}})
-        {
-            const auto read = owner.ReadStartupEvidence(limits, 256ull << 20);
-            if (!Require(read.status == Wal::ReadStatus::ResourceLimit && read.records.empty(),
-                    "bounded startup refuses excess bytes or records without returning partial history") ||
-                !CaptureStartupEvidence(bounded_directory, after) ||
-                !Require(after == before, "startup budget refusal preserves all original evidence")) return false;
-        }
-        const auto allocation = owner.ReadStartupEvidence({64ull << 20, 1000000}, 1);
-        if (!Require(allocation.status == Wal::ReadStatus::ResourceLimit && allocation.records.empty(),
-                "startup allocation budget refuses before admitting history") ||
-            !CaptureStartupEvidence(bounded_directory, after) ||
-            !Require(after == before, "allocation refusal preserves the original namespace and bytes")) return false;
-    }
-
-    const auto competing_directory = directory / "competing-owner";
-    std::filesystem::create_directories(competing_directory);
-    const auto held_path = competing_directory / "held.wal";
-    const auto contender_path = competing_directory / "contender.wal";
-    if (!CaptureStartupEvidence(competing_directory, before) ||
-        !Require(before.empty(), "competing-owner fixture starts without any files")) return false;
-    {
-        Wal holder({held_path, kVolume, 0});
-        if (!Require(holder.AcquireWriterLeaseOnly() && holder.HasExclusiveWriterLease(),
-                "competing fixture holds the actual production named-pipe writer lease")) return false;
-        const auto generation = holder.ExclusiveWriterLeaseGeneration();
-        if (!StartupRefusalPreservesEvidence(contender_path) ||
-            !Require(generation != 0 && holder.HasExclusiveWriterLease() &&
-                holder.ExclusiveWriterLeaseGeneration() == generation &&
-                holder.SnapshotCounters().append_handle_open_count == 0,
-                "same-identity refusal at another path retains the original real lease without opening files")) return false;
-    }
-    return CaptureStartupEvidence(competing_directory, after) &&
-        Require(after == before, "competing-owner refusal creates no WAL, receipt or lock file");
-}
-
-bool TestStartupJournalAbsentMaterialization(const std::filesystem::path& root)
-{
-    using Wal = apfsaccess::rw::WriteAheadLog;
-    using Tx = apfsaccess::rw::TransactionManager;
-    if (!Require(root.is_absolute() && (root.root_name() == L"D:" || root.root_name() == L"d:"),
-            "materialization regression uses the existing D: temporary runner")) return false;
-    const auto directory = root / "startup-materialization";
-    std::filesystem::create_directories(directory);
-    std::vector<StartupEvidenceFile> before, after;
-    const auto positive = directory / "genuinely-absent";
-    std::filesystem::create_directories(positive);
-    const auto positive_path = positive / "owner.wal";
-    {
-        Tx owner(L"DeferredContent");
-        std::string error;
-        if (!Require(owner.OpenStartupJournal(positive_path.wstring(), L"volume-A", error) && error.empty() &&
-                !owner.Begin(), "observed absence cannot begin a generic materialization transaction")) return false;
-        const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-        const auto watermarks = owner.Watermarks();
-        if (!Require(owner.MaterializeAbsentStartupJournal(error) && error.empty() &&
-                generation != 0 && owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                owner.ObservedJournalAppendLeaseGeneration() == generation &&
-                owner.JournalAppendHandleOpenCount() == 1 && owner.JournalAppendHandleFlushCount() == 0 &&
-                SameStartupWatermarks(owner.Watermarks(), watermarks) && owner.NextMutationSequence() == 1 &&
-                owner.CurrentTransactionId() == 0,
-                "CREATE_NEW materializes empty append authority under the original generation without records")) return false;
-        const auto read = Wal::ReadAll(positive_path, kVolume);
-        if (!Require(read.status == Wal::ReadStatus::Ok && read.records.empty() && !read.recovered_torn_tail,
-                "materialized journal has actual strict empty history") ||
-            !CaptureStartupEvidence(positive, before) ||
-            !Require(before.size() == 1 && before.front().bytes.empty(),
-                "materialization creates exactly one zero-byte canonical file") ||
-            !StartupAppendHandleFencesFile(positive_path)) return false;
-        std::vector<Tx::AcceptedTransaction> transactions(1);
-        if (!Require(owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) && error.empty() &&
-                transactions.empty() && !owner.MaterializeAbsentStartupJournal(error) && !error.empty() &&
-                owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                owner.ObservedJournalAppendLeaseGeneration() == generation &&
-                SameStartupWatermarks(owner.Watermarks(), watermarks) && owner.Begin(),
-                "strict empty reseeding retains authority, refuses repeat creation and permits Begin") ||
-            !CaptureStartupEvidence(positive, after) ||
-            !Require(after == before, "history, repeated creation refusal and Begin write no records")) return false;
-    }
-    if (!CaptureStartupEvidence(positive, after) ||
-        !Require(after == before, "materialized original file identity survives owner destruction")) return false;
-
-    const auto existing = directory / "original-empty";
-    std::filesystem::create_directories(existing);
-    const auto existing_path = existing / "owner.wal";
-    if (!Require(WriteBytes(existing_path, {}, std::ios::trunc), "original empty control exists before startup") ||
-        !CaptureStartupEvidence(existing, before)) return false;
-    {
-        Tx owner(L"DeferredContent");
-        std::string error;
-        if (!Require(owner.OpenStartupJournal(existing_path.wstring(), L"volume-A", error),
-                "startup admits an originally present empty journal")) return false;
-        const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-        const auto watermarks = owner.Watermarks();
-        if (!Require(!owner.MaterializeAbsentStartupJournal(error) && !error.empty() &&
-                owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                owner.ObservedJournalAppendLeaseGeneration() == generation &&
-                SameStartupWatermarks(owner.Watermarks(), watermarks),
-                "even zero-debt existing proof cannot authorize absent-file materialization") ||
-            !CaptureStartupEvidence(existing, after) ||
-            !Require(after == before, "existing empty-file refusal preserves every byte and its original file ID")) return false;
-    }
-
-    const auto no_parent = directory / "missing-parent";
-    std::filesystem::create_directories(no_parent);
-    const auto uncreated_parent = no_parent / "not-created";
-    if (!CaptureStartupEvidence(no_parent, before)) return false;
-    {
-        Tx owner(L"DeferredContent");
-        std::string error;
-        if (!Require(owner.OpenStartupJournal((uncreated_parent / "owner.wal").wstring(), L"volume-A", error),
-                "startup can observe absence under a missing parent without creating it")) return false;
-        const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-        if (!Require(!owner.MaterializeAbsentStartupJournal(error) && !error.empty() && !owner.Begin() && owner.Abort() &&
-                !std::filesystem::exists(uncreated_parent) && generation != 0 &&
-                owner.ObservedJournalWriterLeaseGeneration() == generation && owner.JournalAppendHandleOpenCount() == 0,
-                "materialization and generic Begin/Abort create no ancestors and retain the original lease") ||
-            !CaptureStartupEvidence(no_parent, after) || !Require(after == before,
-                "missing parent refusal leaves the namespace empty")) return false;
-    }
-
-    for (const std::string_view kind : {"one-byte", "foreign-rid", "same-rid", "completed-compaction"})
-    {
-        std::cout << "[INFO] Appeared startup journal " << kind << std::endl;
-        const auto fixture = directory / kind;
-        const auto staging = root / (std::string("materialization-source-") + std::string(kind));
-        std::filesystem::create_directories(fixture);
-        const auto path = fixture / "owner.wal";
-        std::vector<StartupEvidenceFile> produced_files;
-        if (kind != "one-byte")
-        {
-            std::filesystem::create_directories(staging);
-            Tx::DurabilityWatermarks produced{};
-            if (!SeedStartupJournal(staging / "owner.wal",
-                    kind == "foreign-rid" ? L"appeared-foreign-rid" : L"volume-A", produced)) return false;
-            if (kind == "completed-compaction")
-            {
-                Wal producer({staging / "owner.wal", kVolume, 0});
-                if (!Require(producer.CompactWithResult(1) == Wal::CompactionResult::Succeeded &&
-                        HasCompletedCompactionProof(staging / "owner.wal"),
-                        "appeared receipt fixture is produced by real completed compaction")) return false;
-            }
-            if (!CaptureStartupEvidence(staging, produced_files)) return false;
-        }
-        auto parent = CreateFileW(fixture.wstring().c_str(), FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (!Require(parent != INVALID_HANDLE_VALUE, "appeared-file fixture pins its existing direct parent")) return false;
-        const auto exercise = [&]()
-        {
-            Tx owner(L"DeferredContent");
-            std::string error;
-            if (!Require(owner.OpenStartupJournal(path.wstring(), L"volume-A", error) && error.empty() &&
-                    owner.ObservedJournalAppendLeaseGeneration() == 0,
-                    "original missing observation precedes external canonical-file appearance")) return false;
-            const auto generation = owner.ObservedJournalWriterLeaseGeneration();
-            const auto watermarks = owner.Watermarks();
-            const auto sequence = owner.NextMutationSequence();
-            if (kind == "one-byte")
-            {
-                if (!Require(WriteBytes(path, {0x01}, std::ios::trunc), "inject a newly appeared one-byte WAL")) return false;
-            }
-            else
-            {
-                for (const auto& file : produced_files)
-                {
-                    std::error_code ec;
-                    std::filesystem::rename(staging / file.name, fixture / file.name, ec);
-                    if (!Require(!ec, "move production appeared evidence with all original file IDs intact")) return false;
-                }
-            }
-            if (!CaptureStartupEvidence(fixture, before) ||
-                !Require(before.size() == (kind == "completed-compaction" ? 3u : 1u) &&
-                    (kind == "one-byte" || before == produced_files),
-                    "appeared fixture has exactly its expected original files")) return false;
-            for (int attempt = 0; attempt < 2; ++attempt)
-            {
-                if (!Require(!owner.MaterializeAbsentStartupJournal(error) && !error.empty() &&
-                        !owner.Begin() && owner.Abort() && generation != 0 &&
-                        owner.OwnsJournalForMaintenance(path.wstring(), L"volume-A") &&
-                        owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                        owner.ObservedJournalAppendLeaseGeneration() == 0 &&
-                        owner.JournalAppendHandleOpenCount() == 0 && owner.JournalAppendHandleFlushCount() == 0 &&
-                        owner.CurrentTransactionId() == 0 && owner.NextMutationSequence() == sequence &&
-                        SameStartupWatermarks(owner.Watermarks(), watermarks),
-                        "appeared evidence refuses CREATE_NEW and generic Begin/Abort without changing owner or watermarks") ||
-                    !CaptureStartupEvidence(fixture, after) ||
-                    !Require(after == before, "materialization refusal preserves all appeared bytes, names and file IDs")) return false;
-            }
-            std::vector<Tx::AcceptedTransaction> transactions(1);
-            if (!Require(!owner.LoadAcceptedTransactionsSinceCleanup(transactions, &error) && !error.empty() &&
-                    transactions.empty() && !owner.Begin() && !owner.Abort() &&
-                    owner.ObservedJournalWriterLeaseGeneration() == generation &&
-                    SameStartupWatermarks(owner.Watermarks(), watermarks),
-                    "later strict history cannot adopt newly appeared valid or invalid WAL evidence") ||
-                !CaptureStartupEvidence(fixture, after) ||
-                !Require(after == before, "history refusal and Abort still write no records")) return false;
-            return true;
-        };
-        const bool passed = exercise();
-        const bool closed = CloseHandle(parent) != FALSE;
-        if (!Require(passed && closed, "appeared-file case completes under its retained direct parent") ||
-            !CaptureStartupEvidence(fixture, after) ||
-            !Require(after == before, "appeared original files survive owner and parent-pin destruction")) return false;
-    }
-
-    for (bool originally_present : {false, true})
-    {
-        const auto fixture = directory / (originally_present ? "unproven-existing" : "generic-append-escape");
-        std::filesystem::create_directories(fixture);
-        const auto path = fixture / "owner.wal";
-        if (originally_present && !WriteBytes(path, {0x01}, std::ios::trunc)) return false;
-        {
-            Wal owner({path, kVolume, 0});
-            const auto read = owner.ReadStartupEvidence({64ull << 20, 1000000}, 256ull << 20);
-            if (!Require((originally_present ? read.status != Wal::ReadStatus::Ok : read.status == Wal::ReadStatus::Ok) &&
-                    read.records.empty(), "direct WAL control observes missing or unproven original history")) return false;
-            const auto generation = owner.ExclusiveWriterLeaseGeneration();
-            const auto opens = owner.SnapshotCounters().append_handle_open_count;
-            if (!originally_present && !WriteBytes(path, {0x01}, std::ios::trunc)) return false;
-            if (!CaptureStartupEvidence(fixture, before)) return false;
-            if (!Require(owner.AppendWithResult(MakeRecord(1), true, generation) == Wal::AppendResult::RejectedBeforeWrite &&
-                    owner.AppendBatchWithResult({MakeRecord(1)}, true, generation) == Wal::AppendResult::RejectedBeforeWrite &&
-                    owner.CompactWithResult(1, generation) == Wal::CompactionResult::RejectedBeforeWrite &&
-                    !owner.AcquireExclusiveWriterLease() && !owner.MaterializeAbsentStartupJournal() &&
-                    owner.ValidatedAppendLeaseGeneration(true) == 0 && owner.HasExclusiveWriterLease() &&
-                    generation != 0 && owner.ExclusiveWriterLeaseGeneration() == generation &&
-                    owner.SnapshotCounters().append_handle_open_count == opens &&
-                    owner.SnapshotCounters().append_handle_flush_count == 0,
-                    "generic single/batch append, compaction and acquisition cannot bypass strict startup proof") ||
-                !CaptureStartupEvidence(fixture, after) ||
-                !Require(after == before, "direct WAL generic refusals preserve all bytes and the original file ID")) return false;
-        }
-        if (!CaptureStartupEvidence(fixture, after) ||
-            !Require(after == before, "direct refused WAL owner destruction preserves original evidence")) return false;
-    }
-    return true;
+    std::size_t left = 0;
+    for (const auto& file : std::filesystem::directory_iterator(here)) left += file.file_size() != 0;
+    if (!Require(left == 1 && !std::filesystem::exists(CompactionIntentPath(path)), "clean end: only the journal is left")) return false;
+    std::filesystem::copy(here, there);
+    Wal moved({there / "write-ahead.wal", kVolume, 0});
+    return Require(moved.Append(MakeRecord(4)) && moved.ReadAll().status == Wal::ReadStatus::Ok && moved.ReadAll().records.size() == 4,
+        "clean end: a copy of the folder works");
 }
 
 bool TestCompactionAndSizeLimit(const std::filesystem::path& root)
@@ -4974,6 +4370,42 @@ bool TestPathAliasesShareWriterOwnership(const std::filesystem::path& root)
         "path aliases should serialize into one coherent WAL");
 }
 
+bool TestHeldBatchesFollowTheirPayload(const std::filesystem::path& root)
+{
+    using Wal = apfsaccess::rw::WriteAheadLog;
+    const auto path = root / "held.wal";
+    const auto size = [&] { return std::filesystem::file_size(path); };
+    std::uint64_t flushes = 0, size_at_flush = 0;
+    bool payload_ok = true;
+    {
+        Wal wal({path, kVolume});
+        wal.SetPayloadFlush([&] { ++flushes; size_at_flush = size(); return payload_ok; });
+        if (!Require(wal.Append(MakeRecord(1)), "journal opens")) return false;
+        const auto before = size();
+        const auto hold = [&](std::uint64_t sequence) {
+            return wal.AppendBatchWithResult({MakeRecord(sequence)}, false, 0, true) == Wal::AppendResult::Succeeded; };
+        if (!Require(hold(2) && hold(3) && size() == before && flushes == 0, "held batches wait for their payload") ||
+            !Require(wal.KnownBytes() > before, "held bytes count towards the journal") ||
+            !Require(wal.Append(MakeRecord(4), false) && flushes == 1 && size_at_flush == before,
+                "the payload is flushed once, before the held records are written")) return false;
+        const auto all = wal.ReadAll();
+        if (!Require(all.status == Wal::ReadStatus::Ok && all.records.size() == 4 && all.records[1].sequence == 2 &&
+                all.records[3].sequence == 4, "a later record never overtakes held ones") ||
+            !Require(hold(5) && wal.FlushPendingAppends() && flushes == 2 && wal.ReadAll().records.size() == 5,
+                "a flush writes what is held") ||
+            !Require(hold(6) && wal.ReadAll().records.size() == 6, "a reader sees what is held")) return false;
+        const auto many = size();
+        for (std::uint64_t i = 0; i < 16; ++i) if (!Require(hold(7 + i), "hold")) return false;
+        if (!Require(size() > many, "a full group is written without being asked")) return false;
+        payload_ok = false;
+        const auto last = size();
+        if (!Require(hold(23) && !wal.FlushPendingAppends() && !wal.WriteHeld() && size() == last,
+                "a record is not written when its payload could not be saved") ||
+            !Require(wal.ReadAll().status == Wal::ReadStatus::IoError, "the missing record is reported")) return false;
+    }
+    return Require(Wal::ReadAll(path, kVolume).records.size() == 22, "the journal ends with the last saved payload");
+}
+
 bool TestAppendBatchReadbackAndSizeLimit(const std::filesystem::path& root)
 {
     const auto path = root / "append-batch.wal";
@@ -5244,14 +4676,15 @@ int main(int argc, char** argv)
     run("TestUnknownOperationReadFailsClosed", TestUnknownOperationReadFailsClosed);
     run("TestAppendHandleOwnsExclusiveWriterLease", TestAppendHandleOwnsExclusiveWriterLease);
     run("TestTornTailRecovery", TestTornTailRecovery);
+    run("TestPowerLossTailOfZerosIsCutOff", TestPowerLossTailOfZerosIsCutOff);
+    run("TestPowerLossGapBeforeNewerRecords", TestPowerLossGapBeforeNewerRecords);
     run("TestExclusiveLeaseReadRepairsTornTail", TestExclusiveLeaseReadRepairsTornTail);
     run("TestStrictReadFailureRetainsCrossProcessWriterLease", TestStrictReadFailureRetainsCrossProcessWriterLease);
     run("TestStrictRepairFailuresRetainWriterLease", TestStrictRepairFailuresRetainWriterLease);
     run("TestChecksumAndVersionRejection", TestChecksumAndVersionRejection);
     run("TestAppendResultDistinguishesPrewriteAndAmbiguousFlush", TestAppendResultDistinguishesPrewriteAndAmbiguousFlush);
     run("TestReadOnlyAppendObservationRetainsCompletedCompaction", TestReadOnlyAppendObservationRetainsCompletedCompaction);
-    run("TestStartupJournalEvidencePreservation", TestStartupJournalEvidencePreservation);
-    run("TestStartupJournalAbsentMaterialization", TestStartupJournalAbsentMaterialization);
+    run("TestACleanEndLeavesOneFileThatCanBeMoved", TestACleanEndLeavesOneFileThatCanBeMoved);
     run("TestCompactionAndSizeLimit", TestCompactionAndSizeLimit);
     run("TestCompactionPostReplaceFailureIsAmbiguous", TestCompactionPostReplaceFailureIsAmbiguous);
     run("TestAmbiguousRenameResultPreservesPublishedReplacement", TestAmbiguousRenameResultPreservesPublishedReplacement);
@@ -5292,6 +4725,7 @@ int main(int argc, char** argv)
     run("TestPreIntentCrashOrphansAreReclaimedOnRestart", TestPreIntentCrashOrphansAreReclaimedOnRestart);
     run("TestLeafSymlinkWalPathIsRejected", TestLeafSymlinkWalPathIsRejected);
     run("TestPathAliasesShareWriterOwnership", TestPathAliasesShareWriterOwnership);
+    run("TestHeldBatchesFollowTheirPayload", TestHeldBatchesFollowTheirPayload);
     run("TestAppendBatchReadbackAndSizeLimit", TestAppendBatchReadbackAndSizeLimit);
     run("TestInlinePayloadVersioningAndMixedReplay", TestInlinePayloadVersioningAndMixedReplay);
     run("TestInlinePayloadSizeLimit", TestInlinePayloadSizeLimit);

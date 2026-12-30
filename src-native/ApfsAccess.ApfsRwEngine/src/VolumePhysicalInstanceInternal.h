@@ -40,6 +40,18 @@ inline bool Normalize(std::wstring& instance)
     for (auto& c : instance) { if (c < 33 || c > 126) return false; if (c >= L'a' && c <= L'z') c -= L'a' - L'A'; }
     return true;
 }
+// "\\?\<enumerator>#<device>#<instance>#{GUID_DEVINTERFACE_DISK}": the path Windows
+// gives a whole disk on any bus (usbstor, scsi for UAS, SATA and NVMe, sd, ...).
+inline bool IsDiskInterface(std::wstring_view path)
+{
+    constexpr std::wstring_view prefix = L"\\\\?\\", suffix = L"#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+    if (path.size() > 4096 || path.size() <= prefix.size() + suffix.size() || !path.starts_with(prefix) ||
+        CompareStringOrdinal(path.data() + path.size() - suffix.size(), static_cast<int>(suffix.size()), suffix.data(),
+            static_cast<int>(suffix.size()), TRUE) != CSTR_EQUAL) return false;
+    const auto device = path.substr(prefix.size(), path.size() - prefix.size() - suffix.size());
+    return std::count(device.begin(), device.end(), L'#') == 2 && device.front() != L'#' && device.back() != L'#' &&
+        std::none_of(device.begin(), device.end(), [](wchar_t c) { return c < 33 || c > 126 || c == L'\\' || c == L'/'; });
+}
 inline bool WholeDisk(const STORAGE_DEVICE_NUMBER& number, DWORD bytes, DWORD expected)
 {
     return bytes == sizeof(number) && number.DeviceType == FILE_DEVICE_DISK && number.DeviceNumber == expected &&

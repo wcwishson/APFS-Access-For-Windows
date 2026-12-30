@@ -2,7 +2,7 @@
 import argparse, ctypes as C, json, os, subprocess, sys, time, msvcrt
 from pathlib import Path
 from ctypes import wintypes as W
-pa=argparse.ArgumentParser(); pa.add_argument('--root',required=True); pa.add_argument('--tool',required=True); pa.add_argument('--label',required=True); pa.add_argument('--vectors'); pa.add_argument('--observer')
+pa=argparse.ArgumentParser(); pa.add_argument('--root',required=True); pa.add_argument('--tool',required=True); pa.add_argument('--label',required=True); pa.add_argument('--vectors')
 a=pa.parse_args(); root=Path(a.root); tool=Path(a.tool)
 # Reuse 544's public fixture selectors and production subprocess helpers.
 sys.argv=[__file__,'--root',str(root),'--tool',str(tool)]
@@ -104,15 +104,6 @@ def ancestor_reparse():
     p=subprocess.run(cmd,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=3)
     check(p.returncode==3 and not p.stdout,'ancestor reparse must be refused')
     check(ns['writer_available'](root/'fixtures/encrypted.img'),'reparse rejection releases handles')
-def observer_lease(writer):
-    exe=Path(a.observer) if a.observer else root/'build/ApfsVerifierObserverTests.exe'
-    cmd=[str(exe),str(root/'fixtures/encrypted.img' if writer else root/'fixtures/review-observer.img')]
-    if writer: cmd.append('--writer-admission')
-    p=subprocess.run(cmd,capture_output=True,creationflags=subprocess.CREATE_NO_WINDOW,timeout=3)
-    check(p.returncode==(2 if writer else 0),'observer exit contract: '+str(p.returncode))
-    check((b'cannot acquire read-only verification image lease' in p.stderr) if writer else (b'8 checks' in p.stdout),'observer evidence')
-case('observer_lease_eight_checks',lambda:observer_lease(False))
-case('observer_writer_public_failure',lambda:observer_lease(True))
 case('ancestor_reparse_refused',ancestor_reparse)
 case('binary_broken_stdout',broken_binary)
 case('blocked_stderr_deadline',blocked_stderr)

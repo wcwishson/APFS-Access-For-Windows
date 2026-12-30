@@ -1,0 +1,25 @@
+drives: manage whole drives, as the Drives page of APFS Access does. APFS Access must be running.
+
+  drives list
+  drives check  --drive ID [--files]
+  drives resize --drive ID [--container UUID] [--size SIZE|max]
+  drives add    --drive ID [--container UUID] --name NAME [--size SIZE] [--case-sensitive]
+  drives delete --drive ID --volume NAME|ID --confirm "VOLUME NAME"
+  drives snapshots       --drive ID --volume NAME|ID
+  drives add-snapshot    --drive ID --volume NAME|ID --name NAME
+  drives delete-snapshot --drive ID --volume NAME|ID --number XID
+  drives erase  --drive ID --confirm "DRIVE NAME" --name NAME [--second-name NAME] [--case-sensitive]
+  drives rename --drive ID --volume NAME|ID --name NAME
+  drives limit  --drive ID --volume NAME|ID --size SIZE|none
+
+ID is the drive's id from drives list. Sizes are written like 500GB or 1.5TB.
+check   looks for damage and repairs nothing. --files also reads every byte of every file.
+resize  changes the size of the APFS part of a drive; all files stay. Without --size it takes all free space behind it.
+add     adds a volume that shares the space with the others. --size is the most it may use.
+delete  deletes a volume and everything on it. --confirm is the volume's name, exactly as in the list.
+add-snapshot keeps the files of a volume as they are now; drives snapshots shows the numbers.
+erase   deletes everything on the drive. --confirm is the drive's name, exactly as in the list.
+limit   is the most space a volume may use.
+Every action waits until it is finished. Ctrl+C stops a check; a change that has started goes on in the app.
+Answers are JSON; add --human for plain text. Exit codes: 0 done, 2 wrong command line, 3 APFS Access is not
+running, 5 refused or failed, 7 no such drive or volume.

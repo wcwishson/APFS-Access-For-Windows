@@ -65,35 +65,6 @@ WritePipeline::CommitUrgency ClassifyCommitRequestCore(const WritePipeline::Comm
 }
 }
 
-WritePipeline::StageForegroundMutationDecision WritePipeline::StageForegroundMutation(
-    const StageForegroundMutationRequest& request) noexcept
-{
-    StageForegroundMutationDecision decision{};
-    if (!request.native_write_enabled || !request.metadata_store_available)
-    {
-        return decision;
-    }
-
-    const bool dirty_limit_reached =
-        request.dirty_limit > 0 &&
-        request.pending_mutation_count >= request.dirty_limit;
-    decision.should_drain_dirty_limit = dirty_limit_reached;
-    decision.should_stage = !dirty_limit_reached;
-    return decision;
-}
-
-WritePipeline::StagePayloadRangeDecision WritePipeline::StagePayloadRange(
-    const StagePayloadRangeRequest& request) noexcept
-{
-    return {
-        request.native_write_enabled &&
-        request.metadata_store_available &&
-        request.payload_available &&
-        request.payload_bytes > 0 &&
-        request.prepared_payload_write_through_enabled,
-    };
-}
-
 WritePipeline::ForegroundPayloadStorageDecision WritePipeline::PlanForegroundPayloadStorage(
     const ForegroundPayloadStorageRequest& request) noexcept
 {
@@ -105,8 +76,7 @@ WritePipeline::ForegroundPayloadStorageDecision WritePipeline::PlanForegroundPay
         request.payload_available &&
         !request.named_stream &&
         request.payload_bytes > 0;
-    decision.should_write_hydration_file =
-        !decision.should_stage_payload_spool || request.mirror_hydration_file;
+    decision.should_write_hydration_file = !decision.should_stage_payload_spool;
     return decision;
 }
 
@@ -147,15 +117,6 @@ WritePipeline::DirtyStatus WritePipeline::SnapshotDirtyStatus(const DirtyStatusI
     status.deferred_close_commit_count = input.deferred_close_commit_count;
     status.in_flight_mutation_callbacks = input.in_flight_mutation_callbacks;
     return status;
-}
-
-WritePipeline::AbortOrFailClosedDecision WritePipeline::AbortOrFailClosed(
-    const AbortOrFailClosedRequest& request) noexcept
-{
-    return {
-        request.abort_requested,
-        request.fail_closed_policy,
-    };
 }
 
 WritePipeline::CommitUrgency WritePipeline::ClassifyCommitRequest(const CommitRequest& request)

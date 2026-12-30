@@ -33,6 +33,8 @@ struct ApfsSharedSpaceProjection
     ApfsSpaceAmount total;
     ApfsSpaceAmount free;
     ApfsSpaceAmount used;
+    // Still counted as used, but the next save may write there already.
+    std::uint64_t returning_blocks = 0;
     std::vector<ApfsVolumeSpaceProjection> volumes;
 };
 

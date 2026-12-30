@@ -278,7 +278,7 @@ void VerifiedFullContainer() {
         std::copy(data.begin(), data.end(), bytes.begin() + block * spec.block_size);
     };
     for (const auto& chunk : view.spaceman.chunks) {
-        auto bitmap = chunk.allocation_bitmap;
+        std::vector<std::byte> bitmap = chunk.allocation_bitmap;
         for (std::uint32_t bit = 0; bit < chunk.block_count; ++bit)
             bitmap[bit / 8] |= static_cast<std::byte>(1u << (bit % 8));
         put_block(chunk.bitmap_block, bitmap);

@@ -94,7 +94,6 @@ $configureArgs = @(
     "-B", $BuildDir,
     "-G", $Generator
 )
-$configureArgs += "-DAPFSACCESS_BUILD_PRIVATE_VOLUME_QUOTA_TOOL=ON"
 
 if ($Generator -match "NMake|Ninja|Unix Makefiles|MinGW Makefiles") {
     $configureArgs += "-DCMAKE_BUILD_TYPE=$Configuration"
@@ -121,9 +120,9 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "[native-build] building ApfsAccess.FsHost ($Configuration)..."
 & $cmakeExe --build $BuildDir --config $Configuration --target `
-    ApfsAccess.FsHost ApfsObserver ApfsVolumeRepairTool VolumeRenameImage `
-    SnapshotImage ApfsEncryptedReadTool ApfsFusionReadTool ApfsAccess.ApfsImageKeyManagementTool `
-    VolumeQuotaReserveImageTool VolumeManagementImage VolumeResizeImage VolumeFormatImage VolumePhysicalObserve VolumeKeeperInspect
+    ApfsAccess.FsHost ApfsObserver `
+    ApfsEncryptedReadTool ApfsAccess.ApfsImageKeyManagementTool `
+    DriveErase DriveCheck DriveVolumes
 if ($LASTEXITCODE -ne 0) {
     if (-not (Handle-MissingTooling "CMake build failed for ApfsAccess.FsHost.")) {
         return
@@ -156,9 +155,8 @@ try {
     Copy-Item -LiteralPath $hostExe -Destination (Join-Path $OutputDir "ApfsAccess.FsHost.exe") -Force
     Copy-Item -LiteralPath $observerExe -Destination (Join-Path $OutputDir "ApfsObserver.exe") -Force
     foreach ($toolName in @(
-        "ApfsVolumeRepairTool.exe", "VolumeRenameImage.exe",
-        "SnapshotImage.exe", "ApfsEncryptedReadTool.exe", "ApfsFusionReadTool.exe", "ApfsAccess.ApfsImageKeyManagementTool.exe",
-        "VolumeQuotaReserveImageTool.exe", "VolumeManagementImage.exe", "VolumeResizeImage.exe", "VolumeFormatImage.exe", "VolumePhysicalObserve.exe", "VolumeKeeperInspect.exe"
+        "ApfsEncryptedReadTool.exe", "ApfsAccess.ApfsImageKeyManagementTool.exe",
+        "DriveErase.exe", "DriveCheck.exe", "DriveVolumes.exe"
     )) {
         $toolPath = Join-Path (Split-Path -Parent $observerExe) $toolName
         if (-not (Test-Path -LiteralPath $toolPath -PathType Leaf)) {

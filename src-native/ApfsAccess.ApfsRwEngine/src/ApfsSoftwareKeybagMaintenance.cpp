@@ -24,7 +24,6 @@ std::unique_ptr<SoftwareKeybagRewrap> SoftwareKeybagRewrap::Prepare(
     if (!bound()) { error = UnlockError::IdentityMismatch; return {}; }
     try
     {
-        source = ObserveSource(std::move(source));
         auto metadata = InspectPasswordKeybagMetadata(*source, volume_oid, length, error);
         if (!metadata) return {};
         if (metadata->users.size() != 1) { error = UnlockError::UnsupportedFormat; return {}; }

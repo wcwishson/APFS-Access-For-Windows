@@ -16,7 +16,7 @@ namespace readonly_metadata_detail
     const auto fail = [&](const char* reason) { error = reason; return false; };
     if (bytes.size() < 4096 || bytes.size() > 65536 || (bytes.size() & (bytes.size() - 1)))
         return fail("SnapshotReadOnlyApsbBoundsInvalid");
-    const auto parsed = ParseApsb(bytes);
+    const auto parsed = ParseApsb(bytes, true);
     if (!parsed) return fail("SnapshotReadOnlyApsbInvalid");
     const auto& volume = *parsed;
     if (volume.object_id != expected.object_id || volume.xid != expected.xid ||

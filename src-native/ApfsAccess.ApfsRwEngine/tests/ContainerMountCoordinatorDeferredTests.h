@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "PayloadSpool.h"
+#include "SnapshotTools.h"
 
 namespace deferred_tests
 {
@@ -49,7 +50,7 @@ struct Fixture
             VectorRandomAccessSource source(bytes);
             const auto checkpoint = LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
             if (!Require(checkpoint.has_value(), "deferred: snapshot source checkpoint")) return false;
-            AppleSnapshotCreatePlan plan;
+            AppleSnapshotPlan plan;
             if (!Require(PlanAppleSnapshotCreate(source, *checkpoint,
                     {101, "accepted-worker-history", 1700000000000000000ull}, plan, error),
                     "deferred: real snapshot inventory")) return false;
@@ -73,8 +74,6 @@ struct Fixture
         session.container_uuid_hex = owner->ContainerUuidHex();
         session.requested_write = true;
         session.use_canonical_transaction = true;
-        session.metadata_context.allow_native_snapshot_runtime = snapshot_cohort;
-        if (snapshot_cohort) session.metadata_context.allow_legacy_scaffold_for_fixtures = false;
         for (const auto oid : {101u, 102u})
         {
             session.volume_object_id = oid;
@@ -176,11 +175,15 @@ struct Fixture
                 const auto& request = accepted_requests[i][j];
                 const auto object = accepted_identities[i][j];
                 const bool metadata = request.operation == Store::MutationOperation::SetInodeMetadata;
+                // Attribute records keep the value inline and no logical range.
+                const bool attribute = request.operation == Store::MutationOperation::SetExtendedAttribute ||
+                    request.operation == Store::MutationOperation::RemoveExtendedAttribute;
+                const bool inline_value = metadata || attribute;
                 if (record.volume_identity != identity || record.object_id != object.object_id ||
                     record.parent_object_id != object.generation ||
                     std::wstring(record.path_utf8.begin(), record.path_utf8.end()) != request.path ||
-                    record.logical_offset != request.offset || record.logical_length != (metadata ? 0 : request.length) ||
-                    record.inline_payload != (metadata ? request.inline_payload : request.deferred_payload) ||
+                    record.logical_offset != request.offset || record.logical_length != (inline_value ? 0 : request.length) ||
+                    record.inline_payload != (inline_value ? request.inline_payload : request.deferred_payload) ||
                     (metadata && (record.operation != WriteAheadLog::OperationKind::SetInodeMetadata ||
                         record.payload_length != request.inline_payload.size() ||
                         !WriteAheadLog::InodeMetadataMutationIsConsistent(record)))) return false;
@@ -289,7 +292,7 @@ bool TestBatchesPublishOnceAndReopen()
             "deferred: complete image and durable namespace remain unchanged");
     }
     unsigned sibling_hooks = 0;
-    const auto pending = CheckpointDeltaCodec::Encode(f.store->DebugBuildPendingCheckpointDelta());
+    const auto pending = f.store->CapturePendingState();
     const auto sibling = f.owner->Commit(102, {Create(L"\\blocked")},
         [&](const auto&, const auto&, auto, auto&, auto&) { ++sibling_hooks; return true; },
         [&](auto, const auto&, const auto&, auto&) { ++sibling_hooks; return true; }, {}, false, {}, {}, {}, true, true);
@@ -298,7 +301,7 @@ bool TestBatchesPublishOnceAndReopen()
             sibling.commit_stage == "awaiting-accepted-recovery" && sibling_hooks == 0 &&
             !sibling.commit_recovery_required && !f.owner->IsRecoveryRequired() &&
             f.owner->FindSessionStore(102)->PendingMutationCount() == 0 &&
-            CheckpointDeltaCodec::Encode(f.store->DebugBuildPendingCheckpointDelta()) == pending &&
+            f.store->CapturePendingState() == pending &&
             ReadFileBytes(f.image) == original, "deferred: sibling refusal preserves selected accepted work before any hook");
 
     const auto before_publish = f.owner->DiagnosticsSnapshot(101);

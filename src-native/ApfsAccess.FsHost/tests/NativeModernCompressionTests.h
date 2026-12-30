@@ -10,7 +10,7 @@ bool RunNativeModernCompressionTests(unsigned type, bool interrupted)
             "modern host selector names exactly one enabled compression format")) return false;
     if (interrupted) return TestNativeCompressionWriteCallbacks(true, type);
     return TestNativeCompressionRewritePreparation211(type) &&
-        TestNativeCompressionRewriteWal211(type) && TestNativeCompressionWriteCallbacks(false, type);
+        TestNativeCompressionWriteCallbacks(false, type);
 }
 
 // Suggested selectors: compression-modern-type{7,8,11,12} and

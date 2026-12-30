@@ -17,10 +17,6 @@ struct ApfsObjectMapEntry
 class ApfsObjectMapStore
 {
 public:
-    [[nodiscard]] bool TryParseCheckpointV3(
-        const std::vector<std::byte>& checkpoint_block,
-        std::vector<ApfsObjectMapEntry>& out_entries,
-        std::uint64_t& out_checkpoint_xid) const;
 
     [[nodiscard]] bool ValidateEntries(
         const std::vector<ApfsObjectMapEntry>& entries) const;

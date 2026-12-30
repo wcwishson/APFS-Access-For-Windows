@@ -3,8 +3,11 @@
 
 #include "ApfsTransactionWriter.h"
 #include "BlockDevice.h"
+#include "Digest.h"
 
 #include <algorithm>
+#include <array>
+#include <future>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -272,6 +275,79 @@ bool VerifyBatchAfterFlush(AppleCheckpointWriteTarget& target,
     return true;
 }
 
+// How much of the files is in memory at any time, and what one digest covers.
+constexpr std::size_t kFileDataPieceBytes = 4 * 1024 * 1024;
+
+struct WrittenPiece
+{
+    std::uint64_t physical_block = 0;
+    std::size_t bytes = 0;
+    digest::Digest digest{};
+};
+
+// Copies the files' data to its place. Files that ended up side by side are written together, and
+// the next piece is fetched while the drive takes the last one.
+bool WriteFileData(AppleCheckpointWriteTarget& target, const AppleCheckpointPublicationPlan& plan,
+    std::vector<WrittenPiece>& written, std::string& out_error)
+{
+    if (plan.file_data.empty()) return true;
+    std::array<std::vector<std::byte>, 2> buffers;
+    std::vector<std::byte>* piece = &buffers[0];
+    WrittenPiece next;
+    std::future<bool> writing; // Waits for the write if this function ends early.
+    const auto finish = [&] { return !writing.valid() || writing.get() || Fail(out_error, "AppleCheckpointWriteFailed"); };
+    const auto write = [&] {
+        if (!finish()) return false;
+        if (!next.bytes) return true;
+        const std::span<const std::byte> bytes(piece->data(), next.bytes);
+        next.digest = digest::Sha256(bytes);
+        written.push_back(next);
+        writing = std::async(std::launch::async, [&target, bytes, block = next.physical_block, size = plan.block_size] {
+            return target.WriteRange(block, size, bytes); });
+        next = {};
+        piece = piece == &buffers[0] ? &buffers[1] : &buffers[0];
+        return true;
+    };
+    for (const auto& data : plan.file_data)
+        for (std::uint64_t at = 0; at < data.bytes;)
+        {
+            const auto block = data.physical_block + at / plan.block_size;
+            if (next.bytes == kFileDataPieceBytes || (next.bytes && block != next.physical_block + next.bytes / plan.block_size))
+                if (!write()) return false;
+            if (!next.bytes) next.physical_block = block;
+            const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(data.bytes - at, kFileDataPieceBytes - next.bytes));
+            const auto filled = (count + plan.block_size - 1) / plan.block_size * plan.block_size;
+            if (piece->size() < next.bytes + filled) piece->resize((std::max)(next.bytes + filled, (std::min)(piece->size() * 2, kFileDataPieceBytes)));
+            const auto to = std::span(*piece).subspan(next.bytes, filled);
+            std::fill(to.begin() + static_cast<std::ptrdiff_t>(count), to.end(), std::byte{0});
+            if (!data.read(at, to.first(count))) return Fail(out_error, "AppleCheckpointFileDataUnavailable");
+            next.bytes += filled;
+            at += count;
+        }
+    return write() && finish();
+}
+
+// Reads the files' data back from the drive and compares it with what was written.
+bool VerifyFileData(AppleCheckpointWriteTarget& target, std::span<const WrittenPiece> written,
+    std::uint32_t block_size, std::string& out_error)
+{
+    std::vector<std::byte> piece, part;
+    for (const auto& wanted : written)
+    {
+        piece.clear();
+        while (piece.size() < wanted.bytes)
+        {
+            const auto blocks = (std::min)(wanted.bytes - piece.size(), kCheckpointReadbackBytes) / block_size;
+            if (!target.ReadBlockRangeForVerification(wanted.physical_block + piece.size() / block_size, block_size, blocks, part) ||
+                part.empty() || part.size() % block_size != 0 || part.size() / block_size > blocks)
+                return Fail(out_error, "AppleCheckpointReadbackFailed");
+            piece.insert(piece.end(), part.begin(), part.end());
+        }
+        if (digest::Sha256(piece) != wanted.digest) return Fail(out_error, "AppleCheckpointReadbackFailed");
+    }
+    return true;
+}
+
 bool VerifyGuards(AppleCheckpointWriteTarget& target,
     const AppleCheckpointPublicationPlan& plan)
 {
@@ -362,6 +438,12 @@ public:
         return !spans.empty() && device_.WriteBatch(spans);
     }
 
+    bool WriteRange(std::uint64_t physical_block, std::uint32_t block_size, std::span<const std::byte> bytes) override
+    {
+        const BlockDevice::WriteSpan span{physical_block * block_size, bytes, nullptr};
+        return device_.WriteBatch(std::span(&span, 1));
+    }
+
     bool Flush() override
     {
         return device_.Flush();
@@ -380,7 +462,6 @@ static bool PlanAppleCheckpointPublicationWithKeylocker(
     AppleCheckpointPublicationPlan& out_plan,
     std::string& out_error,
     const AppleCheckpointKeylockerReplacement& keylocker,
-    bool initialize_keylocker,
     std::span<const std::uint64_t> capacity_payload = {}, bool capacity_only = false)
 {
     out_plan = {};
@@ -458,15 +539,13 @@ static bool PlanAppleCheckpointPublicationWithKeylocker(
     const auto locker_count = keylocker.block_count;
     const auto original_locker_start = catalog::ReadU64LE(checkpoint.superblock_bytes, 0x510).value_or(0);
     const auto original_locker_count = catalog::ReadU64LE(checkpoint.superblock_bytes, 0x518).value_or(0);
-    if (initialize_keylocker && (original_locker_start || original_locker_count || !locker_start || !locker_count))
-        return Fail(out_error, "AppleCheckpointKeylockerInitializationRequiresEmpty");
     if ((locker_start == 0) != (locker_count == 0))
         return Fail(out_error, "AppleCheckpointKeylockerRangeInvalid");
     if (locker_start != 0)
     {
-        if ((!initialize_keylocker && (!original_locker_start || !original_locker_count ||
+        if (!original_locker_start || !original_locker_count ||
             original_locker_start >= nxsb.block_count || original_locker_count > nxsb.block_count - original_locker_start ||
-            locker_count != original_locker_count)) || locker_count > 16 || locker_start >= nxsb.block_count ||
+            locker_count != original_locker_count || locker_count > 16 || locker_start >= nxsb.block_count ||
             locker_count > nxsb.block_count - locker_start)
             return Fail(out_error, "AppleCheckpointKeylockerRangeInvalid");
         const auto overlaps = [&](const auto& prior) {
@@ -696,15 +775,26 @@ static bool PlanAppleCheckpointPublicationWithKeylocker(
                     return Fail(out_error, "AppleCheckpointKeylockerGuardUnreadable");
     }
 
-    std::unordered_set<std::uint64_t> planned_blocks;
+    // Everything this save writes outside the checkpoint areas, as runs: a long copy has a million blocks.
+    struct Run { std::uint64_t first, count; };
+    std::vector<Run> planned;
+    const auto take = [&](std::uint64_t first, std::uint64_t count) {
+        const auto touches = [&](std::uint64_t area, std::uint64_t blocks) { return first < area + blocks && area < first + count; };
+        if (first == 0 || count == 0 || first >= nxsb.block_count || count > nxsb.block_count - first ||
+            touches(nxsb.xp_desc_base_block, nxsb.xp_desc_block_count) ||
+            touches(nxsb.xp_data_base_block, nxsb.xp_data_block_count)) return false;
+        if (!planned.empty() && planned.back().first + planned.back().count == first) planned.back().count += count;
+        else planned.push_back({first, count});
+        return true;
+    };
     for (const auto block : capacity_payload)
+        if (!capacity_only || !take(block, 1)) return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
+    for (const auto& data : request.file_data)
     {
-        if (!capacity_only || block == 0 || block >= nxsb.block_count ||
-            AreaContains(nxsb.xp_desc_base_block, nxsb.xp_desc_block_count, block) ||
-            AreaContains(nxsb.xp_data_base_block, nxsb.xp_data_block_count, block) ||
-            !planned_blocks.insert(block).second)
+        if (!data.bytes || !data.read || locker_start != 0 || !take(data.physical_block, (data.bytes - 1) / nxsb.block_size + 1))
             return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
     }
+    plan.file_data = request.file_data;
     for (const auto& allocation : request.allocator_owned_writes)
     {
         if (allocation.physical_block == 0 || allocation.bytes.empty() ||
@@ -713,22 +803,13 @@ static bool PlanAppleCheckpointPublicationWithKeylocker(
             return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
         }
         const auto blocks = allocation.bytes.size() / nxsb.block_size;
-        if (allocation.physical_block >= nxsb.block_count ||
-            blocks > nxsb.block_count - allocation.physical_block)
+        if (!take(allocation.physical_block, blocks))
         {
             return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
         }
         for (std::size_t ordinal = 0; ordinal < blocks; ++ordinal)
         {
             const auto block = allocation.physical_block + ordinal;
-            if (AreaContains(nxsb.xp_desc_base_block,
-                    nxsb.xp_desc_block_count, block) ||
-                AreaContains(nxsb.xp_data_base_block,
-                    nxsb.xp_data_block_count, block) ||
-                !planned_blocks.insert(block).second)
-            {
-                return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
-            }
             AppleCheckpointPlannedWrite write;
             write.kind = AppleCheckpointWriteKind::AllocatorOwned;
             write.physical_block = block;
@@ -739,9 +820,14 @@ static bool PlanAppleCheckpointPublicationWithKeylocker(
         }
     }
 
+    std::sort(planned.begin(), planned.end(), [](const Run& a, const Run& b) { return a.first < b.first; });
+    for (std::size_t i = 1; i < planned.size(); ++i)
+        if (planned[i].first < planned[i - 1].first + planned[i - 1].count)
+            return Fail(out_error, "AppleCheckpointAllocatedWriteInvalid");
     if (locker_start != 0)
         for (std::uint64_t i = 0; i < locker_count; ++i)
-            if (!planned_blocks.contains(locker_start + i))
+            if (std::none_of(planned.begin(), planned.end(), [&](const Run& run) {
+                    return locker_start + i >= run.first && locker_start + i - run.first < run.count; }))
                 return Fail(out_error, "AppleCheckpointKeylockerUnstaged");
     plan.published_checkpoint.mappings.reserve(ordered.size());
     std::uint32_t data_cursor = 0;
@@ -898,7 +984,7 @@ bool capacity_detail::PlanPublication(const catalog::RandomAccessSource& source,
     AppleCheckpointPublicationPlan& out_plan, std::string& error)
 {
     return PlanAppleCheckpointPublicationWithKeylocker(source, checkpoint, request,
-        out_plan, error, {}, false, payload_blocks, true);
+        out_plan, error, {}, payload_blocks, true);
 }
 
 bool PlanAppleCheckpointPublication(
@@ -910,19 +996,7 @@ bool PlanAppleCheckpointPublication(
     const AppleCheckpointKeylockerReplacement& keylocker)
 {
     return PlanAppleCheckpointPublicationWithKeylocker(source, checkpoint, request, out_plan,
-        out_error, keylocker, false);
-}
-
-bool PlanAppleCheckpointKeylockerInitialization(
-    const catalog::RandomAccessSource& source,
-    const catalog::ContainerCheckpointView& checkpoint,
-    const AppleCheckpointPublicationRequest& request,
-    AppleCheckpointPublicationPlan& out_plan,
-    std::string& out_error,
-    const AppleCheckpointKeylockerInitialization& keylocker)
-{
-    return PlanAppleCheckpointPublicationWithKeylocker(source, checkpoint, request, out_plan,
-        out_error, {keylocker.start_block, keylocker.block_count}, true);
+        out_error, keylocker);
 }
 
 bool PlanAppleCheckpointPublication(
@@ -958,6 +1032,9 @@ bool ExecuteAppleCheckpointPublication(
     {
         return false;
     }
+    // The files first: until the switch below, nothing on the drive points to them.
+    std::vector<WrittenPiece> file_data;
+    if (!WriteFileData(target, plan, file_data, out_error)) return false;
     if (std::any_of(plan.before_superblock_writes.begin(), plan.before_superblock_writes.end(),
             [&](const auto& write) { return write.bytes.size() != plan.block_size; }) ||
         !target.WriteBlocks(plan.before_superblock_writes))
@@ -973,34 +1050,12 @@ bool ExecuteAppleCheckpointPublication(
     {
         return Fail(out_error, "AppleCheckpointPrepublicationFlushFailed");
     }
-    if (!VerifyBatchAfterFlush(target, plan.before_superblock_writes, plan.block_size, out_error))
+    if (!VerifyFileData(target, file_data, plan.block_size, out_error) ||
+        !VerifyBatchAfterFlush(target, plan.before_superblock_writes, plan.block_size, out_error))
         return false;
     if (!VerifyGuards(target, plan))
     {
         return Fail(out_error, "AppleCheckpointGuardChanged");
-    }
-    // Fusion tier-2 anchor mirror, when the plan carries one: written and
-    // verified after the prepublication flush, then flushed again before the
-    // main switch. Crash order is deliberate: an interruption here leaves the
-    // tier-2 anchor at most one generation ahead, which the bind layer
-    // tolerates by selecting the main anchor; the main switch stays last so
-    // a main-ahead skew (unrecoverable without repair) cannot occur.
-    if (plan.fusion_tier2_anchor_write.has_value())
-    {
-        if (!AllowStage(stage_hook, "before-apple-fusion-anchor-mirror", out_error))
-        {
-            return false;
-        }
-        if (!WriteAndVerify(target, *plan.fusion_tier2_anchor_write, plan.block_size, out_error))
-        {
-            return false;
-        }
-        if (!target.Flush())
-        {
-            return Fail(out_error, "AppleCheckpointFusionAnchorFlushFailed");
-        }
-        if (!VerifyBatchAfterFlush(target, std::span(&*plan.fusion_tier2_anchor_write, 1), plan.block_size, out_error))
-            return false;
     }
     if (!AllowStage(
             stage_hook, "before-apple-checkpoint-switch", out_error))
@@ -1011,23 +1066,6 @@ bool ExecuteAppleCheckpointPublication(
             target, plan.superblock_write, plan.block_size, out_error))
     {
         return false;
-    }
-    // Fusion main anchor: the same new superblock bytes at block 0. Fusion
-    // rebinds require the anchor to match the selected checkpoint, while
-    // single-store selection ignores block-zero content; this write runs only
-    // for Fusion plans (mirror present), so single-store behavior is
-    // unchanged. It shares the switch's flush barrier: a crash before the
-    // barrier leaves the old generation rebindable, and anything after is
-    // forward-recovery territory (journal replay re-issues the identical
-    // bytes). The tier-2 anchor was already mirrored and flushed pre-switch.
-    if (plan.fusion_tier2_anchor_write.has_value())
-    {
-        auto anchor = plan.superblock_write;
-        anchor.physical_block = 0;
-        if (!WriteAndVerify(target, anchor, plan.block_size, out_error))
-        {
-            return false;
-        }
     }
     if (!AllowStage(stage_hook, "before-apple-final-flush", out_error))
     {
@@ -1040,14 +1078,6 @@ bool ExecuteAppleCheckpointPublication(
     if (!VerifyBatchAfterFlush(target, plan.before_superblock_writes, plan.block_size, out_error) ||
         !VerifyBatchAfterFlush(target, std::span(&plan.superblock_write, 1), plan.block_size, out_error))
         return false;
-    if (plan.fusion_tier2_anchor_write)
-    {
-        auto anchor = plan.superblock_write;
-        anchor.physical_block = 0;
-        if (!VerifyBatchAfterFlush(target, std::span(&*plan.fusion_tier2_anchor_write, 1), plan.block_size, out_error) ||
-            !VerifyBatchAfterFlush(target, std::span(&anchor, 1), plan.block_size, out_error))
-            return false;
-    }
     return true;
 }
 

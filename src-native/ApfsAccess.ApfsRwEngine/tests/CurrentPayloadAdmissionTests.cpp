@@ -1,4 +1,5 @@
 #include "AppleVolumeTransaction.h"
+#include "SnapshotTools.h"
 #include "ApfsExtendedRecordCodec.h"
 #include "TestFixtureBuilder.h"
 #include "../src/SnapshotPlanningSource.h"
@@ -441,7 +442,7 @@ void SnapshotTests() {
     {
         VectorRandomAccessSource source(fixture.image);
         AppleSnapshotCreateRequest request{101, "admission-control", 1700000000000000000ull};
-        AppleSnapshotCreatePlan plan;
+        AppleSnapshotPlan plan;
         Check(PlanAppleSnapshotCreate(source, fixture.checkpoint, request, plan, error), "public snapshot create: " + error);
         fixture.Publish(plan.commit.publication);
     }
@@ -464,8 +465,7 @@ void SnapshotTests() {
             }
         }
         AppleVolumeTransactionPlan plan;
-        const bool planned = sibling ? PlanAppleSnapshotSiblingTransaction(source, fixture.checkpoint, request, plan, error)
-            : PlanAppleSnapshotLiveTransaction(source, fixture.checkpoint, request, plan, error);
+        const bool planned = PlanWholeVolumeSave(source, fixture.checkpoint, request, plan, error);
         Check(planned, "snapshot-aware atime: " + error); fixture.Publish(plan.commit.publication);
         VectorRandomAccessSource after(fixture.image); AppleSnapshotRetentionView retained;
         Check(LoadAppleSnapshotRetention(after, fixture.checkpoint, retained, error) && retained.identities.size() == 1 &&

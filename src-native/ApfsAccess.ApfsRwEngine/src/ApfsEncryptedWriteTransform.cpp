@@ -41,35 +41,16 @@ EncryptedBlockWriteResult EncryptAppleMetadataBlock(
             out.error = EncryptedWriteError::ChecksumMismatch;
             return out;
         }
-        std::vector<std::byte> cipher(size);
-        const auto first_unit = physical_block * units;
-        for (std::size_t offset = 0; offset < size; offset += kUnitBytes)
+        auto cipher = crypto::XtsSectors(volume_key, physical_block * units, plaintext_block, crypto::XtsDirection::Encrypt);
+        if (!cipher)
         {
-            const auto unit = first_unit + offset / kUnitBytes;
-            std::array<std::byte, 16> tweak{};
-            for (unsigned i = 0; i < 8; ++i)
-                tweak[i] = static_cast<std::byte>(unit >> (8 * i));
-            auto piece = crypto::XtsTransform(volume_key, tweak,
-                plaintext_block.subspan(offset, kUnitBytes), crypto::XtsDirection::Encrypt);
-            if (!piece)
-            {
-                out = {};
-                out.error = piece.error == crypto::CryptoError::ResourceLimit ||
-                        piece.error == crypto::CryptoError::AllocationFailed
-                    ? EncryptedWriteError::ResourceLimit
-                    : EncryptedWriteError::CryptoFailure;
-                return out;
-            }
-            const auto& bytes = piece.bytes.Bytes();
-            if (bytes.size() != kUnitBytes)
-            {
-                out = {};
-                out.error = EncryptedWriteError::CryptoFailure;
-                return out;
-            }
-            std::memcpy(cipher.data() + offset, bytes.data(), kUnitBytes);
+            out.error = cipher.error == crypto::CryptoError::ResourceLimit ||
+                    cipher.error == crypto::CryptoError::AllocationFailed
+                ? EncryptedWriteError::ResourceLimit
+                : EncryptedWriteError::CryptoFailure;
+            return out;
         }
-        out.bytes = std::move(cipher);
+        out.bytes.assign(cipher.bytes.Bytes().begin(), cipher.bytes.Bytes().end());
         out.error = EncryptedWriteError::None;
         return out;
     }

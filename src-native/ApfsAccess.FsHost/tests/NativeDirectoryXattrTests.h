@@ -104,8 +104,14 @@ bool TestNativeDirectoryXattr(bool manifest)
     if (!Require(owner && owner->is_directory && owner->mode == dir.mode && owner->owner == dir.owner && owner->group == dir.group &&
         saved && saved->data == value && saved_acl && saved_acl->data == acl,
         "fresh image preserves edited folder bytes and original Mac permissions")) return false;
-    if (!Require(NT_SUCCESS(CB_Overwrite(&fs, created, 0, FALSE, 0, &info)) && info.FileSize == 0 &&
-        NT_SUCCESS(CB_SetDelete(&fs, created, nullptr, TRUE)), "folder attribute overwrite and delete")) return false;
+    const auto overwritten = CB_Overwrite(&fs, created, 0, FALSE, 0, &info);
+    const auto marked = CB_SetDelete(&fs, created, nullptr, TRUE);
+    if (!Require(NT_SUCCESS(overwritten) && info.FileSize == 0 && NT_SUCCESS(marked), "folder attribute overwrite and delete"))
+    {
+        std::fwprintf(stderr, L"overwrite=%lx size=%llu delete=%lx reason=%ls\n", static_cast<unsigned long>(overwritten),
+            info.FileSize, static_cast<unsigned long>(marked), c.runtime_recovery_reason.c_str());
+        return false;
+    }
     CB_Cleanup(&fs, created, nullptr, FspCleanupDelete);
     MetadataStore deleted(fixture.volume);
     return Require(deleted.PrepareNativeWritePath() && deleted.LookupCommittedInodeByPath(L"\\renamed") &&

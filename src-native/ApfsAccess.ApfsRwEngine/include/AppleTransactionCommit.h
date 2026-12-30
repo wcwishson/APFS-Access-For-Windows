@@ -22,36 +22,17 @@ struct AppleTransactionCommitRequest
     // Every main-pool block reserved by allocation_plan must be covered once,
     // and no other main-pool block may be supplied here.
     std::vector<AppleCheckpointPhysicalWrite> allocated_main_writes;
+    std::vector<AppleCheckpointFileData> file_data;
     // Optional replacements for non-spaceman ephemeral objects.
     std::vector<AppleCheckpointEphemeralObject> additional_ephemeral_objects;
-    // Typed snapshot planners only: request exact metadata retirement for this
-    // volume. Zero retains removed metadata; both modes independently prove
-    // serialized ownership, queues, exact counters, limits and recovery pins.
-    std::uint64_t snapshot_retirement_volume_oid = 0;
+    // The planner knows that nothing it releases belongs to a snapshot, so the snapshots need not be read here.
+    bool keeps_snapshots = false;
 };
 
 struct AppleTransactionCommitPlan
 {
     AppleCheckpointPublicationPlan publication;
 };
-
-struct AppleSnapshotRetirementProof
-{
-    std::vector<AppleSpacemanReleaseRequest> releases;
-    std::vector<std::uint64_t> source_metadata_blocks;
-    std::vector<AppleSpacemanReleaseRequest> source_owned_blocks;
-    std::uint64_t allocated_volume_blocks = 0;
-    std::uint64_t retired_volume_blocks = 0;
-    std::uint64_t retired_volume_payload_blocks = 0;
-};
-// Read-only, bounded before/serialized-after proof. Includes complete OMAP
-// versions and historical inventory closure; peers and explicit recovery pins
-// cannot be discharged. Existing unproven charge is never reset to a census.
-bool ProveAppleSnapshotRetirement(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint,
-    const AppleCheckpointPublicationPlan& publication, std::uint64_t volume_oid,
-    const std::vector<std::uint64_t>& required_checkpoint_xids,
-    AppleSnapshotRetirementProof& out_proof, std::string& out_error);
 
 struct AppleRecoveryCheckpointView
 {
@@ -120,15 +101,9 @@ bool LoadAppleSnapshotCheckpointOwners(const catalog::RandomAccessSource&,
     const catalog::AppleCheckpointView&,std::vector<std::uint64_t>&,
     std::vector<ApplePhysicalExtentRecord>&,std::string&);
 
-bool FindAppleSnapshotVolumeReplayBoundary(const catalog::RandomAccessSource&,const catalog::AppleCheckpointView&,
-    std::uint64_t volume_oid,std::uint64_t preimage_xid,AppleVolumeReplayBoundary&,std::string&);
-
 // Composes a verified spaceman allocation with staged payload/metadata and a
 // complete checkpoint-data generation. This function performs no writes.
-// Existing snapshots receive conservative metadata/payload ownership guards
-// and a staged serialized-ownership proof. This original entry point refuses
-// snapshot-bearing root replacement; the explicit preserving composer below
-// supports that profile. Snapshot WAL history and deletion remain refused.
+// A container with snapshots needs request.keeps_snapshots.
 bool PlanAppleTransactionCommit(
     const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint,
@@ -136,32 +111,13 @@ bool PlanAppleTransactionCommit(
     AppleTransactionCommitPlan& out_plan,
     std::string& out_error);
 
-// Narrow composer for replacing live roots while preserving every exact
-// snapshot identity and all retained bytes. No snapshot removal is authorized.
-bool PlanAppleSnapshotPreservingCommit(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    AppleTransactionCommitPlan& out_plan, std::string& out_error);
-
-// Exactly one inventory operation. The composer independently proves the
-// exact before/after views. Opt-in metadata retirement also requires the full
-// independent ownership/counter proof; recovery pins are independently read.
-struct AppleSnapshotInventoryChange
-{
-    std::optional<catalog::ApfsSnapshotIdentity> created;
-    std::optional<catalog::ApfsSnapshotIdentity> removed;
-};
-bool PlanAppleSnapshotInventoryCommit(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    const AppleSnapshotInventoryChange& change, AppleTransactionCommitPlan& out_plan,
-    std::string& out_error);
-
-// Planning-only serialized candidate for the ownership walk. It deliberately
-// cannot return an executable commit plan; public typed composers always prove
-// counters, queues and capacity independently before returning such a plan.
-bool PlanAppleSnapshotRetirementCandidate(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    const AppleSnapshotInventoryChange* change, AppleCheckpointPublicationPlan& out_publication,
-    std::string& out_error);
+// The complete ephemeral object set of the next checkpoint: the updated space
+// manager and free-queue nodes, every other object carried over, and the queue
+// nodes they replace retired. Allocator writes join the publication as well.
+bool PlanCheckpointEphemeralObjects(const catalog::RandomAccessSource& source,
+    const catalog::AppleCheckpointView& checkpoint, const catalog::AppleSpacemanView& updated_spaceman,
+    const std::vector<AppleSpacemanPlannedWrite>& writes, const std::vector<AppleCheckpointEphemeralObject>& additional,
+    std::uint64_t transaction_xid, AppleCheckpointPublicationRequest& publication, std::string& out_error);
 
 // Explicit snapshot-aware read-only recovery census. Includes every historical
 // snapshot owner and resolved live UPDATE layer, then uses the same allocation,

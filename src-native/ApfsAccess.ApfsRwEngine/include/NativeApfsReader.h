@@ -1,7 +1,6 @@
 #pragma once
 
 #include "BlockDevice.h"
-#include "BtreeMutationCodec.h"
 #include "MetadataStore.h"
 #include "ApfsNameCodec.h"
 #include "RandomAccessSource.h"
@@ -35,103 +34,32 @@ struct NativeApfsVolumeProjection
     ApfsNamePolicy name_policy{};
     std::vector<MetadataStore::InodeRecord> inodes;
     std::vector<MetadataStore::DirectoryLink> directory_links;
-    std::vector<BtreeRecord> btree_records;
     std::unordered_map<std::uint64_t, std::map<std::string, AppleXattrRecord>> extended_attributes_by_inode;
     std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<MetadataStore::FileExtent>>> attribute_stream_extents;
     std::unordered_map<std::uint64_t, std::vector<MetadataStore::FileExtent>> read_extents_by_inode;
-    // Firmlink marker census: opaque `com.apple.fs.firmlink` attributes
-    // observed during projection. Reported only; the projection never
-    // interprets payloads, resolves paths, or builds routes from them.
-    std::uint64_t firmlink_markers_unsupported = 0;
 };
 
-// Distinct immutable result: no implicit conversion to a writable live view.
-// Physical byte addresses/blocks in View() are relative to the supplied source;
-// identity locations remain relative to its exact store window. No writer token.
-class NativeApfsSnapshotProjection final
+// Which snapshot to read: by its number or, when that is zero, by its name. The rest is filled in when it is found.
+struct NativeSnapshotSelection
 {
-public:
-    const catalog::ApfsSnapshotInfo& Snapshot() const noexcept { return snapshot_; }
-    const NativeApfsVolumeProjection& View() const noexcept { return view_; }
-private:
-    friend class NativeApfsReader;
-    catalog::ApfsSnapshotInfo snapshot_;
-    NativeApfsVolumeProjection view_;
+    std::string container_uuid_hex;
+    std::uint64_t volume_object_id = 0;
+    std::uint64_t xid = 0;
+    std::string name_utf8;
+    std::string volume_name_utf8;
+    std::uint64_t store_offset_bytes = 0; // Found: where the container starts on the device.
 };
 
 class NativeApfsReader
 {
 public:
-    [[nodiscard]] static bool ValidateObservationalFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-        const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        std::string& error);
-    [[nodiscard]] static bool TryProjectObservationalFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-        const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error);
-    // Read-only directory7 references are checked against literal IS_PURGEABLE
-    // regular inodes, then excluded from ordinary namespace/link counts. Names
-    // remain opaque; reserved inode xfield15 is not admitted. No OS policy or
-    // mutation authority. The caller authenticates the complete FS-tree walk.
-    [[nodiscard]] static bool TryProjectMarkedReferenceFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-        const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error);
-    // Source-free reuse of the strict namespace/link, stream and attribute
-    // validators. Records must be a complete authoritative FS-tree walk.
-    // This authenticates no checkpoint and grants no read/write capability.
-    // Requires an operation budget; publishes no partial projection on failure.
-    // Conservatively refuses inode xfields other than name/dstream/sparse bytes,
-    // nonzero xfield flags, directory xfields and unknown inode/xattr flags.
-    [[nodiscard]] static bool ValidateOrdinaryFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        std::string& out_error);
-
-    // Same source-free checks, with the historical clone hint admitted only on
-    // regular files in a backup-role graph. This grants no writer capability;
-    // the caller must prove checkpoint, allocator and snapshot retention scope.
-    [[nodiscard]] static bool ValidateBackupWriterFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        std::string& out_error);
-
-    // Historical-only codec admission on the same strict backup metadata
-    // profile. Caller must first prove canonical snapshot ownership/exclusion;
-    // source is the bounded, zero-based whole store owning these exact records.
-    [[nodiscard]] static bool ValidateBackupHistoricalFileSystemRecords(
-        const catalog::RandomAccessSource& source,
-        const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        std::string& out_error);
-
-    // Same validators and complete-walk preconditions as the discard wrapper.
-    // Extents in this source-free result are STORE-relative. Pair only with the
-    // admitted zero-based store view, never a parent source and nonzero window.
-    // Ownership/allocator and exact-checkpoint admission remain caller duties.
-    [[nodiscard]] static bool TryProjectOrdinaryFileSystemRecords(
-        const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& out_projection, std::string& out_error);
-
-    // Requires a stable read-only source for the operation and subsequent data
-    // reads. Explicit snapshot identity only; this never loads a live fallback.
-    // Shares source.ReadBudget(), or installs one bounded operation allowance.
-    // On failure resets out_projection, including late namespace/extent errors.
-    // Bounded subset: complete KIND_NEW extentref graph, ordinary streams with
-    // explicit hole coverage and supported external xattrs. Compressed default
-    // forks require canonical historical decmpfs/fork ownership and codec framing;
-    // byte decoding remains bounded and fail-closed on the immutable store.
-    // The store window must equal NXSB geometry and start on a block boundary.
+    // One snapshot, read as its volume is read: the file tree it kept, found through the volume's object
+    // map as it was then. What a snapshot shows never changes, so the volume may be in use.
     [[nodiscard]] static bool TryLoadSnapshotProjection(
-        const catalog::RandomAccessSource& source,
-        const catalog::ApfsSnapshotIdentity& expected,
-        std::shared_ptr<const NativeApfsSnapshotProjection>& out_projection,
-        std::string& out_error);
+        const BlockDevice& device,
+        NativeSnapshotSelection& snapshot,
+        NativeApfsVolumeProjection& out_projection,
+        std::wstring& out_error);
 
     // Optional shared cumulative parser allowance, attached before cataloging.
     // Budgeted calls require complete namespace and attribute ownership walks.
@@ -145,30 +73,11 @@ public:
         std::shared_ptr<catalog::ApfsReadBudget> budget = {});
 
 private:
-    static bool ProjectReadOnlyRecordsWithAdmission(const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        std::uint64_t routed_address_blocks, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error, bool observational,
-        bool backup_clone_hint = false,
-        const catalog::RandomAccessSource* historical_compression_source = nullptr);
-    static bool ProjectReadOnlyRecordsWithProfile(const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        std::uint64_t routed_address_blocks, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error, bool observational,
-        bool backup_clone_hint, const catalog::RandomAccessSource* historical_compression_source,
-        bool fusion_private_namespace, bool marked_reference_namespace = false);
     static bool ProjectFileSystemTreeWithAdmission(const std::vector<catalog::BtreeRecord>& records,
         std::uint32_t block_size, std::uint64_t total_blocks, std::uint64_t xid,
         const ApfsNamePolicy& name_policy, NativeApfsVolumeProjection& projection,
         bool require_complete_namespace, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational,
-        bool backup_clone_hint = false);
-    static bool ProjectFileSystemTreeWithProfile(const std::vector<catalog::BtreeRecord>& records,
-        std::uint32_t block_size, std::uint64_t total_blocks, std::uint64_t xid,
-        const ApfsNamePolicy& name_policy, NativeApfsVolumeProjection& projection,
-        bool require_complete_namespace, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational,
-        bool backup_clone_hint, bool fusion_private_namespace, bool marked_reference_namespace = false);
+        std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational);
     friend class MetadataStore;
     friend struct NativeCheckpointHandoffTestAccess;
     struct ValidatedCheckpointProjection
@@ -200,18 +109,7 @@ private:
         std::uint64_t volume_object_id, NativeApfsVolumeProjection& projection,
         std::wstring& error, std::optional<std::uint64_t> exact_checkpoint_xid,
         std::shared_ptr<catalog::ApfsReadBudget> budget,
-        const ValidatedCheckpointProjection* context);
-    friend class ApfsFusionReadSession;
-    static bool ProjectFusionReadOnlyRecords(const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        std::uint64_t routed_address_blocks,
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error);
-    static bool ProjectReadOnlyRecords(const std::vector<catalog::BtreeRecord>& records,
-        const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-        std::uint64_t routed_address_blocks,
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-        NativeApfsVolumeProjection& projection, std::string& error);
+        const ValidatedCheckpointProjection* context, NativeSnapshotSelection* snapshot = nullptr);
     struct ObjectMapValue
     {
         std::uint32_t flags = 0;
@@ -318,9 +216,12 @@ private:
         std::vector<RawBtreeRecord>& out_records,
         ProjectionLookupCache* cache = nullptr);
 
-    [[nodiscard]] static bool ParseVolumeSuperblock(
-        const std::vector<std::byte>& block,
-        VolumeSuperblock& out_superblock);
+    // Where the large attributes in these records are. One whose records are incomplete is left out.
+    [[nodiscard]] static bool LocateLargeAttributes(
+        const std::vector<RawBtreeRecord>& records,
+        std::uint32_t block_size,
+        std::uint64_t block_count,
+        NativeApfsVolumeProjection& projection);
 
     [[nodiscard]] static bool ProjectFileSystemTree(
         const std::vector<RawBtreeRecord>& records,

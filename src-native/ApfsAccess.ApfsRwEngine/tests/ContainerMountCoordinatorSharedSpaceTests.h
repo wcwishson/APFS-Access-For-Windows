@@ -72,7 +72,7 @@ MetadataStore::MutationRequest Create(const wchar_t* path)
     return request;
 }
 
-bool TestIdentitiesAndLegacy()
+bool TestIdentities()
 {
     auto coordinator = Open("shared-space-identities", false);
     if (!coordinator) return false;
@@ -101,12 +101,6 @@ bool TestIdentitiesAndLegacy()
         !coordinator->LookupSharedSpace({}, 101) && !coordinator->LookupSharedSpace(uuid + "0", 101) &&
         !coordinator->LookupSharedSpace(uuid, 0) && !coordinator->LookupSharedSpace(uuid, 999),
         "shared-space: missing, malformed, wrong-container and unknown-volume identities are unknown");
-    const auto legacy_image = MakeRunDir("shared-space-legacy") / "legacy.raw";
-    if (!Require(WriteTwoVolumeImage(legacy_image), "shared-space: legacy fixture")) return false;
-    std::string error;
-    auto legacy = OpenFixtureCoordinator(legacy_image, error);
-    ok &= Require(legacy && !legacy->LookupSharedSpace(legacy->ContainerUuidHex(), 101),
-        "shared-space: private legacy accounting remains unknown");
     return ok;
 }
 
@@ -142,8 +136,10 @@ bool TestSiblingPublicationAndStaleRefresh()
     std::string error;
     ok &= Require(apfsaccess::catalog::TryProjectAppleSharedSpace(
         *alpha_store->AuthoritativeAppleCheckpointView(), expected, error) &&
-        alpha->total_bytes == expected.total.bytes && alpha->available_bytes == expected.volumes[0].available.bytes,
-        "shared-space: exactly reuses checked projection");
+        alpha->total_bytes == expected.total.bytes && alpha->available_bytes == expected.volumes[0].available.bytes +
+            expected.returning_blocks * expected.allocation_unit_bytes -
+            (std::min)(8ull << 20, expected.total.blocks / 64 * expected.allocation_unit_bytes),
+        "shared-space: reports the checked projection without the space kept for cleaning up");
     ok &= Require(coordinator->RefreshCheckpointFromSession(102, error), "shared-space: stale refresh retains existing contract");
     const auto after_stale = coordinator->LookupSharedSpace(uuid, 101);
     ok &= Require(after_stale && after_stale->checkpoint_xid == alpha->checkpoint_xid &&

@@ -45,34 +45,6 @@ public:
         bool cancel_deferred_close = false;
     };
 
-    struct StageForegroundMutationRequest
-    {
-        bool native_write_enabled = false;
-        bool metadata_store_available = false;
-        std::size_t pending_mutation_count = 0;
-        std::size_t dirty_limit = 0;
-    };
-
-    struct StageForegroundMutationDecision
-    {
-        bool should_stage = false;
-        bool should_drain_dirty_limit = false;
-    };
-
-    struct StagePayloadRangeRequest
-    {
-        bool native_write_enabled = false;
-        bool metadata_store_available = false;
-        bool payload_available = false;
-        std::uint64_t payload_bytes = 0;
-        bool prepared_payload_write_through_enabled = false;
-    };
-
-    struct StagePayloadRangeDecision
-    {
-        bool should_write_through = false;
-    };
-
     struct ForegroundPayloadStorageRequest
     {
         bool native_write_enabled = false;
@@ -81,7 +53,6 @@ public:
         bool payload_available = false;
         bool named_stream = false;
         std::uint64_t payload_bytes = 0;
-        bool mirror_hydration_file = false;
     };
 
     struct ForegroundPayloadStorageDecision
@@ -113,29 +84,11 @@ public:
         std::uint32_t in_flight_mutation_callbacks = 0;
     };
 
-    struct AbortOrFailClosedRequest
-    {
-        bool abort_requested = false;
-        bool fail_closed_policy = false;
-    };
-
-    struct AbortOrFailClosedDecision
-    {
-        bool should_abort = false;
-        bool should_fail_closed = false;
-    };
-
-    [[nodiscard]] static StageForegroundMutationDecision StageForegroundMutation(
-        const StageForegroundMutationRequest& request) noexcept;
-    [[nodiscard]] static StagePayloadRangeDecision StagePayloadRange(
-        const StagePayloadRangeRequest& request) noexcept;
     [[nodiscard]] static ForegroundPayloadStorageDecision PlanForegroundPayloadStorage(
         const ForegroundPayloadStorageRequest& request) noexcept;
     [[nodiscard]] static BarrierDecision RequestBarrier(const CommitRequest& request);
     [[nodiscard]] static DrainDecision DrainNow(const BarrierDecision& barrier) noexcept;
     [[nodiscard]] static DirtyStatus SnapshotDirtyStatus(const DirtyStatusInput& input) noexcept;
-    [[nodiscard]] static AbortOrFailClosedDecision AbortOrFailClosed(
-        const AbortOrFailClosedRequest& request) noexcept;
     [[nodiscard]] static CommitUrgency ClassifyCommitRequest(const CommitRequest& request);
     [[nodiscard]] static bool ShouldCancelDeferredCloseBeforeDrain(CommitUrgency urgency) noexcept;
 };

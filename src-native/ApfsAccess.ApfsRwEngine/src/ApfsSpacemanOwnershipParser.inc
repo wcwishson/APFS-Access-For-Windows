@@ -1,71 +1,10 @@
 // Included only inside ApfsFormat.cpp's private namespace. Both entry points
 // share checksum, object identity, ephemeral B-tree, bitmap and budget machinery.
-bool ValidateFusionAllocationGraph(const ApfsFusionStore& store,
-    const AppleSpacemanView& view, const std::unordered_set<std::uint64_t>& live,
-    std::string& error)
-{
-    const auto& nx = store.Checkpoint().superblock;
-    const auto& pool = view.internal_pool;
-    const auto tier_base = kFusionTier2ByteAddress / nx.block_size;
-    const auto allocated = [&](std::uint64_t encoded) {
-        const std::size_t device = encoded >= tier_base ? 1 : 0;
-        const auto local = encoded - (device ? tier_base : 0);
-        if (local >= view.devices[device].block_count) return false;
-        const auto index = (device ? view.devices[0].chunk_count : 0) + local / view.blocks_per_chunk;
-        if (index >= view.chunks.size()) return false;
-        const auto& chunk = view.chunks[static_cast<std::size_t>(index)];
-        return chunk.device_index == device && local >= chunk.start_block &&
-            local - chunk.start_block < chunk.block_count &&
-            BitmapBitSet(chunk.allocation_bitmap, local - chunk.start_block);
-    };
-    // These ranges cannot contain allocator metadata or deferred main/tier frees.
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> reserved = {
-        {0, 1}, {tier_base, 1},
-        {nx.xp_desc_base_block, nx.xp_desc_block_count},
-        {nx.xp_data_base_block, nx.xp_data_block_count},
-        {nx.fusion_writeback_start, nx.fusion_writeback_blocks},
-        {nx.fusion_middle_tree_oid, 1},
-        {pool.bitmap_base_block, pool.bitmap_block_count},
-        {pool.base_block, pool.block_count}
-    };
-    std::sort(reserved.begin(), reserved.end());
-    for (std::size_t i = 0; i < reserved.size(); ++i)
-    {
-        const auto [base, count] = reserved[i];
-        FusionRoute route;
-        if (count > UINT64_MAX / nx.block_size ||
-            !store.MapPhysical(base, 0, count * nx.block_size, route, error))
-        { error = "FusionAllocationReservedRangeInvalid"; return false; }
-        if (i && base - reserved[i - 1].first < reserved[i - 1].second)
-        { error = "FusionAllocationReservedRangeOverlap"; return false; }
-        if (!Materialize(store, count, 0)) return false;
-        for (std::uint64_t block = base; block < base + count; ++block)
-            if (!allocated(block))
-            { error = "FusionAllocationReservedBlockFree"; return false; }
-    }
-    for (const auto block : live)
-        if (!allocated(block))
-        { error = "FusionAllocationMetadataBlockFree"; return false; }
-    for (const auto& bitmap : pool.active_bitmaps)
-        if (live.contains(bitmap.physical_block))
-        { error = "FusionAllocationBitmapOwnershipOverlap"; return false; }
-    for (std::size_t q = 0; q < view.free_queues.size(); ++q)
-        for (const auto& entry : view.free_queues[q].entries)
-            for (const auto& [base, count] : reserved)
-            {
-                if (q == 0 && base == pool.base_block) continue;
-                if (entry.physical_block < base + count && base < entry.physical_block + entry.block_count)
-                { error = "FusionAllocationFreeQueueReservedOverlap"; return false; }
-            }
-    return true;
-}
-
 bool LoadAppleSpacemanOwnershipViewImpl(
     const RandomAccessSource& source,
     const ContainerCheckpointView& checkpoint,
     AppleSpacemanView& out_view,
-    std::string& out_error,
-    const ApfsFusionStore* fusion = nullptr)
+    std::string& out_error)
 {
     out_view = AppleSpacemanView{};
     const auto& nxsb = checkpoint.superblock;
@@ -93,7 +32,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             spaceman_mapping->physical_block, spaceman_mapping->size_bytes,
             nxsb.spaceman_oid, nxsb.xid, kObjectEphemeral,
             kObjectTypeSpaceman, 0, "AppleSpaceman", out_view.object,
-            out_view.bytes, out_error, fusion != nullptr))
+            out_view.bytes, out_error))
     {
         return false;
     }
@@ -144,24 +83,22 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         device.address_offset = ReadU32LE(out_view.bytes, base + 0x20).value_or(0);
     }
     const auto& tier2 = out_view.devices[1];
-    if (!fusion && (tier2.block_count != 0 || tier2.chunk_count != 0 ||
+    if (tier2.block_count != 0 || tier2.chunk_count != 0 ||
         tier2.cib_count != 0 || tier2.cab_count != 0 ||
-        tier2.free_count != 0))
+        tier2.free_count != 0)
     {
         out_error = "AppleSpacemanTier2Unsupported";
         return false;
     }
     auto& main_device = out_view.devices[0];
-    const std::size_t device_count = fusion ? 2 : 1;
-    for (std::size_t index = 0; index < device_count; ++index)
+    constexpr std::size_t device_count = 1;
     {
-        const auto& device = out_view.devices[index];
+        const auto& device = main_device;
         const auto chunks = device.block_count / out_view.blocks_per_chunk +
             (device.block_count % out_view.blocks_per_chunk != 0);
         const auto cibs = chunks / out_view.chunks_per_cib +
             (chunks % out_view.chunks_per_cib != 0);
-        const auto expected_blocks = fusion ? fusion->Members()[index].total_blocks : nxsb.block_count;
-        if (device.block_count != expected_blocks || device.chunk_count != chunks ||
+        if (device.block_count != nxsb.block_count || device.chunk_count != chunks ||
             device.cib_count != cibs || !cibs || device.free_count > device.block_count)
         {
             out_error = "AppleSpacemanDeviceGeometryInvalid";
@@ -202,49 +139,9 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         return false;
     }
 
-    // Fusion variable arrays must lie after the fixed structure, be aligned,
-    // and be disjoint. The older single-device parser keeps its existing profile.
     const auto in_pool = [&](std::uint64_t block) {
         return block >= pool.base_block && block - pool.base_block < pool.block_count;
     };
-    if (fusion)
-    {
-        std::uint64_t allocation_objects = 0;
-        for (const auto& device : out_view.devices)
-            allocation_objects += device.chunk_count + device.cib_count + device.cab_count;
-        if (out_view.internal_pool_bitmap_transaction_multiplier != 16 ||
-            allocation_objects > UINT64_MAX / 3 || pool.block_count != allocation_objects * 3)
-        { out_error = "FusionAllocationInternalPoolProfileUnsupported"; return false; }
-        if (out_view.version > 1 ||
-            ReadU64LE(out_view.bytes, 0xB8).value_or(1) ||
-            ReadU64LE(out_view.bytes, 0xC0).value_or(1) ||
-            std::any_of(out_view.bytes.begin() + 0x158,
-                out_view.bytes.begin() + out_view.structure_size,
-                [](std::byte value) { return value != std::byte{0}; }))
-        { out_error = "FusionAllocationExtendedProfileUnsupported"; return false; }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> tables;
-        const auto table = [&](std::uint64_t offset, std::uint64_t count, std::uint64_t width) {
-            if (!count || offset < out_view.structure_size || offset % width ||
-                !ByteRangeFits(offset, count, width, out_view.bytes.size())) return false;
-            tables.emplace_back(offset, offset + count * width);
-            return true;
-        };
-        for (const auto& device : out_view.devices)
-            if (!table(device.address_offset, device.cab_count ? device.cab_count : device.cib_count, 8))
-            { out_error = "FusionAllocationAddressTableInvalid"; return false; }
-        if (!table(pool.bitmap_xid_offset, pool.bitmap_size_blocks, 8) ||
-            !table(pool.bitmap_index_offset, pool.bitmap_size_blocks, 2) ||
-            !table(pool.bitmap_free_next_offset, pool.bitmap_block_count, 2))
-        { out_error = "FusionAllocationBitmapTableInvalid"; return false; }
-        std::sort(tables.begin(), tables.end());
-        for (std::size_t i = 1; i < tables.size(); ++i)
-            if (tables[i].first < tables[i - 1].second)
-            { out_error = "FusionAllocationTableOverlap"; return false; }
-        if (pool.base_block < pool.bitmap_base_block + pool.bitmap_block_count &&
-            pool.bitmap_base_block < pool.base_block + pool.block_count)
-        { out_error = "FusionAllocationPoolOverlap"; return false; }
-    }
-
     std::unordered_set<std::uint16_t> active_bitmap_indices;
     for (std::uint32_t index = 0; index < pool.bitmap_size_blocks; ++index)
     {
@@ -268,14 +165,6 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         {
             out_error = "AppleSpacemanInternalPoolBitmapUnreadable";
             return false;
-        }
-        if (fusion)
-        {
-            const auto used_bits = (std::min)(bitmap_capacity,
-                pool.block_count - static_cast<std::uint64_t>(index) * bitmap_capacity);
-            if (CountBitmapBits(bitmap.bytes, static_cast<std::uint32_t>(bitmap_capacity)) !=
-                CountBitmapBits(bitmap.bytes, static_cast<std::uint32_t>(used_bits)))
-            { out_error = "FusionAllocationInternalBitmapPadding"; return false; }
         }
         pool.active_bitmaps.push_back(std::move(bitmap));
     }
@@ -331,10 +220,6 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         queue.tree_oid = ReadU64LE(out_view.bytes, base + 0x08).value_or(0);
         queue.oldest_xid = ReadU64LE(out_view.bytes, base + 0x10).value_or(0);
         queue.tree_node_limit = ReadU16LE(out_view.bytes, base + 0x18).value_or(0);
-        if (fusion && (ReadU16LE(out_view.bytes, base + 0x1A).value_or(1) ||
-            ReadU32LE(out_view.bytes, base + 0x1C).value_or(1) ||
-            ReadU64LE(out_view.bytes, base + 0x20).value_or(1)))
-        { out_error = "FusionAllocationFreeQueueReservedFields"; return false; }
         out_view.free_queue_oids[index] = queue.tree_oid;
         if (queue.tree_oid == 0)
         {
@@ -368,7 +253,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
                 mapping->size_bytes, queue.tree_oid, nxsb.xid,
                 kObjectEphemeral, kObjectTypeBtree,
                 kObjectTypeSpacemanFreeQueue, "AppleSpacemanFreeQueue",
-                queue.root, queue_bytes, out_error, fusion != nullptr))
+                queue.root, queue_bytes, out_error))
         {
             return false;
         }
@@ -509,7 +394,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
                 out_view.cibs_per_cab - 1) / out_view.cibs_per_cab;
         if (device.cab_count != expected_cab_count ||
             !ByteRangeFits(device.address_offset, device.cab_count,
-                sizeof(std::uint64_t), fusion ? out_view.bytes.size() : out_view.structure_size))
+                sizeof(std::uint64_t), out_view.bytes.size())) // after the fixed structure, as for smaller drives
         {
             out_error = "AppleSpacemanCabAddressTableInvalid";
             return false;
@@ -520,7 +405,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             if (!Materialize(source, 1, sizeof(AppleSpacemanCabView) + sizeof(std::uint64_t))) return false;
             const auto cab_block = ReadU64LE(out_view.bytes,
                 device.address_offset + static_cast<std::size_t>(cab_index) * 8).value_or(0);
-            if (cab_block == 0 || (fusion && !in_pool(cab_block)) || !ownership_blocks.insert(cab_block).second)
+            if (cab_block == 0 || !ownership_blocks.insert(cab_block).second)
             {
                 out_error = "AppleSpacemanCabAddressInvalid";
                 return false;
@@ -529,7 +414,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             if (!ReadAppleObject(source, nxsb.block_size, cab_block,
                     nxsb.block_size, cab_block, nxsb.xid, kObjectPhysical,
                     kObjectTypeSpacemanCab, 0, "AppleSpacemanCab",
-                    cab.object, cab.bytes, out_error, fusion != nullptr))
+                    cab.object, cab.bytes, out_error))
             {
                 return false;
             }
@@ -564,11 +449,12 @@ bool LoadAppleSpacemanOwnershipViewImpl(
 
     std::uint64_t expected_chunk_start = 0;
     std::uint64_t total_free_count = 0;
+    const auto known_chunks = source.KnownChunks();
     for (std::uint32_t cib_index = 0; cib_index < device.cib_count; ++cib_index)
     {
         if (!Materialize(source, 1, sizeof(AppleSpacemanCibView) + sizeof(std::uint64_t))) return false;
         const auto cib_block = cib_blocks[cib_index];
-        if (cib_block == 0 || (fusion && !in_pool(cib_block)) || !ownership_blocks.insert(cib_block).second)
+        if (cib_block == 0 || !ownership_blocks.insert(cib_block).second)
         {
             out_error = "AppleSpacemanCibAddressInvalid";
             return false;
@@ -577,7 +463,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         if (!ReadAppleObject(source, nxsb.block_size, cib_block, nxsb.block_size,
                 cib_block, nxsb.xid, kObjectPhysical,
                 kObjectTypeSpacemanCib, 0, "AppleSpacemanCib", cib.object,
-                cib.bytes, out_error, fusion != nullptr))
+                cib.bytes, out_error))
         {
             return false;
         }
@@ -595,7 +481,19 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             out_error = "AppleSpacemanCibGeometryInvalid";
             return false;
         }
-        std::uint64_t max_chunk_xid = 0;
+        // A read limit counts each block by itself.
+        std::unordered_map<std::uint64_t, std::vector<std::byte>> ahead;
+        if (!source.ReadBudget())
+        {
+            std::vector<std::uint64_t> wanted;
+            for (std::size_t i = 0; i < chunk_count; ++i)
+            {
+                const auto block = ReadU64LE(cib.bytes, 0x40 + i * 0x20).value_or(0);
+                const auto at = out_view.chunks.size() + i;
+                if (block && !(known_chunks && at < known_chunks->size() && (*known_chunks)[at].bitmap_block == block)) wanted.push_back(block);
+            }
+            ahead = ReadBlocksTogether(source, nxsb.block_size, main_device.block_count, std::move(wanted));
+        }
         for (std::uint32_t chunk_index = 0; chunk_index < chunk_count; ++chunk_index)
         {
             if (!Materialize(source, 1, sizeof(AppleSpacemanChunkView) +
@@ -603,7 +501,6 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             const std::size_t base = 0x28 + static_cast<std::size_t>(chunk_index) * 0x20;
             AppleSpacemanChunkView chunk;
             chunk.xid = ReadU64LE(cib.bytes, base).value_or(0);
-            max_chunk_xid = (std::max)(max_chunk_xid, chunk.xid);
             chunk.start_block = ReadU64LE(cib.bytes, base + 0x08).value_or(0);
             chunk.block_count = ReadU32LE(cib.bytes, base + 0x10).value_or(0);
             chunk.free_count = ReadU32LE(cib.bytes, base + 0x14).value_or(0);
@@ -614,7 +511,7 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             const std::uint32_t expected_blocks = static_cast<std::uint32_t>(
                 (std::min)(static_cast<std::uint64_t>(out_view.blocks_per_chunk),
                     device.block_count - expected_chunk_start));
-            if (chunk.xid == 0 || chunk.xid > nxsb.xid || (fusion && chunk.xid > cib.object.xid) ||
+            if (chunk.xid == 0 || chunk.xid > nxsb.xid || 
                 chunk.start_block != expected_chunk_start ||
                 chunk.block_count != expected_blocks ||
                 chunk.free_count > chunk.block_count)
@@ -632,21 +529,27 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             }
             else
             {
-                if ((fusion && !in_pool(chunk.bitmap_block)) ||
-                    !ownership_blocks.insert(chunk.bitmap_block).second ||
-                    !ReadRawAppleBlock(source, nxsb.block_size,
-                        main_device.block_count, chunk.bitmap_block,
-                        chunk.allocation_bitmap))
+                const bool own = ownership_blocks.insert(chunk.bitmap_block).second;
+                if (const auto* old = KnownChunk(known_chunks, out_view.chunks.size(), chunk); own && old)
                 {
-                    out_error = "AppleSpacemanChunkBitmapInvalid";
-                    return false;
+                    chunk.allocation_bitmap = old->allocation_bitmap;
                 }
-                const std::uint32_t allocated =
-                    CountBitmapBits(chunk.allocation_bitmap, fusion ? nxsb.block_size * 8 : chunk.block_count);
-                if (allocated != chunk.block_count - chunk.free_count)
+                else
                 {
-                    out_error = "AppleSpacemanChunkFreeCountMismatch";
-                    return false;
+                    std::vector<std::byte> bits;
+                    if (const auto read = ahead.find(chunk.bitmap_block); read != ahead.end()) bits = std::move(read->second);
+                    if (!own || (bits.empty() && !ReadRawAppleBlock(source, nxsb.block_size, main_device.block_count, chunk.bitmap_block, bits)))
+                    {
+                        out_error = "AppleSpacemanChunkBitmapInvalid";
+                        return false;
+                    }
+                    if (CountBitmapBits(bits, chunk.block_count) != chunk.block_count - chunk.free_count)
+                    {
+                        out_error = "AppleSpacemanChunkFreeCountMismatch";
+                        return false;
+                    }
+                    chunk.allocation_bitmap = chunk.free_count == 0 && chunk.block_count == bits.size() * 8
+                        ? ChunkBits::Full(bits.size()) : ChunkBits(std::move(bits));
                 }
             }
             total_free_count += chunk.free_count;
@@ -654,11 +557,6 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             cib.chunk_indices.push_back(out_view.chunks.size());
             out_view.chunks.push_back(std::move(chunk));
         }
-        if (fusion && max_chunk_xid != cib.object.xid)
-        { out_error = "FusionAllocationCibGenerationMismatch"; return false; }
-        if (fusion && device.cab_count &&
-            cib.object.xid > device.cabs[cib_index / out_view.cibs_per_cab].object.xid)
-        { out_error = "FusionAllocationCibNewerThanCab"; return false; }
         device.cibs.push_back(std::move(cib));
     }
     if (expected_chunk_start != device.block_count ||
@@ -668,16 +566,6 @@ bool LoadAppleSpacemanOwnershipViewImpl(
         out_error = "AppleSpacemanDeviceFreeCountMismatch";
         return false;
     }
-    if (fusion)
-        for (const auto& cab : device.cabs)
-        {
-            std::uint64_t max_cib_xid = 0;
-            for (std::size_t i = 0; i < cab.cib_blocks.size(); ++i)
-                max_cib_xid = (std::max)(max_cib_xid,
-                    device.cibs[static_cast<std::size_t>(cab.index) * out_view.cibs_per_cab + i].object.xid);
-            if (max_cib_xid != cab.object.xid)
-            { out_error = "FusionAllocationCabGenerationMismatch"; return false; }
-        }
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> queued_ranges;
     for (std::size_t queue_index = 0;
@@ -685,24 +573,19 @@ bool LoadAppleSpacemanOwnershipViewImpl(
     {
         for (const auto& entry : out_view.free_queues[queue_index].entries)
         {
-            const auto tier_base = kFusionTier2ByteAddress / nxsb.block_size;
-            const std::size_t device_index = fusion && entry.physical_block >= tier_base ? 1 : 0;
-            const auto local_start = entry.physical_block - (device_index ? tier_base : 0);
-            const auto& device = out_view.devices[device_index];
+            const auto local_start = entry.physical_block;
             if (entry.physical_block > std::numeric_limits<std::uint64_t>::max() - entry.block_count ||
-                !BlockRangeFits(local_start, entry.block_count, device.block_count))
+                !BlockRangeFits(local_start, entry.block_count, main_device.block_count))
             { out_error = "AppleSpacemanFreeQueueRangeInvalid"; return false; }
             const auto range_end = entry.physical_block + entry.block_count;
-            const bool in_internal_pool = !device_index && in_pool(local_start) &&
+            const bool in_internal_pool = in_pool(local_start) &&
                 entry.block_count <= pool.base_block + pool.block_count - local_start;
-            const bool overlaps_pool = !device_index && local_start < pool.base_block + pool.block_count &&
+            const bool overlaps_pool = local_start < pool.base_block + pool.block_count &&
                 pool.base_block < local_start + entry.block_count;
             if ((queue_index == 0 && !in_internal_pool) ||
-                (queue_index == 1 && (device_index || overlaps_pool)) ||
-                (queue_index == 2 && (!fusion || device_index != 1)))
+                (queue_index == 1 && overlaps_pool) ||
+                queue_index == 2)
             { out_error = "AppleSpacemanFreeQueuePoolMismatch"; return false; }
-            // Charge the per-block ownership walk, including ranges represented by one record.
-            if (fusion && !Materialize(source, entry.block_count, 0)) return false;
             for (std::uint64_t block = entry.physical_block;
                  block < range_end; ++block)
             {
@@ -714,15 +597,12 @@ bool LoadAppleSpacemanOwnershipViewImpl(
                 }
                 else
                 {
-                    const auto local = block - (device_index ? tier_base : 0);
-                    const auto chunk_index = (device_index ? main_device.chunk_count : 0) +
-                        local / out_view.blocks_per_chunk;
+                    const auto chunk_index = block / out_view.blocks_per_chunk;
                     if (chunk_index < out_view.chunks.size())
                     {
                         const auto& chunk = out_view.chunks[static_cast<std::size_t>(chunk_index)];
-                        marked_allocated = chunk.device_index == device_index &&
-                            local >= chunk.start_block && local - chunk.start_block < chunk.block_count &&
-                            BitmapBitSet(chunk.allocation_bitmap, local - chunk.start_block);
+                        marked_allocated = block >= chunk.start_block && block - chunk.start_block < chunk.block_count &&
+                            BitmapBitSet(chunk.allocation_bitmap, block - chunk.start_block);
                     }
                 }
                 if (!marked_allocated || ownership_blocks.find(block) !=
@@ -754,6 +634,5 @@ bool LoadAppleSpacemanOwnershipViewImpl(
             return false;
         }
     }
-    if (fusion && !ValidateFusionAllocationGraph(*fusion, out_view, ownership_blocks, out_error)) return false;
     return true;
 }

@@ -2,9 +2,7 @@
 #include "ApfsCompression.h"
 #include "ApfsContainerCatalog.h"
 #include "ApfsExtendedRecordCodec.h"
-#include "ApfsFirmlinkRouter.h"
 #include "AppleTransactionCommit.h"
-#include "SnapshotRuntime.h"
 #include "RandomAccessSource.h"
 
 #include <algorithm>
@@ -19,7 +17,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <Windows.h>
-#include "SnapshotCompressionRead.h"
 
 namespace apfsaccess::rw
 {
@@ -232,11 +229,6 @@ bool IsDirectoryMode(std::uint16_t mode)
     return static_cast<std::uint16_t>(mode & kModeTypeMask) == kModeDirectory;
 }
 
-bool IsDirectoryDrec(std::uint16_t flags)
-{
-    return static_cast<std::uint16_t>(flags & kDrecTypeMask) == kDrecTypeDirectory;
-}
-
 bool IsSupportedDrec(std::uint16_t flags)
 {
     const auto type = static_cast<std::uint16_t>(flags & kDrecTypeMask);
@@ -397,15 +389,21 @@ std::optional<InodeDataStreamInfo> ReadInodeDataStreamInfo(const std::vector<std
     const auto metadata_bytes = field_count * 4;
     if (field_count > 1024 ||
         metadata_bytes > inode_value.size() - (kInodeExtendedFieldsOffset + 4) ||
-        used_data < metadata_bytes ||
         used_data > inode_value.size() - (kInodeExtendedFieldsOffset + 4))
     {
         return std::nullopt;
     }
 
+    // Apple counts only the padded values in xf_used_data; older builds of this engine also
+    // counted the descriptor table. Either way the blob runs to the end of the inode value.
     const auto field_table_start = kInodeExtendedFieldsOffset + 4;
+    const auto remaining = inode_value.size() - field_table_start;
+    if (used_data != remaining && used_data != remaining - metadata_bytes)
+    {
+        return std::nullopt;
+    }
     auto data_cursor = field_table_start + metadata_bytes;
-    const auto data_end = field_table_start + used_data;
+    const auto data_end = inode_value.size();
     if (data_cursor > data_end || data_end > inode_value.size())
     {
         return std::nullopt;
@@ -464,7 +462,7 @@ std::uint64_t ApfsNanosecondsToFileTime(std::uint64_t apfs_nanoseconds)
 bool ProjectValidatedAttributeStreams(
     const std::vector<catalog::BtreeRecord>& records,
     std::uint32_t block_size, std::uint64_t block_count,
-    std::uint64_t store_offset, NativeApfsVolumeProjection& projection, bool strict,
+    NativeApfsVolumeProjection& projection, bool strict,
     std::uint64_t routed_address_blocks = 0, bool observational = false)
 {
     const auto address_blocks = routed_address_blocks ? routed_address_blocks : block_count;
@@ -531,13 +529,14 @@ bool ProjectValidatedAttributeStreams(
             continue;
         }
         stream.extents.push_back({extent.logical_address,
-            store_offset + extent.physical_block * block_size, extent.length_bytes});
+            extent.physical_block * block_size, extent.length_bytes});
     }
     for (auto& [id, stream] : streams)
     {
+        // Macs count the users of a file's data only; an attribute's has no such record and one user.
         const auto reference = references.find(id);
-        if (stream.invalid || inode_streams.contains(id) || reference == references.end() ||
-            reference->second != stream.owners) { if (strict) return false; continue; }
+        if (stream.invalid || inode_streams.contains(id) ||
+            (reference == references.end() ? 1u : reference->second) != stream.owners) { if (strict) return false; continue; }
         const auto logical_size = ReadLe64(stream.descriptor, 8);
         const auto allocated_size = ReadLe64(stream.descriptor, 16);
         if (logical_size > allocated_size || allocated_size > container_bytes ||
@@ -562,69 +561,11 @@ bool ProjectValidatedAttributeStreams(
     return true;
 }
 
-void ProjectAttributeStreams(
-    const std::vector<catalog::BtreeRecord>& records,
-    const std::vector<catalog::BtreeRecord>& extentref_records,
-    const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint,
-    std::uint64_t store_offset, NativeApfsVolumeProjection& projection)
-{
-    const auto budget = source.ReadBudget();
-    bool completed = false;
-    struct ProjectionBudgetScope
-    {
-        const std::shared_ptr<catalog::ApfsReadBudget>& budget;
-        bool& completed;
-        ~ProjectionBudgetScope() { if (budget && !completed) (void)budget->Refuse("ApfsReadBudgetAttributeOwnershipUnproven"); }
-    } projection_budget_scope{budget, completed};
-    if (budget)
-    {
-        for (const auto* input : {&records, &extentref_records})
-            for (const auto& record : *input)
-            {
-                const auto bytes = record.key.size() + record.value.size();
-                if (bytes > (UINT64_MAX - 1024) / 4 || !budget->Materialize(1, 1024 + bytes * 4)) return;
-            }
-    }
-    const auto block_size = checkpoint.container.superblock.block_size;
-    const auto block_count = checkpoint.container.superblock.block_count;
-    if (block_size == 0 || block_count > (std::numeric_limits<std::uint64_t>::max)() / block_size)
-        return;
-    const auto container_bytes = block_count * block_size;
-    if (store_offset > (std::numeric_limits<std::uint64_t>::max)() - container_bytes) return;
-    std::string error;
-    std::vector<ApplePhysicalExtentRecord> physical;
-    std::vector<catalog::BtreeRecord> live_references;
-    const auto selected = std::find_if(checkpoint.volumes.begin(), checkpoint.volumes.end(),
-        [&](const auto& volume) { return volume.superblock.object_id == projection.volume_object_id; });
-    const auto* references = &extentref_records;
-    if (selected != checkpoint.volumes.end() && selected->superblock.role_raw == 0x0180 &&
-        selected->object_map.snapshot_tree_oid)
-    {
-        // Backup extent-reference trees include historical owners. Resolve the
-        // canonical chronological layers before validating this live fork map.
-        if (!LoadSnapshotRuntimeLiveReferences(source, checkpoint, projection.volume_object_id,
-                live_references, error)) return;
-        references = &live_references;
-    }
-    if (!ValidateApplePayloadExtentGraph(records, *references,
-            block_size, block_count, physical, error)) return;
-    // The snapshot resolver above first proves complete retained metadata and
-    // payload ownership. The ordinary checker deliberately excludes snapshots.
-    if (references == &extentref_records &&
-        !ValidateAppleCheckpointPayloadOwnership(source, checkpoint, physical, error)) return;
-
-    if (!ProjectValidatedAttributeStreams(records, block_size, block_count,
-        store_offset, projection, false)) return;
-    completed = true;
-}
-
 void ProjectExternalCompressionSizes(const catalog::RandomAccessSource& source,
     NativeApfsVolumeProjection& projection)
 {
     const auto budget = source.ReadBudget();
     const ApfsCompressionLimits limits;
-    std::unordered_map<std::uint64_t, BtreeRecord> refreshed;
     for (auto& inode : projection.inodes) {
         if (inode.node_type != MetadataStore::NodeType::RegularFile ||
             (inode.internal_flags & kAppleInodeHasUncompressedSize) != 0) continue;
@@ -651,45 +592,12 @@ void ProjectExternalCompressionSizes(const catalog::RandomAccessSource& source,
             inode.logical_size == header.uncompressed_size) continue;
         if (budget && !budget->Materialize(1, 192 + inode.name.size() * sizeof(wchar_t))) return;
         inode.logical_size = header.uncompressed_size;
-        refreshed.emplace(inode.object_id, BtreeMutationCodec::EncodeInodeRecord(
-            inode.object_id, inode.parent_object_id, inode.name, inode.is_directory,
-            inode.logical_size, inode.data_physical_address, inode.timestamp_utc,
-            inode.xid, false));
-    }
-    // Keep the in-memory compatibility index consistent with the native view.
-    for (auto& record : projection.btree_records) {
-        if (record.kind != BtreeRecordKind::Inode || record.key.size() != 17) continue;
-        const auto found = refreshed.find(ReadLe64(record.key, 9));
-        if (found != refreshed.end() && record.key == found->second.key)
-            record = std::move(found->second);
     }
 }
 } // namespace
 
 namespace
 {
-// Record the metadata actually read by the authoritative resolver. This is
-// operation-local read evidence, not a retained-block allocation oracle.
-class SnapshotMetadataSource final : public catalog::RandomAccessSource
-{
-public:
-    explicit SnapshotMetadataSource(const catalog::RandomAccessSource& source) : source_(source) {}
-    std::uint64_t SizeBytes() const override { return source_.SizeBytes(); }
-    std::shared_ptr<catalog::ApfsReadBudget> ReadBudget() const override { return source_.ReadBudget(); }
-    bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override
-    {
-        out.clear();
-        if (!ReadBudget()->Materialize(1, 2 * sizeof(Range))) return false;
-        if (!source_.Read(offset, size, out)) return false;
-        if (size) ranges.emplace_back(offset, offset + size);
-        return true;
-    }
-    using Range = std::pair<std::uint64_t, std::uint64_t>;
-    mutable std::vector<Range> ranges;
-private:
-    const catalog::RandomAccessSource& source_;
-};
-
 bool ValidateSnapshotStreams(const std::vector<catalog::BtreeRecord>& records,
     NativeApfsVolumeProjection& projection,
     const std::shared_ptr<catalog::ApfsReadBudget>& budget, std::string& error, bool observational = false,
@@ -861,353 +769,6 @@ bool ValidateSnapshotStreams(const std::vector<catalog::BtreeRecord>& records,
     return true;
 }
 
-bool ValidateSnapshotDirectorySiblings(
-    const std::vector<catalog::BtreeRecord>& records,
-    const NativeApfsVolumeProjection& projection,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    std::string& error)
-{
-    // The shared projector derives link IDs from sibling-link/map records.
-    // Complete snapshot authority also requires the directory's own ID to agree.
-    if (!budget->Materialize(1, 4096 + 2ull * sizeof(const MetadataStore::DirectoryLink*) *
-            projection.directory_links.size())) return false;
-    std::vector<const MetadataStore::DirectoryLink*> links;
-    links.reserve(projection.directory_links.size());
-    for (const auto& link : projection.directory_links) links.push_back(&link);
-    std::sort(links.begin(), links.end(), [](const auto* left, const auto* right) {
-        return left->parent_object_id < right->parent_object_id ||
-            (left->parent_object_id == right->parent_object_id && left->entry_name_utf8 < right->entry_name_utf8);
-    });
-    for (const auto& record : records)
-    {
-        if ((ReadLe64(record.key, 0) >> kApfsObjectTypeShift) != kApfsTypeDirectoryRecord) continue;
-        if (!MaterializeNamespaceRecord(budget, record, kApfsTypeDirectoryRecord)) return false;
-        AppleDirectoryRecord directory;
-        if (!ApfsExtendedRecordCodec::DecodeDirectory(record, projection.name_policy, directory, error)) return false;
-        std::uint64_t sibling_id = 0;
-        for (const auto& field : directory.extended_fields)
-        {
-            if (field.type != 1) continue;
-            if (field.flags || field.data.size() != 8 ||
-                !(sibling_id = catalog::ReadU64LE(field.data, 0).value_or(0)))
-            {
-                error = "SnapshotDirectorySiblingInvalid";
-                return false;
-            }
-        }
-        const auto link = std::lower_bound(links.begin(), links.end(), directory,
-            [](const auto* entry, const auto& value) {
-                return entry->parent_object_id < value.parent_id ||
-                    (entry->parent_object_id == value.parent_id && entry->entry_name_utf8 < value.name_utf8);
-            });
-        if (link == links.end() || (*link)->parent_object_id != directory.parent_id ||
-            (*link)->entry_name_utf8 != directory.name_utf8 || (*link)->child_object_id != directory.file_id ||
-            (*link)->sibling_id != sibling_id)
-        {
-            error = "SnapshotDirectorySiblingMismatch";
-            return false;
-        }
-    }
-    return true;
-}
-} // namespace
-
-bool NativeApfsReader::ValidateOrdinaryFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget, std::string& out_error)
-{
-    NativeApfsVolumeProjection projection;
-    return TryProjectOrdinaryFileSystemRecords(records, container, volume, budget, projection, out_error);
-}
-
-bool NativeApfsReader::TryProjectOrdinaryFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& out_projection, std::string& out_error)
-{
-    return ProjectReadOnlyRecords(records, container, volume, container.block_count,
-        budget, out_projection, out_error);
-}
-
-bool NativeApfsReader::ValidateBackupWriterFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget, std::string& out_error)
-{
-    if (volume.role_raw != 0x0180)
-    {
-        out_error = "BackupWriterVolumeProfileUnsupported";
-        return false;
-    }
-    NativeApfsVolumeProjection projection;
-    if (!ProjectReadOnlyRecordsWithAdmission(records, container, volume,
-        container.block_count, budget, projection, out_error, false, true)) return false;
-    for (const auto& inode : projection.inodes)
-        if (inode.node_type == MetadataStore::NodeType::RegularFile && inode.logical_size > (8ull << 20))
-        {
-            out_error = "BackupWriterLiveFileLimit";
-            return false;
-        }
-    return true;
-}
-
-bool NativeApfsReader::ProjectReadOnlyRecords(
-    const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-    std::uint64_t routed_address_blocks,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& out_projection, std::string& out_error)
-{
-    return ProjectReadOnlyRecordsWithAdmission(records,container,volume,routed_address_blocks,budget,out_projection,out_error,false);
-}
-
-bool NativeApfsReader::ValidateBackupHistoricalFileSystemRecords(
-    const catalog::RandomAccessSource& source, const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume, std::string& out_error)
-{
-    if (volume.role_raw != 0x0180 || !source.ReadBudget())
-    {
-        out_error = "BackupWriterHistoricalProfileUnsupported";
-        return false;
-    }
-    NativeApfsVolumeProjection projection;
-    return ProjectReadOnlyRecordsWithAdmission(records, container, volume, container.block_count,
-        source.ReadBudget(), projection, out_error, false, true, &source);
-}
-
-bool NativeApfsReader::ProjectFusionReadOnlyRecords(
-    const std::vector<catalog::BtreeRecord>& records,
-    const catalog::NxSuperblock& container, const catalog::ApsbVolume& volume,
-    std::uint64_t routed_address_blocks, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& projection, std::string& error)
-{
-    return ProjectReadOnlyRecordsWithProfile(records, container, volume, routed_address_blocks,
-        budget, projection, error, false, false, nullptr, true);
-}
-
-bool NativeApfsReader::ValidateObservationalFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-    const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget, std::string& error)
-{
-    NativeApfsVolumeProjection projection;
-    return TryProjectObservationalFileSystemRecords(records,container,volume,budget,projection,error);
-}
-
-bool NativeApfsReader::TryProjectObservationalFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-    const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& projection, std::string& error)
-{
-    return ProjectReadOnlyRecordsWithAdmission(records,container,volume,container.block_count,budget,projection,error,true);
-}
-
-bool NativeApfsReader::ProjectReadOnlyRecordsWithAdmission(
-    const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-    const catalog::ApsbVolume& volume, std::uint64_t routed_address_blocks,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& projection, std::string& error, bool observational,
-    bool backup_clone_hint, const catalog::RandomAccessSource* historical_compression_source)
-{
-    return ProjectReadOnlyRecordsWithProfile(records, container, volume, routed_address_blocks,
-        budget, projection, error, observational, backup_clone_hint, historical_compression_source, false);
-}
-
-bool NativeApfsReader::TryProjectMarkedReferenceFileSystemRecords(
-    const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-    const catalog::ApsbVolume& volume, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& projection, std::string& error)
-{
-    return ProjectReadOnlyRecordsWithProfile(records, container, volume, container.block_count,
-        budget, projection, error, true, false, nullptr, false, true);
-}
-
-bool NativeApfsReader::ProjectReadOnlyRecordsWithProfile(
-    const std::vector<catalog::BtreeRecord>& records, const catalog::NxSuperblock& container,
-    const catalog::ApsbVolume& volume, std::uint64_t routed_address_blocks,
-    const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    NativeApfsVolumeProjection& out_projection, std::string& out_error, bool observational,
-    bool backup_clone_hint, const catalog::RandomAccessSource* historical_compression_source,
-    bool fusion_private_namespace, bool marked_reference_namespace)
-{
-    out_projection = {};
-    out_error.clear();
-    const auto fail = [&](const char* reason) {
-        out_error = budget && budget->Failed() ? budget->Failure() : reason;
-        return false;
-    };
-    if (!budget) return fail("VerifierNamespaceBudgetRequired");
-    if (marked_reference_namespace && (!observational || backup_clone_hint || fusion_private_namespace))
-        return fail("VerifierMarkedReferenceProfileUnsupported");
-    try
-    {
-        // Admit ordinary semantics on the same decoded records used below;
-        // a separate preflight would duplicate codecs and temporary objects.
-        NativeApfsVolumeProjection view;
-        view.block_size = container.block_size;
-        view.total_blocks = container.block_count;
-        view.checkpoint_xid = container.xid;
-        view.volume_object_id = volume.object_id;
-        view.root_directory_inode = kRootDirectoryInode;
-        view.name_policy = ApfsNamePolicy::FromIncompatibleFeatures(volume.incompatible_features);
-        if (!ProjectFileSystemTreeWithProfile(records, container.block_size, container.block_count,
-            container.xid, view.name_policy, view, true, budget, routed_address_blocks, &out_error, observational,
-            backup_clone_hint, fusion_private_namespace, marked_reference_namespace))
-            return fail(out_error.empty() ? "VerifierNamespaceOrLinkInconsistent" : out_error.c_str());
-        if (!ProjectValidatedAttributeStreams(records, container.block_size,
-            container.block_count, 0, view, true, routed_address_blocks, observational)) return fail("VerifierAttributeStreamInvalid");
-        std::unordered_set<std::uint64_t> compressed;
-        if (historical_compression_source &&
-            !snapshot_compression::Admit(*historical_compression_source, view, budget, compressed, out_error))
-            return fail(out_error.c_str());
-        if (!ValidateSnapshotStreams(records, view, budget, out_error, observational,
-                historical_compression_source ? &compressed : nullptr)) return fail(out_error.c_str());
-        if (budget->Failed()) return fail("VerifierNamespaceBudget");
-        view.btree_records.clear();
-        out_projection = std::move(view);
-        return true;
-    }
-    catch (const std::bad_alloc&)
-    { (void)budget->Refuse("ApfsReadBudgetAllocationFailed"); return fail(budget->Failure()); }
-    catch (const std::length_error&)
-    { (void)budget->Refuse("ApfsReadBudgetAllocationFailed"); return fail(budget->Failure()); }
-}
-
-bool NativeApfsReader::TryLoadSnapshotProjection(
-    const catalog::RandomAccessSource& source,
-    const catalog::ApfsSnapshotIdentity& expected,
-    std::shared_ptr<const NativeApfsSnapshotProjection>& out_projection,
-    std::string& out_error)
-{
-    // Keep the old owner alive when expected aliases its immutable identity.
-    const auto previous = std::move(out_projection);
-    out_projection.reset();
-    out_error.clear();
-    auto budget = source.ReadBudget();
-    try
-    {
-        if (!budget) budget = std::make_shared<catalog::ApfsReadBudget>(65536,
-            256ull * 1024 * 1024, 1000000, 256ull * 1024 * 1024);
-        const auto fail = [&](const char* reason) {
-            out_error = budget->Failed() ? budget->Failure() : reason;
-            return false;
-        };
-        if (!budget->Materialize(1, sizeof(NativeApfsSnapshotProjection) +
-            sizeof(catalog::ApfsSnapshotRecords) + expected.name_utf8.size() + 256))
-            return fail("SnapshotProjectionBudget");
-        const auto identity = expected;
-        catalog::BudgetedRandomAccessSource bounded(source, budget);
-        SnapshotMetadataSource metadata(bounded);
-        catalog::ApfsSnapshotRecords loaded;
-        std::vector<ApplePhysicalExtentRecord> physical;
-        if (!catalog::ApfsSnapshotStore::LoadExactProjectionRecords(metadata, identity, loaded, physical, out_error))
-            return fail(out_error.c_str());
-        const auto& checkpoint = loaded.checkpoint;
-        const auto& nx = checkpoint.container.superblock;
-        const auto& volume = loaded.snapshot.metadata.volume;
-        const auto offset = identity.scope.store_offset_bytes;
-        if (nx.block_size == 0 || nx.block_count == 0 ||
-            nx.block_count > UINT64_MAX / nx.block_size ||
-            identity.scope.store_size_bytes != nx.block_count * nx.block_size)
-            return fail("SnapshotProjectionSourceWindowMismatch");
-        if (offset % nx.block_size != 0) return fail("SnapshotProjectionStoreUnaligned");
-        auto result = std::make_shared<NativeApfsSnapshotProjection>();
-        auto& view = result->view_;
-        view.checkpoint_xid = identity.scope.checkpoint_xid;
-        // Historical APSB o_oid is physical; the selected volume OID is virtual.
-        view.volume_object_id = identity.scope.volume_oid;
-        view.volume_superblock_block = offset / nx.block_size + identity.superblock_physical_block;
-        view.volume_object_map_oid = volume.superblock.omap_oid;
-        view.root_tree_oid = identity.root_oid;
-        view.root_tree_block = offset / nx.block_size + identity.root_physical_block;
-        view.root_directory_inode = kRootDirectoryInode;
-        view.block_size = nx.block_size;
-        view.total_blocks = nx.block_count;
-        view.incompatible_features = volume.superblock.incompatible_features;
-        view.name_policy = ApfsNamePolicy::FromIncompatibleFeatures(view.incompatible_features);
-        auto& records = loaded.trees.filesystem;
-        // Sort compares scalar/byte keys and moves existing buffers in place.
-        // Bound its stack/pivot workspace separately; namespace allocations
-        // are reserved by ProjectFileSystemTree before each actual codec/index.
-        if (!budget->Materialize(1, 65536 + 2 * sizeof(catalog::BtreeRecord)))
-            return fail("SnapshotProjectionBudget");
-        if (!SortAppleBtreeRecords(records, view.name_policy.UsesHashedDirectoryKeys()
-            ? AppleBtreeKeyOrder::FileSystemHashedDirectory : AppleBtreeKeyOrder::FileSystemCaseSensitive,
-            out_error)) return false;
-        if (!ProjectFileSystemTree(records, nx.block_size, nx.block_count,
-            identity.snapshot_xid, view.name_policy, view, true, budget))
-            return fail("SnapshotNamespaceProjectionInvalid");
-        if (!ValidateSnapshotDirectorySiblings(records, view, budget, out_error))
-            return fail(out_error.empty() ? "SnapshotDirectorySiblingInvalid" : out_error.c_str());
-        // The exact chronological resolver supplied the same complete graph
-        // after its coverage/owner/refcount validation. Do not re-encode it.
-        // Exclude all metadata read in this operation, plus complete reserved
-        // checkpoint and spaceman pool ranges. Do not consult live free bits.
-        const auto reserve = [&](std::uint64_t block, std::uint64_t count) {
-            if (!count) return true;
-            if (block >= nx.block_count || count > nx.block_count - block)
-                return false;
-            if (!budget->Materialize(1, 2 * sizeof(SnapshotMetadataSource::Range))) return false;
-            metadata.ranges.emplace_back(offset + block * nx.block_size,
-                offset + (block + count) * nx.block_size);
-            return true;
-        };
-        const auto& pool = checkpoint.spaceman.internal_pool;
-        if (!reserve(nx.xp_desc_base_block, nx.xp_desc_block_count) ||
-            !reserve(nx.xp_data_base_block, nx.xp_data_block_count) ||
-            !reserve(pool.base_block, pool.block_count) ||
-            !reserve(pool.bitmap_base_block, pool.bitmap_block_count))
-            return fail("SnapshotReservedGeometryInvalid");
-        std::sort(metadata.ranges.begin(), metadata.ranges.end());
-        std::uint64_t merged = 0;
-        for (const auto& range : metadata.ranges)
-        {
-            if (merged && range.first <= metadata.ranges[merged - 1].second)
-                metadata.ranges[merged - 1].second = (std::max)(metadata.ranges[merged - 1].second, range.second);
-            else metadata.ranges[merged++] = range;
-        }
-        metadata.ranges.resize(static_cast<std::size_t>(merged));
-        for (const auto& extent : physical)
-        {
-            const auto begin = offset + extent.physical_block * nx.block_size;
-            const auto end = begin + extent.block_count * nx.block_size;
-            const auto after = std::lower_bound(metadata.ranges.begin(), metadata.ranges.end(), end,
-                [](const auto& range, std::uint64_t value) { return range.first < value; });
-            if (after != metadata.ranges.begin() && std::prev(after)->second > begin)
-                return fail("SnapshotPayloadMetadataOverlap");
-        }
-        if (!ProjectValidatedAttributeStreams(records, nx.block_size, nx.block_count,
-            offset, view, true)) return fail("SnapshotAttributeStreamInvalid");
-        std::unordered_set<std::uint64_t> compressed;
-        if (!snapshot_compression::Admit(bounded, view, budget, compressed, out_error) ||
-            !ValidateSnapshotStreams(records, view, budget, out_error, false, &compressed)) return false;
-        // Core projection uses store-relative addresses; translate once, keeping
-        // zero holes as zero. Attribute streams above already use source offsets.
-        for (auto& [inode, extents] : view.read_extents_by_inode)
-            for (auto& extent : extents)
-                if (extent.physical_address) extent.physical_address += offset;
-        for (auto& inode : view.inodes)
-            if (inode.data_physical_address) inode.data_physical_address += offset;
-        // These are legacy mutable catalog encodings, not snapshot read state.
-        view.btree_records.clear();
-        if (budget->Failed()) return fail("SnapshotProjectionBudget");
-        result->snapshot_ = std::move(loaded.snapshot);
-        out_projection = std::move(result);
-        return true;
-    }
-    catch (const std::bad_alloc&)
-    {
-        if (budget) (void)budget->Refuse("ApfsReadBudgetAllocationFailed");
-        out_error = "ApfsReadBudgetAllocationFailed";
-        return false;
-    }
-    catch (const std::length_error&)
-    {
-        if (budget) (void)budget->Refuse("ApfsReadBudgetAllocationFailed");
-        out_error = "ApfsReadBudgetAllocationFailed";
-        return false;
-    }
 }
 
 bool NativeApfsReader::TryLoadVolumeProjection(
@@ -1220,6 +781,67 @@ bool NativeApfsReader::TryLoadVolumeProjection(
 {
     return TryLoadVolumeProjectionImpl(device, volume_object_id, out_projection,
         out_error, exact_checkpoint_xid, std::move(budget), nullptr);
+}
+
+namespace
+{
+// The volume as the snapshot shows it: its superblock of that time, and the file tree that one names.
+std::optional<catalog::AppleVolumeCheckpointView> FindSnapshot(const catalog::RandomAccessSource& store,
+    const catalog::AppleCheckpointView& checkpoint, const catalog::AppleVolumeCheckpointView& live,
+    NativeSnapshotSelection& wanted, std::wstring& out_error)
+{
+    const auto fail = [&](const wchar_t* reason) { out_error = reason; return std::nullopt; };
+    const auto& nx = checkpoint.container.superblock;
+    if (nx.uuid_hex != wanted.container_uuid_hex) return fail(L"SnapshotContainerMismatch");
+    std::vector<catalog::AppleSnapshotRecord> snapshots;
+    std::string error;
+    if (!catalog::ApfsSnapshotStore::List(store, checkpoint, live.superblock.object_id, snapshots, error))
+    {
+        out_error.assign(error.begin(), error.end());
+        return std::nullopt;
+    }
+    const catalog::AppleSnapshotRecord* found = nullptr;
+    for (const auto& item : snapshots)
+    {
+        if (wanted.xid ? item.xid != wanted.xid : item.name_utf8 != wanted.name_utf8) continue;
+        if (found) return fail(L"SnapshotNameAmbiguous");
+        found = &item;
+    }
+    if (!found) return fail(L"SnapshotNotFound");
+    std::vector<std::byte> bytes;
+    const auto block = found->volume.superblock_object.physical_block;
+    if (!store.Read(block * nx.block_size, nx.block_size, bytes)) return fail(L"SnapshotSuperblockUnreadable");
+    const auto superblock = catalog::ParseApsb(bytes, true);
+    if (!superblock || superblock->uuid_hex != live.superblock.uuid_hex) return fail(L"SnapshotSuperblockInvalid");
+    auto then = live;
+    then.superblock = *superblock;
+    then.superblock.object_id = live.superblock.object_id;
+    then.superblock.omap_oid = live.superblock.omap_oid;
+    then.superblock.xid = found->xid;
+    then.superblock_object.physical_block = block;
+    then.file_extent_tree.reset();
+    then.root_tree.object_id = superblock->root_oid;
+    then.root_tree.type = superblock->root_tree_type;
+    then.root_tree.physical_block = superblock->root_oid;
+    if ((superblock->root_tree_type & catalog::kObjectStorageTypeMask) != catalog::kObjectPhysical)
+    {
+        const auto root = catalog::ResolveOmapValue(store, nx.block_size, live.superblock.omap_oid,
+            superblock->root_oid, found->xid, error, false, nx.xid);
+        if (!root) return fail(L"SnapshotRootTreeMissing");
+        then.root_tree.physical_block = root->physical_block;
+    }
+    wanted.xid = found->xid;
+    wanted.name_utf8 = found->name_utf8;
+    wanted.volume_name_utf8 = live.superblock.name_utf8;
+    return then;
+}
+}
+
+bool NativeApfsReader::TryLoadSnapshotProjection(const BlockDevice& device, NativeSnapshotSelection& snapshot,
+    NativeApfsVolumeProjection& out_projection, std::wstring& out_error)
+{
+    return TryLoadVolumeProjectionImpl(device, snapshot.volume_object_id, out_projection, out_error,
+        std::nullopt, {}, nullptr, &snapshot);
 }
 
 bool NativeApfsReader::TryLoadVolumeProjectionFromValidatedCheckpoint(
@@ -1292,7 +914,8 @@ bool NativeApfsReader::TryLoadVolumeProjectionFromValidatedCheckpoint(
 bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
     std::uint64_t volume_object_id, NativeApfsVolumeProjection& out_projection,
     std::wstring& out_error, std::optional<std::uint64_t> exact_checkpoint_xid,
-    std::shared_ptr<catalog::ApfsReadBudget> budget, const ValidatedCheckpointProjection* context)
+    std::shared_ptr<catalog::ApfsReadBudget> budget, const ValidatedCheckpointProjection* context,
+    NativeSnapshotSelection* snapshot)
 {
     out_projection = {};
     out_error.clear();
@@ -1372,6 +995,7 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
     const catalog::ApfsContainerDescriptor* matched_container = nullptr;
     for (const auto& container : catalog.Containers())
     {
+        if (snapshot && container.container_uuid_hex != snapshot->container_uuid_hex) continue;
         for (const auto& volume : container.volumes)
         {
             if (volume.object_id != selected_volume_oid)
@@ -1394,8 +1018,7 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
     }
     if (matched_container->member_store_ids.size() != 1)
     {
-        // Multi-store (Fusion) block routing belongs to a later phase; the
-        // legacy path could only mis-project it, so fail closed instead.
+        // Fusion drives (two physical stores) are not supported.
         out_error = L"NativeApfsFusionUnsupported";
         return false;
     }
@@ -1453,7 +1076,7 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
         return false;
     }
     const auto block_size = checkpoint->container.superblock.block_size;
-    const auto checkpoint_xid = checkpoint->container.superblock.xid;
+    auto checkpoint_xid = checkpoint->container.superblock.xid;
     const auto total_blocks = checkpoint->container.superblock.block_count;
     if (block_size == 0 || block_size > (1u << 20) || total_blocks == 0)
     {
@@ -1468,6 +1091,16 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
     const std::uint64_t store_block_base = matched_store->offset_bytes / block_size;
     catalog::OffsetRandomAccessSource store_view(
         &projection_source, matched_store->offset_bytes, matched_store->size_bytes);
+
+    std::optional<catalog::AppleVolumeCheckpointView> kept;
+    if (snapshot)
+    {
+        kept = FindSnapshot(store_view, *checkpoint, *selected_volume, *snapshot, out_error);
+        if (!kept) return false;
+        selected_volume = &*kept;
+        checkpoint_xid = snapshot->xid;
+        snapshot->store_offset_bytes = matched_store->offset_bytes;
+    }
 
     auto to_device_block = [&](std::uint64_t store_block, std::uint64_t& out_device_block)
     {
@@ -1517,6 +1150,7 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
         std::vector<catalog::BtreeRecord> catalog_records;
         catalog::BtreeReadPolicy tree_policy;
         tree_policy.enforce_object_identity = true;
+        tree_policy.object_map_xid = checkpoint->container.superblock.xid;
         tree_policy.root_object_id = selected_volume->root_tree.object_id;
         tree_policy.storage_type = selected_volume->root_tree.type;
         tree_policy.subtype = catalog::kObjectTypeFsTree;
@@ -1541,6 +1175,7 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
         std::uint64_t extent_device_block = 0;
         catalog::BtreeReadPolicy tree_policy;
         tree_policy.enforce_object_identity = true;
+        tree_policy.object_map_xid = checkpoint->container.superblock.xid;
         tree_policy.root_object_id = file_extent_tree.object_id;
         tree_policy.storage_type = file_extent_tree.type;
         tree_policy.subtype = catalog::kObjectTypeFileExtentTree;
@@ -1587,63 +1222,15 @@ bool NativeApfsReader::TryLoadVolumeProjectionImpl(const BlockDevice& device,
         return false;
     }
 
+    // Large attributes keep their data in streams of their own.
     const bool has_external_attributes = std::any_of(fs_records.begin(), fs_records.end(), [](const auto& record) {
         return record.key.size() >= 8 && (ReadLe64(record.key, 0) >> kApfsObjectTypeShift) == kApfsTypeXattr &&
             (ReadLe16(record.value, 0) & kAppleXattrDataStream) != 0;
     });
-    if (has_external_attributes && selected_volume->extentref_tree)
-    {
-        // Payload authority requires a complete checksum-checked ownership graph,
-        // even when the ordinary read-only namespace tolerated a partial tree.
-        auto complete_checkpoint = catalog::LoadAppleCheckpointView(
-            store_view, 0, store_view.SizeBytes(), resolve_error, checkpoint_xid);
-        if (!complete_checkpoint || complete_checkpoint->container.superblock_bytes !=
-                checkpoint->container.superblock_bytes)
-        {
-            if (budget) return budget->Refuse("ApfsReadBudgetAttributeCheckpointUnproven");
-            complete = true; return true;
-        }
-        const auto complete_volume = std::find_if(complete_checkpoint->volumes.begin(),
-            complete_checkpoint->volumes.end(), [selected_volume_oid](const auto& candidate) {
-                return candidate.superblock.object_id == selected_volume_oid;
-            });
-        if (complete_volume == complete_checkpoint->volumes.end() ||
-            complete_volume->superblock.uuid_hex != selected_volume->superblock.uuid_hex ||
-            complete_volume->superblock.xid != selected_volume->superblock.xid ||
-            complete_volume->root_tree.physical_block != selected_volume->root_tree.physical_block ||
-            !complete_volume->extentref_tree)
-        {
-            if (budget) return budget->Refuse("ApfsReadBudgetAttributeVolumeUnproven");
-            complete = true; return true;
-        }
-        const auto read_complete = [&](const catalog::AppleObjectLocation& tree, std::uint32_t subtype,
-                                       std::uint64_t omap, std::vector<catalog::BtreeRecord>& records) {
-            catalog::BtreeReadPolicy policy;
-            policy.enforce_object_identity = true;
-            policy.root_object_id = tree.object_id;
-            policy.storage_type = tree.type;
-            policy.subtype = subtype;
-            policy.require_complete_traversal = true;
-            policy.ephemeral_checkpoint = &complete_checkpoint->container;
-            return catalog::ReadBtreeLeafRecords(store_view, block_size, tree.physical_block,
-                (tree.type & catalog::kObjectStorageTypeMask) == catalog::kObjectPhysical,
-                omap, checkpoint_xid, policy, records, resolve_error);
-        };
-        std::vector<catalog::BtreeRecord> complete_records, extentref_records, fext_records;
-        if (read_complete(complete_volume->root_tree, catalog::kObjectTypeFsTree,
-                complete_volume->superblock.omap_oid, complete_records) &&
-            read_complete(*complete_volume->extentref_tree, catalog::kObjectTypeBlockRefTree, 0, extentref_records) &&
-            (!complete_volume->file_extent_tree || read_complete(*complete_volume->file_extent_tree,
-                catalog::kObjectTypeFileExtentTree, complete_volume->superblock.omap_oid, fext_records)))
-        {
-            complete_records.insert(complete_records.end(),
-                std::make_move_iterator(fext_records.begin()), std::make_move_iterator(fext_records.end()));
-            ProjectAttributeStreams(complete_records, extentref_records, store_view, *complete_checkpoint,
-                matched_store->offset_bytes, out_projection);
-        }
-        else if (budget) return budget->Refuse("ApfsReadBudgetAttributeWalkIncomplete");
-    }
-    ProjectExternalCompressionSizes(projection_source, out_projection);
+    if (has_external_attributes && !ProjectValidatedAttributeStreams(fs_records, block_size, total_blocks,
+            out_projection, false) && budget)
+        return budget->Refuse("ApfsReadBudgetAttributeOwnershipUnproven");
+    ProjectExternalCompressionSizes(store_view, out_projection);
     if (budget && budget->Failed()) return false;
     complete = true;
     return true;
@@ -1811,9 +1398,9 @@ bool NativeApfsReader::ReadBtreeRecords(
     std::queue<std::uint64_t> pending;
     pending.push(root_block);
     std::unordered_set<std::uint64_t> visited;
-    visited.reserve(4096);
     std::vector<std::byte> block;
 
+    // Each block is read once, so a damaged tree cannot loop.
     while (!pending.empty())
     {
         const auto block_index = pending.front();
@@ -1821,10 +1408,6 @@ bool NativeApfsReader::ReadBtreeRecords(
         if (!visited.insert(block_index).second)
         {
             continue;
-        }
-        if (visited.size() > 4096)
-        {
-            return false;
         }
 
         if (!ReadBlock(device, block_size, block_index, block))
@@ -1946,31 +1529,13 @@ bool NativeApfsReader::ReadBtreeRecords(
     return true;
 }
 
-bool NativeApfsReader::ParseVolumeSuperblock(
-    const std::vector<std::byte>& block,
-    VolumeSuperblock& out_superblock)
+bool NativeApfsReader::LocateLargeAttributes(
+    const std::vector<RawBtreeRecord>& records,
+    std::uint32_t block_size,
+    std::uint64_t block_count,
+    NativeApfsVolumeProjection& projection)
 {
-    out_superblock = {};
-    if (block.size() < 0xF8 ||
-        (ReadLe32(block, 0x18) & kObjectTypeMask) != kObjectTypeFs ||
-        ReadLe32(block, 0x20) != kApsbMagic)
-    {
-        return false;
-    }
-
-    out_superblock.object_id = ReadLe64(block, 0x08);
-    out_superblock.xid = ReadLe64(block, 0x10);
-    out_superblock.object_map_oid = ReadLe64(block, 0x80);
-    out_superblock.root_tree_oid = ReadLe64(block, 0x88);
-    out_superblock.file_count = ReadLe64(block, 0xB8);
-    out_superblock.directory_count = ReadLe64(block, 0xC0);
-    if (block.size() >= 0x410)
-    {
-        out_superblock.file_extent_tree_oid = ReadLe64(block, 0x408);
-    }
-    return out_superblock.object_id != 0 &&
-           out_superblock.object_map_oid != 0 &&
-           out_superblock.root_tree_oid != 0;
+    return ProjectValidatedAttributeStreams(records, block_size, block_count, projection, false);
 }
 
 bool NativeApfsReader::ProjectFileSystemTree(
@@ -1993,20 +1558,7 @@ bool NativeApfsReader::ProjectFileSystemTreeWithAdmission(
     const std::vector<RawBtreeRecord>& records, std::uint32_t block_size, std::uint64_t total_blocks,
     std::uint64_t xid, const ApfsNamePolicy& name_policy, NativeApfsVolumeProjection& projection,
     bool require_complete_namespace, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational,
-    bool backup_clone_hint)
-{
-    return ProjectFileSystemTreeWithProfile(records, block_size, total_blocks, xid, name_policy,
-        projection, require_complete_namespace, budget, routed_address_blocks, ordinary_record_error,
-        observational, backup_clone_hint, false);
-}
-
-bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
-    const std::vector<RawBtreeRecord>& records, std::uint32_t block_size, std::uint64_t total_blocks,
-    std::uint64_t xid, const ApfsNamePolicy& name_policy, NativeApfsVolumeProjection& projection,
-    bool require_complete_namespace, const std::shared_ptr<catalog::ApfsReadBudget>& budget,
-    std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational,
-    bool backup_clone_hint, bool fusion_private_namespace, bool marked_reference_namespace)
+    std::uint64_t routed_address_blocks, std::string* ordinary_record_error, bool observational)
 {
     const auto ordinary_refusal = [&](const char* reason) {
         if (ordinary_record_error) *ordinary_record_error = reason;
@@ -2130,20 +1682,20 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
             }
             if (ordinary_record_error)
             {
-                constexpr std::uint64_t neutral = 0x8 | 0x20 | 0x40 | 0x100 | 0x8000;
+                // 0x4000/0x8000 (HAS_/NO_RSRC_FORK) and 0x40 (HAS_SECURITY_EA) only mirror which
+                // xattrs the inode has; Apple sets one fork flag on every inode.
+                constexpr std::uint64_t neutral = 0x8 | 0x20 | 0x40 | 0x100 | 0x4000 | 0x8000;
                 // This historical regular-file hint is not extent ownership authority.
-                const std::uint64_t clone_hint = (backup_clone_hint || observational) &&
+                const std::uint64_t clone_hint = observational &&
                     (apple_inode.mode & 0170000) == 0100000 ? 0x400 : 0;
-                const std::uint64_t marked_flags = marked_reference_namespace && observational &&
-                    (apple_inode.mode & 0170000) == 0100000 ? 0x180000 : 0;
                 if (apple_inode.reserved_pad || (apple_inode.internal_flags &
-                    ~(neutral | clone_hint | marked_flags | kAppleInodeSparseFlag | kAppleInodeHasUncompressedSize |
-                        (fusion_private_namespace ? 1ull : 0ull))))
+                    ~(neutral | clone_hint | kAppleInodeSparseFlag | kAppleInodeHasUncompressedSize)))
                     return ordinary_refusal("VerifierInodeFlagsUnsupported");
+                // Apple (and this engine) write the primary name with XF_DO_NOT_COPY and the data
+                // stream with XF_SYSTEM_FIELD; neither changes what the field means.
                 for (const auto& field : apple_inode.extended_fields)
-                    if ((field.flags && !(observational &&
-                            ((field.type == 4 && field.flags == 0x02) ||
-                             (field.type == kInodeExtendedFieldDataStream && field.flags == 0x20)))) ||
+                    if ((field.flags && !((field.type == 4 && field.flags == 0x02) ||
+                             (field.type == kInodeExtendedFieldDataStream && field.flags == 0x20))) ||
                         (field.type != 4 && field.type != kInodeExtendedFieldDataStream &&
                         field.type != kInodeExtendedFieldSparseBytes))
                         return ordinary_refusal("VerifierInodeExtendedFieldUnsupported");
@@ -2292,18 +1844,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
                 !symlink_targets.emplace(xattr.object_id, xattr).second)
             {
                 return false;
-            }
-            // Firmlink markers are opaque here: count them for evidence and
-            // keep the original record untouched. No path is resolved, no
-            // payload interpreted, no route built. A unified group view
-            // stays unavailable until macOS fixtures prove a decoder.
-            if (InspectFirmlinkAttribute(xattr) == FirmlinkDecodeStatus::UnsupportedSerialization)
-            {
-                // A census counter must never fail projection: saturate on
-                // the unreachable overflow instead.
-                if (projection.firmlink_markers_unsupported <
-                    std::numeric_limits<std::uint64_t>::max())
-                    ++projection.firmlink_markers_unsupported;
             }
             const auto name = xattr.name_utf8;
             if (!projection.extended_attributes_by_inode[xattr.object_id].emplace(
@@ -2570,38 +2110,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
         }
     }
 
-    if (marked_reference_namespace)
-    {
-        // Apple reserves directory7 for purgeable references and gives it no
-        // inode. Validate its typed target relation; do not interpret names as
-        // policy or treat these references as user-visible hard links.
-        if (raw_inodes.contains(7) || type_dependent_record_ids.contains(7) ||
-            projection.extended_attributes_by_inode.contains(7))
-            return ordinary_refusal("VerifierMarkedReferenceDirectoryUnsupported");
-        std::unordered_set<std::uint64_t> targets;
-        std::unordered_set<std::string> names;
-        for (const auto& entry : directory_entries)
-        {
-            if (budget && !budget->Materialize(1, 1)) return false;
-            if (entry.parent_id != 7) continue;
-            const auto inode = raw_inodes.find(entry.child_id);
-            if (inode == raw_inodes.end() || inode->second.node_type != MetadataStore::NodeType::RegularFile ||
-                !(inode->second.internal_flags & 0x80000) || inode->second.link_count != 1 ||
-                entry.flags != 8 || entry.sibling_id)
-                return ordinary_refusal("VerifierMarkedReferenceMismatch");
-            if (budget && !budget->Materialize(2, 128 + entry.name_utf8.size())) return false;
-            if (!targets.insert(entry.child_id).second || !names.insert(entry.name_utf8).second)
-                return ordinary_refusal("VerifierMarkedReferenceMismatch");
-        }
-        for (const auto& [id, inode] : raw_inodes)
-        {
-            if (budget && !budget->Materialize(1, 1)) return false;
-            if ((inode.internal_flags & 0x80000) && !targets.contains(id))
-                return ordinary_refusal("VerifierMarkedReferenceMissing");
-        }
-        std::erase_if(directory_entries, [](const auto& entry) { return entry.parent_id == 7; });
-    }
-
     const auto sibling_link_key = [](
         std::uint64_t inode_id,
         std::uint64_t parent_id,
@@ -2673,12 +2181,11 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
     std::unordered_map<std::uint64_t, std::vector<RawDirectoryEntry>> children_by_parent;
     std::unordered_map<std::uint64_t, std::unordered_set<std::wstring>> names_by_parent;
     std::unordered_map<std::uint64_t, std::size_t> incoming_links;
-    bool fusion_private_root = false;
-#include "FusionPrivateNamespace.inc"
-    if(observational && std::any_of(directory_entries.begin(),directory_entries.end(),
+    if((observational || require_complete_namespace) && std::any_of(directory_entries.begin(),directory_entries.end(),
         [](const auto& entry){return entry.parent_id==1;})){
         // ROOT_DIR_PARENT is an on-disk sentinel, not an inode. Admit only the
-        // two canonical anchors and an empty private directory in this profile.
+        // two canonical anchors and an empty private directory. Fresh volumes
+        // use this Apple layout; complete namespaces otherwise refused it.
         const auto root=raw_inodes.find(2), reserved=raw_inodes.find(3);
         if(raw_inodes.contains(1)||root==raw_inodes.end()||reserved==raw_inodes.end()||
             !root->second.is_directory||root->second.parent_id!=1||root->second.private_id!=2||root->second.primary_name_utf8!="root"||
@@ -2727,11 +2234,11 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
         if (!raw_inodes.at(kRootDirectoryInode).is_directory) return false;
         for (const auto& [id, inode] : raw_inodes)
         {
-            const auto expected_links = id == kRootDirectoryInode || (fusion_private_root && id == 3)
+            const auto expected_links = id == kRootDirectoryInode
                 ? 0 : inode.is_directory ? 1 : inode.link_count;
             if (incoming_links[id] != expected_links || (inode.is_directory &&
                     children_by_parent[id].size() != inode.directory_entry_count)) return false;
-            if (id != kRootDirectoryInode && !(fusion_private_root && id == 3))
+            if (id != kRootDirectoryInode)
             {
                 const auto parent = raw_inodes.find(inode.parent_id);
                 const auto entries = children_by_parent.find(inode.parent_id);
@@ -2747,11 +2254,9 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
 
     projection.inodes.clear();
     projection.directory_links.clear();
-    projection.btree_records.clear();
     if (!budget)
     {
         projection.inodes.reserve(raw_inodes.size());
-        projection.btree_records.reserve(records.size());
     }
     struct PendingInode
     {
@@ -2762,7 +2267,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
     std::queue<PendingInode> pending;
     std::unordered_set<std::uint64_t> visited_inodes;
     pending.push({ kRootDirectoryInode, L"\\", {} });
-    if (fusion_private_root) pending.push({3, L"\\private-dir", "private-dir"});
 
     while (!pending.empty())
     {
@@ -2838,14 +2342,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
                         single_extent.has_value() && !shared_read_streams.contains(raw_inode.private_id))
                     {
                         inode.data_physical_address = single_extent->physical_address;
-                        projection.btree_records.push_back(
-                            BtreeMutationCodec::EncodeExtentRecord(
-                                inode.object_id,
-                                0,
-                                single_extent->physical_address,
-                                single_extent->bytes,
-                                xid,
-                                false));
                     }
                 }
                 else
@@ -2884,20 +2380,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
             }
         }
 
-        if (inode.object_id != kRootDirectoryInode)
-        {
-            projection.btree_records.push_back(
-                BtreeMutationCodec::EncodeInodeRecord(
-                    inode.object_id,
-                    inode.parent_object_id,
-                    inode.name,
-                    inode.is_directory,
-                    inode.logical_size,
-                    inode.data_physical_address,
-                    inode.timestamp_utc,
-                    xid,
-                    false));
-        }
         projection.inodes.push_back(inode);
 
         if (!inode.is_directory)
@@ -2935,13 +2417,6 @@ bool NativeApfsReader::ProjectFileSystemTreeWithProfile(
                         16ULL * ((inode.full_path.size() + child.name.size() + 1) * sizeof(wchar_t) +
                             child.name_utf8.size()))) return false;
                 const auto child_path = JoinPath(inode.full_path, child.name);
-                projection.btree_records.push_back(
-                    BtreeMutationCodec::EncodeDirectoryRecord(
-                        object_id,
-                        child.name,
-                        child.child_id,
-                        xid,
-                        false));
                 projection.directory_links.push_back(
                     MetadataStore::DirectoryLink{
                         object_id,

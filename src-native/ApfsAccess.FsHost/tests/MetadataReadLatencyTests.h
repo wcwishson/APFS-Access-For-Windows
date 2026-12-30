@@ -22,7 +22,7 @@ bool TestTraverseOnlyDirectoryCleanupDoesNotWaitOnCommit()
                 "traverse cleanup: actual access initializer exposes the directory execute/list distinction")) return false;
         const auto before = VisibleInodeTimes(*opened.node);
         auto fs = BuildFileSystem(&c);
-        std::unique_lock<std::mutex> held(hold_mutation_gate ? c.mutation_callback_mutex : c.metadata_mutex);
+        std::unique_lock<std::mutex> held(hold_mutation_gate ? c.mutation_gate->mutex : c.metadata_mutex);
         std::promise<void> entered;
         auto ready = entered.get_future();
         auto cleanup = std::async(std::launch::async, [&] {

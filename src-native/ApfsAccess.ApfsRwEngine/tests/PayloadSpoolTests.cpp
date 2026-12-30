@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -363,6 +364,62 @@ bool TestPersistedRangeRequiresExactWalIdentityAndSha256(const std::filesystem::
            Require(!reloaded.ReadPersistedRange(missing_range, replay_payload), "Missing WAL-referenced spool range should fail closed");
 }
 
+// Until 2.0 the index held a byte by byte FNV-1a of every payload. Work left over by such a version stays readable.
+bool TestAnIndexOfAnOlderVersionIsAccepted(const std::filesystem::path& root)
+{
+    const auto spool_root = root / "older-index";
+    const auto bytes = Bytes("bytes that an older version left behind, longer than one lane");
+    apfsaccess::rw::PayloadSpool::AppendResult appended{};
+    {
+        apfsaccess::rw::PayloadSpool spool({spool_root, kVolume, 1024 * 1024});
+        if (!Require(spool.AppendWithStatus({kVolume, 7, 1, 0, 1, bytes}, &appended) ==
+                apfsaccess::rw::PayloadSpool::AppendStatus::Succeeded && spool.FlushDirtyState(), "append and index")) return false;
+    }
+    const auto fnv = [](std::span<const char> data) {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const auto byte : data) { hash ^= static_cast<std::uint8_t>(byte); hash *= 1099511628211ull; }
+        return hash;
+    };
+    const auto index_path = spool_root / "payload-spool.idx";
+    std::string index;
+    {
+        std::ifstream input(index_path, std::ios::binary);
+        index.assign(std::istreambuf_iterator<char>(input), {});
+    }
+    const auto rewrite = [&](std::uint64_t checksum) {
+        auto changed = index;
+        std::size_t replaced = 0;
+        constexpr std::size_t header = 32;
+        for (std::size_t at = 0; at + header <= changed.size();)
+        {
+            std::uint64_t size = 0;
+            std::memcpy(&size, changed.data() + at + 16, 8);
+            for (std::size_t i = 0; i + 8 <= size; ++i)
+                if (std::memcmp(changed.data() + at + header + i, &appended.checksum, 8) == 0)
+                {
+                    std::memcpy(changed.data() + at + header + i, &checksum, 8);
+                    ++replaced;
+                }
+            const auto frame = fnv({changed.data() + at + header, static_cast<std::size_t>(size)});
+            std::memcpy(changed.data() + at + 24, &frame, 8);
+            at += header + static_cast<std::size_t>(size);
+        }
+        std::ofstream(index_path, std::ios::binary | std::ios::trunc) << changed;
+        return replaced;
+    };
+    const auto old_checksum = fnv({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    if (!Require(old_checksum != appended.checksum && rewrite(old_checksum) == 1, "the index names the older checksum")) return false;
+    {
+        apfsaccess::rw::PayloadSpool reloaded({spool_root, kVolume, 1024 * 1024});
+        std::vector<std::byte> read;
+        if (!Require(reloaded.ReadPersistedRange({kVolume, 7, 1, 0, appended.payload_length, appended.spool_offset, 1,
+                appended.payload_sha256}, read) && read == bytes, "an older index is read")) return false;
+    }
+    if (!Require(rewrite(old_checksum + 1) == 1, "the index names a wrong checksum")) return false;
+    apfsaccess::rw::PayloadSpool refused({spool_root, kVolume, 1024 * 1024});
+    return Require(refused.SnapshotCounters().dirty_range_count == 0, "a wrong checksum is still refused");
+}
+
 bool TestPayloadOnlyFlushRebuildsMissingIndex(const std::filesystem::path& root)
 {
     const auto spool_root = root / "payload-only-index-rebuild";
@@ -536,57 +593,57 @@ bool TestIndexRebuildDiscardsInlineWalRangesAndKeepsLegacyPayload(const std::fil
            Require(Text(recovered_payload) == "legacy", "mixed rebuild should preserve legacy payload bytes exactly");
 }
 
-bool TestIndexRebuildRejectsUnknownTailDespiteInlineWalRange(const std::filesystem::path& root)
+bool TestIndexRebuildDropsBytesNoJournalLineConfirms(const std::filesystem::path& root)
 {
-    const auto spool_root = root / "inline-rebuild-unknown-tail";
+    const auto spool_root = root / "rebuild-unconfirmed-tail";
     apfsaccess::rw::PayloadSpool::AppendResult inline_range{};
-    apfsaccess::rw::PayloadSpool::AppendResult legacy_range{};
+    apfsaccess::rw::PayloadSpool::AppendResult legacy_range{}, orphan_range{};
     {
         apfsaccess::rw::PayloadSpool spool({spool_root, kVolume, 1024 * 1024});
         if (!Require(spool.Append({kVolume, 301, 1, 0, 10, Bytes("inline")}, &inline_range),
                 "unknown-tail rebuild should append its inline-backed range") ||
             !Require(spool.Append({kVolume, 302, 1, 0, 20, Bytes("legacy")}, &legacy_range),
                 "unknown-tail rebuild should append its legacy range") ||
-            !Require(Append(spool, 303, 0, "orphan", 30),
-                "unknown-tail rebuild should append unreferenced trailing evidence") ||
-            !Require(spool.FlushPayloadBytes(),
+            !Require(spool.Append({kVolume, 303, 1, 0, 30, Bytes("orphan")}, &orphan_range),
+                "unknown-tail rebuild should append unreferenced trailing bytes") ||
+            !Require(spool.FlushDirtyState(),
                 "unknown-tail rebuild should make its fixture bytes durable"))
         {
             return false;
         }
     }
 
-    std::error_code ec;
-    std::filesystem::remove(spool_root / "payload-spool.idx", ec);
-    ec.clear();
-    apfsaccess::rw::PayloadSpool recovered({spool_root, kVolume, 1024 * 1024});
-    const apfsaccess::rw::PayloadSpool::PersistedRangeReference legacy_reference{
-        kVolume,
-        legacy_range.object_id,
-        legacy_range.generation,
-        legacy_range.logical_offset,
-        legacy_range.payload_length,
-        legacy_range.spool_offset,
-        legacy_range.wal_sequence,
-        legacy_range.payload_sha256,
+    using Reference = apfsaccess::rw::PayloadSpool::PersistedRangeReference;
+    const auto refer = [](const apfsaccess::rw::PayloadSpool::AppendResult& a) {
+        return Reference{kVolume, a.object_id, a.generation, a.logical_offset, a.payload_length, a.spool_offset, a.wal_sequence, a.payload_sha256};
     };
-    const apfsaccess::rw::PayloadSpool::PersistedRangeReference inline_reference{
-        kVolume,
-        inline_range.object_id,
-        inline_range.generation,
-        inline_range.logical_offset,
-        inline_range.payload_length,
-        inline_range.spool_offset,
-        inline_range.wal_sequence,
-        inline_range.payload_sha256,
-    };
-    return Require(recovered.RecoveryRequired(), "unknown-tail rebuild should begin recovery-required") &&
-           Require(
-               !recovered.RebuildIndexFromReferences(
-                   std::span<const apfsaccess::rw::PayloadSpool::PersistedRangeReference>(&legacy_reference, 1),
-                   0,
-                   std::span<const apfsaccess::rw::PayloadSpool::PersistedRangeReference>(&inline_reference, 1)),
-               "an inline WAL range must not excuse unrelated trailing spool evidence");
+    const Reference legacy = refer(legacy_range), inlined = refer(inline_range);
+    // First with the index still naming the unconfirmed range, then with the index gone.
+    for (const bool index_kept : {true, false})
+    {
+        const auto copy = root / (index_kept ? "unconfirmed-tail-index" : "unconfirmed-tail-no-index");
+        std::filesystem::copy(spool_root, copy);
+        if (!index_kept) std::filesystem::remove(copy / "payload-spool.idx");
+        apfsaccess::rw::PayloadSpool recovered({copy, kVolume, 1024 * 1024});
+        std::vector<std::byte> kept;
+        if (!Require(recovered.RecoveryRequired(), "an unconfirmed tail should begin recovery-required") ||
+            !Require(recovered.RebuildIndexFromReferences(std::span(&legacy, 1), 0, std::span(&inlined, 1)),
+                "bytes no journal line confirms must not lock the volume") ||
+            !Require(!recovered.RecoveryRequired() && recovered.SnapshotCounters().dirty_range_count == 1,
+                "only the confirmed range should stay") ||
+            !Require(recovered.ReadPersistedRange(legacy, kept) && Text(kept) == "legacy", "the confirmed range should read back") ||
+            !Require(Append(recovered, 304, 0, "next", 40) && recovered.FlushPayloadBytes() && recovered.CleanupThroughSequence(40),
+                "the next write and the clean-up should work"))
+            return false;
+        apfsaccess::rw::PayloadSpool again({copy, kVolume, 1024 * 1024});
+        if (!Require(!again.RecoveryRequired() && again.SnapshotCounters().spool_bytes == 0, "the clean-up should take the tail along"))
+            return false;
+    }
+    // An index range older than a confirmed one is a contradiction, not an interrupted write.
+    apfsaccess::rw::PayloadSpool contradiction({spool_root, kVolume, 1024 * 1024});
+    const auto last = refer(orphan_range);
+    return Require(!contradiction.RebuildIndexFromReferences(std::span(&last, 1), 0, std::span(&inlined, 1)),
+        "an unexplained older range must stay refused");
 }
 
 bool TestCoalescingAndPartialReads(const std::filesystem::path& root)
@@ -751,6 +808,7 @@ bool TestCleanupAndQuota(const std::filesystem::path& root)
         return false;
     }
 
+    const auto opened = spool.SnapshotCounters().range_payload_read_open_count;
     if (!Require(spool.CleanupThroughSequence(1), "cleanup through first sequence should succeed"))
     {
         return false;
@@ -758,7 +816,7 @@ bool TestCleanupAndQuota(const std::filesystem::path& root)
     auto counters = spool.SnapshotCounters();
     if (!Require(counters.dirty_range_count == 3, "cleanup should remove committed ranges") ||
         !Require(counters.spool_bytes == 16, "partial cleanup should retain physical bytes referenced by later WAL records") ||
-        !Require(counters.range_payload_read_open_count == 0, "partial cleanup should avoid payload rewrite I/O"))
+        !Require(counters.range_payload_read_open_count == opened, "partial cleanup should avoid payload rewrite I/O"))
     {
         return false;
     }
@@ -1097,6 +1155,7 @@ bool TestNonOverlappingOverlayAvoidsPayloadOpen(const std::filesystem::path& roo
         return false;
     }
 
+    const auto opened = spool.SnapshotCounters().range_payload_read_open_count;
     std::string read = "----";
     if (!Require(Overlay(spool, 73, 0, read), "non-overlap overlay should succeed") ||
         !Require(read == "----", "non-overlap overlay should not alter the buffer"))
@@ -1105,7 +1164,7 @@ bool TestNonOverlappingOverlayAvoidsPayloadOpen(const std::filesystem::path& roo
     }
 
     const auto counters = spool.SnapshotCounters();
-    return Require(counters.range_payload_read_open_count == 0, "non-overlap overlay should not open the payload spool");
+    return Require(counters.range_payload_read_open_count == opened, "non-overlap overlay should not open the payload spool");
 }
 
 bool TestCoverageQueryUsesRangeIndexOnly(const std::filesystem::path& root)
@@ -1963,6 +2022,56 @@ bool TestUnindexedPayloadRecoveryRequiresEmptyWalProof(const std::filesystem::pa
     const auto after = recovered.SnapshotCounters();
     return Require(!after.recovery_required, "resolved unindexed payload should clear recovery state") &&
            Require(after.dirty_range_count == 0 && after.spool_bytes == 0, "resolved unindexed payload should remove orphan bytes");
+}
+
+bool TestRecoveryReadFenceAdmitsOnlyUnprovenFreeObjects(const std::filesystem::path& root)
+{
+    const auto spool_root = root / "recovery-read-fence";
+    {
+        apfsaccess::rw::PayloadSpool spool({spool_root, kVolume, 1024 * 1024});
+        if (!Require(Append(spool, 70, 0, "dirty", 3), "read-fence fixture should append payload") ||
+            !Require(spool.FlushDirtyState(), "read-fence fixture should flush its index"))
+        {
+            return false;
+        }
+    }
+
+    apfsaccess::rw::PayloadSpool recovered({spool_root, kVolume, 1024 * 1024});
+    std::string clean = "-----";
+    if (!Require(recovered.RecoveryRequired(), "reloaded dirty spool should require recovery") ||
+        !Require(!Overlay(recovered, 71, 0, clean), "without a fence every object read fails closed"))
+    {
+        return false;
+    }
+
+    const std::uint64_t unproven[] = {72};
+    if (!Require(recovered.InstallRecoveryReadFence(unproven), "recovery-required spool should accept a WAL read fence"))
+    {
+        return false;
+    }
+    clean = "-----";
+    std::string fenced = "-----", retained = "-----";
+    if (!Require(Overlay(recovered, 71, 0, clean) && clean == "-----",
+            "an object with no WAL work and no recovered range reads its committed bytes") ||
+        !Require(!Overlay(recovered, 72, 0, fenced), "an object the WAL names keeps failing closed") ||
+        !Require(!Overlay(recovered, 70, 0, retained), "an object with a recovered spool range keeps failing closed"))
+    {
+        return false;
+    }
+
+    std::vector<std::byte> full(5);
+    std::size_t overlaid = 0;
+    if (!Require(!recovered.ReadFullyCoveredRange({kVolume, 71, 1, 0, std::span<std::byte>(full.data(), full.size())}, overlaid),
+            "full-coverage reads never succeed while recovery is required") ||
+        !Require(recovered.CleanupThroughSequence(3), "recovery cleanup should succeed") ||
+        !Require(!recovered.RecoveryRequired(), "cleanup should end recovery") ||
+        !Require(!recovered.InstallRecoveryReadFence(unproven), "a healthy spool refuses a recovery fence"))
+    {
+        return false;
+    }
+    fenced = "-----";
+    return Require(Overlay(recovered, 72, 0, fenced) && fenced == "-----",
+        "the fence ends with recovery: a formerly fenced object reads normally");
 }
 
 bool TestCorruptIndexCannotUseUnindexedPayloadRecovery(const std::filesystem::path& root)
@@ -3163,9 +3272,10 @@ int main(int argc, char** argv)
     run("TestAppendReturnsAcceptedPayloadReference", TestAppendReturnsAcceptedPayloadReference);
     run("TestInlineRestoreKeepsImmutableOffsets", TestInlineRestoreKeepsImmutableOffsets);
     run("TestPersistedRangeRequiresExactWalIdentityAndSha256", TestPersistedRangeRequiresExactWalIdentityAndSha256);
+    run("TestAnIndexOfAnOlderVersionIsAccepted", TestAnIndexOfAnOlderVersionIsAccepted);
     run("TestPayloadOnlyFlushRebuildsMissingIndex", TestPayloadOnlyFlushRebuildsMissingIndex);
     run("TestIndexRebuildDiscardsInlineWalRangesAndKeepsLegacyPayload", TestIndexRebuildDiscardsInlineWalRangesAndKeepsLegacyPayload);
-    run("TestIndexRebuildRejectsUnknownTailDespiteInlineWalRange", TestIndexRebuildRejectsUnknownTailDespiteInlineWalRange);
+    run("TestIndexRebuildDropsBytesNoJournalLineConfirms", TestIndexRebuildDropsBytesNoJournalLineConfirms);
     run("TestCoalescingAndPartialReads", TestCoalescingAndPartialReads);
     run("TestOverlappingWritesReportUniqueCoverage", TestOverlappingWritesReportUniqueCoverage);
     run("TestOverlayUsesWalSequenceOrderNotAppendOrder", TestOverlayUsesWalSequenceOrderNotAppendOrder);
@@ -3198,6 +3308,7 @@ int main(int argc, char** argv)
     run("TestManyObjectReadsUseObjectLookup", TestManyObjectReadsUseObjectLookup);
     run("TestOrphanedSpoolBytesRequireRecovery", TestOrphanedSpoolBytesRequireRecovery);
     run("TestUnindexedPayloadRecoveryRequiresEmptyWalProof", TestUnindexedPayloadRecoveryRequiresEmptyWalProof);
+    run("TestRecoveryReadFenceAdmitsOnlyUnprovenFreeObjects", TestRecoveryReadFenceAdmitsOnlyUnprovenFreeObjects);
     run("TestCorruptIndexCannotUseUnindexedPayloadRecovery", TestCorruptIndexCannotUseUnindexedPayloadRecovery);
     run("TestOldestDirtyAgeTracksOldestRangeIncrementally", TestOldestDirtyAgeTracksOldestRangeIncrementally);
     run("TestCleanupClearsDirtyTailCache", TestCleanupClearsDirtyTailCache);

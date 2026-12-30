@@ -1,0 +1,19 @@
+APFS Access CLI
+verify --image FILE [--files] (looks for damage in an image file; see verify --help)
+snapshots list --image ABSOLUTE_FILE --container-id APFS_CONTAINER_ID --volume-oid OID [--json] | snapshots browse (--image ABSOLUTE_FILE | --drive NUMBER) --container-id APFS_CONTAINER_ID --volume-oid OID (--snapshot-xid XID | --snapshot-name NAME) [--copy-out NEW_DIRECTORY] [--session-dir NEW_DIRECTORY] [--close-on-stdin] [--json] (read-only image inventory)
+Usage: ApfsAccess.Cli.exe <command> [options]
+
+Commands: status, list, mount, fix, eject, quit, query, cancel, register-image, unlock, lock, change-password, version, capabilities, xattr, drive-letter, drives, snapshots, container-mount, container-unmount, container-manage, device-eject, rescan, verify
+Encrypted images: register-image --profile <selectors.json>; unlock --device-id <image> --volume-id <id> --credential-stdin; lock --device-id <image> --volume-id <id>; change-password --device-id <image> --volume-id <id> --credential-stdin (the old and the new password).
+A password is only accepted through a pipe on standard input: the bytes APC1, its length in bytes as a 32-bit number, its UTF-8 text. Optional --operation-id GUID supports querying the result.
+Use drives --help to erase, resize, check or rename drives and volumes.
+Use drive-letter --help to save a preferred letter for the next clean mount.
+Use xattr help for Mac file attributes and resource forks on a mounted APFS volume.
+Target options: --device-id ID --volume-id ID
+Operation options: --operation-id GUID --mode read-write|read-only --recovery-identity VALUE
+Fix checks the whole drive for damage and mounts the volume again. It repairs nothing.
+General options: --timeout-ms N --pipe-name NAME --dry-run --no-start-service --require-admin --elevate --human
+JSON output is the default; use --human for this format.
+Dry-run performs bounded service inspection and never issues a mutation or claims feasibility.
+--elevate is explicit and packaged-exe-only; --require-admin never elevates implicitly.
+Explicit elevation uses result-envelope schema 2.

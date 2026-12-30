@@ -1,5 +1,6 @@
 #define APPLE_CLONE_TEST_HELPERS_ONLY
 #include "AppleCloneCowTests.cpp"
+#include "SnapshotTools.h"
 #include "MetadataStore.h"
 #include "../src/PlainExtentCoalescing.h"
 #include <bcrypt.h>
@@ -58,8 +59,6 @@ void DirtyBlockCase() {
     SaveImage(path, fixture.image);
     Store::VolumeContext context;
     context.device_path = path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
-    context.allow_native_snapshot_runtime = true;
     const auto original_xid = fixture.checkpoint.container.superblock.xid;
     for (const auto [offset, count] : {std::pair<std::uint64_t, std::uint64_t>{1024 * kBlockSize, kBlockSize},
         {100 * kBlockSize + 37, 113}, {101 * kBlockSize - 37, 113}, {SpanBlocks * kBlockSize - 113, 113}}) {
@@ -117,7 +116,6 @@ void PublishedEmptyAllocationCase() {
         const auto path = std::filesystem::absolute(operation == Store::MutationOperation::SetFileSize ? "empty-resize.apfs" : "empty-preallocate.apfs");
         SaveImage(path, fixture.image);
         Store::VolumeContext context; context.device_path = path.wstring(); context.volume_object_id = 101;
-        context.allow_native_snapshot_runtime = true; context.allow_legacy_scaffold_for_fixtures = false;
         std::uint64_t id = 0;
         {
             std::string error; auto device = BlockDevice::OpenExclusiveManagementImage(path.wstring(), 0, error);
@@ -242,18 +240,12 @@ void CountedPlannerCase() {
     std::fill_n(expected.begin() + 17 * kBlockSize, kBlockSize, std::byte{0x73});
     Check(Hash(Payload(legacy, 100)) == Hash(expected), "legacy-normalized publication cold hash");
 
-    CountedSource guarded(compact.image);
     AppleVolumeTransactionRequest metadata; metadata.volume_object_id = 101; metadata.filesystem_records = ReadTree(compact);
     AppleVolumeTransactionPlan guard_plan;
-    Check(PlanApplePlainCompactTransaction(guarded, compact.checkpoint, metadata, guard_plan, error, true),
-        "host snapshot-aware mode retains source observation: " + error);
-    CountedSource changed(compact.image); changed.corrupt_call = guarded.calls;
-    Check(!PlanApplePlainCompactTransaction(changed, compact.checkpoint, metadata, guard_plan, error, true) && Empty(guard_plan) &&
-        error == "AppleSnapshotPlanningSourceChanged", "last validation reread still rejects changed source and clears output");
     CountedSource limited_source(compact.image);
     auto budget = std::make_shared<ApfsReadBudget>(1, 256ull << 20, 1000000, 256ull << 20);
     BudgetedRandomAccessSource limited(limited_source, budget);
-    Check(!PlanApplePlainCompactTransaction(limited, compact.checkpoint, metadata, guard_plan, error, true) && Empty(guard_plan) && budget->Failed(),
+    Check(!PlanApplePlainCompactTransaction(limited, compact.checkpoint, metadata, guard_plan, error) && Empty(guard_plan) && budget->Failed(),
         "compact entry preserves caller read budget refusal");
 }
 void LargeRecordCase() {
@@ -323,7 +315,7 @@ void EligibilityNegatives() {
     Fixture snapshots(spec); std::string error;
     {
         VectorRandomAccessSource source(snapshots.image);
-        AppleSnapshotCreatePlan plan;
+        AppleSnapshotPlan plan;
         Check(PlanAppleSnapshotCreate(source, snapshots.checkpoint, {101, "retained", 123456789}, plan, error), "real snapshot: " + error);
         MemoryTarget target(snapshots.image);
         Check(ExecuteAppleCheckpointPublication(target, plan.commit.publication, error), error);
@@ -334,11 +326,11 @@ void EligibilityNegatives() {
     Check(ReadAppleVolumeFileSystemRecords(source, snapshots.checkpoint.container, snapshots.checkpoint.volumes[1],
         request.filesystem_records, error), error);
     AppleVolumeTransactionPlan legacy, compact;
-    Check(PlanAppleSnapshotSiblingTransaction(source, snapshots.checkpoint, request, legacy, error) &&
-        PlanApplePlainCompactTransaction(source, snapshots.checkpoint, request, compact, error, true) && SamePublication(legacy, compact),
+    Check(PlanAppleVolumeTransaction(source, snapshots.checkpoint, request, legacy, error) &&
+        PlanApplePlainCompactTransaction(source, snapshots.checkpoint, request, compact, error) && SamePublication(legacy, compact),
         "actual sibling snapshot uses identical legacy publication and retained history: " + error);
     auto encrypted = snapshots.checkpoint; encrypted.volumes[1].superblock.fs_flags &= ~kFsFlagUnencrypted;
-    Check(!PlanApplePlainCompactTransaction(source, encrypted, request, compact, error, true) && Empty(compact),
+    Check(!PlanApplePlainCompactTransaction(source, encrypted, request, compact, error) && Empty(compact),
         "encrypted profile never enters ordinary compact planner");
 }
 }

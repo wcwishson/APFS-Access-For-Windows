@@ -1,9 +1,6 @@
 #include "ApfsCrypto.h"
 #include "ApfsCryptoTestHooks.h"
 #include "ApfsCryptoVectors.h"
-#ifndef APFSACCESS_CRYPTO_ONLY_TESTS
-#include "ApfsKeybag.h"
-#endif
 
 #include <algorithm>
 #include <cstring>
@@ -16,9 +13,6 @@
 #include <vector>
 
 using namespace apfsaccess::crypto;
-#ifndef APFSACCESS_CRYPTO_ONLY_TESTS
-using namespace apfsaccess::catalog;
-#endif
 namespace
 {
 unsigned checks = 0, groups = 0;
@@ -433,156 +427,6 @@ void GcmFailures(bool seal)
     }
 }
 
-#ifndef APFSACCESS_CRYPTO_ONLY_TESTS
-void Put(std::vector<std::byte>& b, std::size_t offset, std::uint64_t value, std::size_t n)
-{
-    for (std::size_t i = 0; i < n; ++i) b.at(offset + i) = static_cast<std::byte>((value >> (8*i)) & 255);
-}
-std::vector<std::byte> Locker(std::uint16_t tag = 3, std::size_t payload = 16,
-    KeybagLength length = KeybagLength::EntriesOnly)
-{
-    std::vector<std::byte> b(16 + ((24 + payload + 15) & ~std::size_t{15}));
-    Put(b, 0, 2, 2); Put(b, 2, 1, 2);
-    Put(b, 4, length == KeybagLength::EntriesOnly ? b.size() - 16 : b.size(), 4);
-    b[16] = std::byte{0x01}; b[31] = std::byte{0xfe};
-    Put(b, 32, tag, 2); Put(b, 34, payload, 2);
-    if (tag == 3 && payload == 16) { Put(b, 40, 100, 8); Put(b, 48, 2, 8); }
-    return b;
-}
-void BadBag(const std::vector<std::byte>& bag, KeybagError expected,
-    KeybagKind kind = KeybagKind::Container)
-{
-    auto result = ParseKeybagMetadata(bag, kind, KeybagLength::EntriesOnly);
-    CHECK(!result); CHECK(result.error == expected); CHECK(result.entries.empty());
-}
-void KeybagMetadata()
-{
-    for (auto length : {KeybagLength::EntriesOnly, KeybagLength::IncludesHeader})
-    {
-        auto bag = Locker(3, 16, length);
-        auto result = ParseKeybagMetadata(bag, KeybagKind::Container, length);
-        CHECK(result); CHECK(result.entries.size() == 1);
-        CHECK(result.entries[0].uuid[0] == std::byte{1}); CHECK(result.entries[0].uuid[15] == std::byte{0xfe});
-        CHECK(result.entries[0].keybag_start_block == 100); CHECK(result.entries[0].keybag_block_count == 2);
-        auto mismatch = ParseKeybagMetadata(bag, KeybagKind::Container,
-            length == KeybagLength::EntriesOnly ? KeybagLength::IncludesHeader : KeybagLength::EntriesOnly);
-        CHECK(!mismatch); CHECK(mismatch.entries.empty());
-    }
-    auto hint = Locker(4, 5);
-    hint[40] = std::byte{0x41}; hint[44] = std::byte{0x42};
-    auto result = ParseKeybagMetadata(hint, KeybagKind::Volume, KeybagLength::EntriesOnly);
-    CHECK(result); CHECK(result.entries[0].payload_bytes == 5);
-    CHECK(result.entries[0].keybag_start_block == 0);
-    std::vector<std::byte> empty(16); Put(empty, 0, 2, 2);
-    auto no_entries = ParseKeybagMetadata(empty, KeybagKind::Container, KeybagLength::EntriesOnly);
-    CHECK(no_entries); CHECK(no_entries.entries.empty());
-    auto two = Locker(); const auto other = two;
-    two.insert(two.end(), other.begin() + 16, other.end());
-    Put(two, 2, 2, 2); Put(two, 4, two.size() - 16, 4); two[64] = std::byte{2};
-    auto pair = ParseKeybagMetadata(two, KeybagKind::Container, KeybagLength::EntriesOnly);
-    CHECK(pair); CHECK(pair.entries.size() == 2); CHECK(pair.entries[1].uuid[0] == std::byte{2});
-}
-void KeybagMalformed()
-{
-    const auto original = Locker();
-    for (std::size_t n = 0; n < original.size(); ++n)
-    {
-        auto cut = std::vector<std::byte>(original.begin(), original.begin() + n);
-        BadBag(cut, KeybagError::Malformed);
-        if (n >= 16) { Put(cut, 4, n - 16, 4); BadBag(cut, KeybagError::Malformed); }
-    }
-    for (std::size_t extra = 1; extra <= 32; ++extra)
-    {
-        auto trailing = original; trailing.resize(trailing.size() + extra);
-        BadBag(trailing, KeybagError::Malformed);
-        Put(trailing, 4, trailing.size() - 16, 4); BadBag(trailing, KeybagError::Malformed);
-    }
-    for (std::uint64_t value : {0ULL, 15ULL, 0xffffffffULL})
-    { auto b = original; Put(b, 4, value, 4); BadBag(b, KeybagError::Malformed); }
-    for (std::uint64_t value : {0ULL, 2ULL})
-    { auto b = original; Put(b, 2, value, 2); BadBag(b, KeybagError::Malformed); }
-    for (std::uint64_t value : {0ULL, 15ULL, 17ULL, 511ULL, 512ULL, 65535ULL})
-    { auto b = original; Put(b, 34, value, 2); BadBag(b, KeybagError::Malformed); }
-    for (std::size_t offset : {8, 15, 36, 39, 56, 63})
-    { auto b = original; b[offset] = std::byte{1}; BadBag(b, KeybagError::UnsupportedPadding); }
-    auto b = original; Put(b, 0, 1, 2); BadBag(b, KeybagError::UnsupportedVersion);
-    b = original; Put(b, 2, 1025, 2); BadBag(b, KeybagError::ResourceLimit);
-    b.resize(kMaxKeybagLockerBytes + 1); BadBag(b, KeybagError::ResourceLimit);
-}
-void KeybagUnsupported()
-{
-    for (const auto tag : {0, 1, 4, 5, 6, 0xf8, 0x8003, 0xffff})
-        BadBag(Locker(static_cast<std::uint16_t>(tag)), KeybagError::UnsupportedTag);
-    BadBag(Locker(2), KeybagError::UnsupportedTag, KeybagKind::Volume);
-    BadBag(Locker(2), KeybagError::UnsupportedKeyPayload);
-    BadBag(Locker(3), KeybagError::UnsupportedKeyPayload, KeybagKind::Volume);
-    // Arbitrary DER classes/bits cannot escape through an opaque key payload.
-    for (unsigned value = 0; value <= 255; ++value)
-    {
-        auto b = Locker(2); b[40] = static_cast<std::byte>(value);
-        BadBag(b, KeybagError::UnsupportedKeyPayload);
-    }
-    auto first = Locker(), second = Locker(2);
-    first.insert(first.end(), second.begin() + 16, second.end());
-    Put(first, 2, 2, 2); Put(first, 4, first.size() - 16, 4);
-    BadBag(first, KeybagError::UnsupportedKeyPayload); // No partial valid entry.
-    auto bad_kind = ParseKeybagMetadata(Locker(), static_cast<KeybagKind>(99), KeybagLength::EntriesOnly);
-    CHECK(!bad_kind); CHECK(bad_kind.error == KeybagError::InvalidArgument);
-    auto bad_length = ParseKeybagMetadata(Locker(), KeybagKind::Container, static_cast<KeybagLength>(99));
-    CHECK(!bad_length); CHECK(bad_length.entries.empty());
-}
-void KeybagRanges()
-{
-    for (auto start : {0ULL, 0x8000000000000000ULL, 0xffffffffffffffffULL, 0x7fffffffffffffffULL})
-    { auto b = Locker(); Put(b, 40, start, 8); BadBag(b, KeybagError::Malformed); }
-    for (auto count : {0ULL, 0x7fffffffffffffffULL, 0xffffffffffffffffULL})
-    { auto b = Locker(); Put(b, 48, count, 8); BadBag(b, KeybagError::Malformed); }
-}
-class ShortSource final : public RandomAccessSource
-{
-public:
-    mutable unsigned reads = 0;
-    bool returns_true = true;
-    bool oversized = false;
-    std::uint64_t SizeBytes() const override { return UINT64_MAX; }
-    bool Read(std::uint64_t, std::size_t n, std::vector<std::byte>& out) const override
-    {
-        ++reads; out.assign(oversized ? n + 1 : n - 1, std::byte{0x6a}); return returns_true;
-    }
-};
-void KeybagSources()
-{
-    const auto bag = Locker();
-    VectorRandomAccessSource vector(bag);
-    auto budget = std::make_shared<ApfsReadBudget>(1, bag.size(), 1, sizeof(KeybagMetadataEntry));
-    BudgetedRandomAccessSource source(vector, budget);
-    auto result = ReadKeybagMetadata(source, 0, bag.size(), KeybagKind::Container, KeybagLength::EntriesOnly);
-    CHECK(result); CHECK(result.entries.size() == 1);
-    auto again = ReadKeybagMetadata(source, 0, bag.size(), KeybagKind::Container, KeybagLength::EntriesOnly);
-    CHECK(!again); CHECK(again.error == KeybagError::ResourceLimit); CHECK(again.entries.empty());
-    CHECK(budget->Failed());
-    ApfsReadBudget no_records(1, bag.size(), 0, 9999);
-    auto denied = ParseKeybagMetadata(bag, KeybagKind::Container, KeybagLength::EntriesOnly, &no_records);
-    CHECK(!denied); CHECK(denied.entries.empty()); CHECK(no_records.Failed());
-    ApfsReadBudget no_bytes(1, bag.size(), 1, sizeof(KeybagMetadataEntry) - 1);
-    CHECK(!ParseKeybagMetadata(bag, KeybagKind::Container, KeybagLength::EntriesOnly, &no_bytes));
-    ShortSource short_source;
-    for (bool returns_true : {true, false})
-    {
-        short_source.returns_true = returns_true;
-        auto short_read = ReadKeybagMetadata(short_source, 0, 64, KeybagKind::Container, KeybagLength::EntriesOnly);
-        CHECK(!short_read); CHECK(short_read.error == KeybagError::ReadFailure); CHECK(short_read.entries.empty());
-    }
-    short_source.returns_true = true; short_source.oversized = true;
-    CHECK(!ReadKeybagMetadata(short_source, 0, 64, KeybagKind::Container, KeybagLength::EntriesOnly));
-    const auto reads = short_source.reads;
-    CHECK(!ReadKeybagMetadata(short_source, UINT64_MAX - 7, 64, KeybagKind::Container, KeybagLength::EntriesOnly));
-    CHECK(!ReadKeybagMetadata(short_source, 0, kMaxKeybagLockerBytes + 1, KeybagKind::Container, KeybagLength::EntriesOnly));
-    CHECK(!ReadKeybagMetadata(short_source, 0, 15, KeybagKind::Container, KeybagLength::EntriesOnly));
-    CHECK(short_source.reads == reads);
-    CHECK(!ReadKeybagMetadata(vector, 1, bag.size(), KeybagKind::Container, KeybagLength::EntriesOnly));
-}
-#endif // APFSACCESS_CRYPTO_ONLY_TESTS
 } // namespace
 
 int main()
@@ -619,13 +463,6 @@ int main()
                 const auto input = Hex(direction == XtsDirection::Encrypt ? kXtsVectors[0].plain : kXtsVectors[0].cipher);
                 FailureSweep([&] { return XtsTransform(key, tweak, input, direction); });
             });
-#ifndef APFSACCESS_CRYPTO_ONLY_TESTS
-        Group("keybag explicit framing conventions and metadata subset", KeybagMetadata);
-        Group("keybag all truncations, trailing data, count/length/padding", KeybagMalformed);
-        Group("keybag unknown tags/classes and no partial metadata", KeybagUnsupported);
-        Group("keybag signed physical-range overflow", KeybagRanges);
-        Group("keybag exact source reads and shared read/materialization budgets", KeybagSources);
-#endif
         std::cout << "PASS " << groups << " groups / " << checks << " assertions; "
             << std::size(kPbkdfVectors) << " PBKDF2, " << std::size(wraps) << " RFC3394, "
             << std::size(kXtsVectors) << " XTS, " << std::size(gcm_vectors)

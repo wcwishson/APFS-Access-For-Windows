@@ -81,8 +81,11 @@ bool TestDeferredAccessTimeStop567(bool manifest, bool accepted_failure, bool ea
     const bool finite = stop.wait_for(std::chrono::seconds(12)) == std::future_status::ready;
     const bool stopped = stop.get();
     c.test_before_deferred_atime_publish = {};
-    c.metadata_store->SetCommitStageHook({});
     if (!stopped) ExitProcess(91); // never destroy a context with an active worker
+    // The time is in the journal once the worker has stopped; closing the volume saves it.
+    const auto journalled = c.tx_manager->Watermarks().accepted_sequence;
+    const auto shutdown = RunFsHostShutdownDrain(owned.fixture.context);
+    if (owned.fixture.context) c.metadata_store->SetCommitStageHook({});
     const auto marks = c.tx_manager->Watermarks();
     std::cerr << "[stop567] manifest=" << manifest << " failure=" << accepted_failure
         << " earlier=" << earlier_close << " target=" << target << " retained=" << target_retained
@@ -94,8 +97,7 @@ bool TestDeferredAccessTimeStop567(bool manifest, bool accepted_failure, bool ea
     if (!accepted_failure)
     {
         const bool canonical = owned.CheckFresh({{L"\\read17", time}, {L"\\alias", time}});
-        const auto shutdown = RunFsHostShutdownDrain(owned.fixture.context);
-        return Require(canonical && shutdown == 0 && target_retained && publication_attempts == 1 &&
+        return Require(canonical && shutdown == 0 && journalled != 0 && target_retained && publication_attempts == 1 &&
             exact_wal && !c.write_degraded && c.deferred_access_times.empty() &&
             marks.accepted_sequence == marks.apfs_durable_sequence && marks.apfs_durable_sequence == marks.cleanup_sequence &&
             (manifest || c.deferred_commit_completed_target == target) && c.deferred_commit_failed_target == 0,
@@ -104,11 +106,9 @@ bool TestDeferredAccessTimeStop567(bool manifest, bool accepted_failure, bool ea
     const auto wal = ReadFileBytes(c.session_root / "accepted.wal");
     const bool evidence = exact_wal && publication_attempts == 1 && c.write_degraded &&
         marks.accepted_sequence > marks.apfs_durable_sequence && marks.accepted_sequence > marks.cleanup_sequence &&
-        std::filesystem::exists(c.recovery_marker_file) && c.deferred_access_times.size() == 1 &&
-        c.deferred_access_times.at(17).time == time && original_image == ReadFileBytes(owned.fixture.image.path) &&
+        std::filesystem::exists(c.recovery_marker_file) && c.deferred_access_times.empty() && original_image == ReadFileBytes(owned.fixture.image.path) &&
         (manifest || (c.deferred_commit_failed_target == target && c.deferred_commit_completed_target < target));
     const bool canonical = owned.CheckFresh({{L"\\read17", original_time}, {L"\\alias", original_time}});
-    const auto shutdown = RunFsHostShutdownDrain(owned.fixture.context);
     return Require(target_retained && evidence && canonical && shutdown != 0 &&
         wal == ReadFileBytes(c.session_root / "accepted.wal") &&
         c.tx_manager->Watermarks().apfs_durable_sequence == marks.apfs_durable_sequence &&

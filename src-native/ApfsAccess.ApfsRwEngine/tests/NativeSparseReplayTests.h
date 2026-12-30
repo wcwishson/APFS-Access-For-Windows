@@ -40,7 +40,6 @@ bool TestNativeSparseAllocationRenameWal357()
         const auto volume_utf8 = Tx::WideToUtf8(volume_identity);
         Store::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
 
         // Both owners must exist in the accepted transaction's committed preimage.
         {

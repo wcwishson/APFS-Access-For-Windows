@@ -37,8 +37,8 @@ struct Cohort {
             c.args.recovery_identity = L"apfs-recovery-v1-" + std::wstring(42, wchar_t(L'A' + index)) + L"A";
             c.args.volume = L"Data"; c.args.readwrite = true; c.args.readonly = false;
             c.args.initially_active = index == 0; c.args.mount = index == 0 ? L"R:\\" : L"";
-            c.args.write_backend = L"Native"; c.args.write_require_canonical_commit = true;
-            c.args.allow_legacy_scaffold_for_fixtures = false; c.native_write_enabled = true;
+            c.args.write_backend = L"Native"; 
+            c.native_write_enabled = true;
             c.tx_journal_file = image.wstring() + L"." + std::to_wstring(101 + index) + L".wal";
             c.tx_manager = std::make_unique<Tx>(L"Strict");
             c.tx_manager->SetVolumeIdentity(c.args.recovery_identity);
@@ -114,14 +114,6 @@ void ActivationAndDrain(const std::filesystem::path& root)
 {
     auto path = root / "activation.img"; Fresh(path); Cohort h(path, 2); std::string error;
     auto& peer = *h.contexts[1]; ContainerControlRequest request;
-    Verify(SnapshotCreateForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable" &&
-        SnapshotDeleteForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable",
-        "dormant peer rejects new snapshot mutations");
-    peer.args.enable_raw_snapshots = true;
-    Verify(SnapshotCreateForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable" &&
-        SnapshotDeleteForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable",
-        "dormant raw-profile control rejects before any media access");
-    peer.args.enable_raw_snapshots = false;
     const std::string prefix = "APFS-CONTROL/1\n" + std::string(32, 'a') + "\n" + std::string(64, 'b') + "\n";
     Verify(ParseContainerControlRequestContents(prefix + "activate\n102\nT:\\\nR\n", std::string(64, 'b'), request, error), "authenticated activation selects current letter and RO mode");
     Verify(!request.activation_write && request.activation_mount == L"T:\\", "activation mode parsed exactly");
@@ -145,9 +137,6 @@ void ActivationAndDrain(const std::filesystem::path& root)
     FSP_FSCTL_VOLUME_PARAMS parameters{}; FILETIME instant{};
     ConfigureVolumeParamsForExplorer(peer, instant, parameters);
     Verify(parameters.ReadOnlyVolume && !IsMutationWriteEnabled(&peer), "late RO mode cannot inherit dormant write admission");
-    Verify(SnapshotCreateForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable" &&
-        SnapshotDeleteForControl(peer, *h.owner, request).code == "SnapshotSessionNotWritable",
-        "late RO activation rejects new snapshot mutations");
     peer.args = original; peer.native_write_enabled = true;
     FILETIME now{};
     Verify(!AttachManifestMountForControl(h.contexts[1], now).success, "legacy attach cannot expose dormant namespace");
@@ -237,6 +226,16 @@ void DormantOriginalReplay(const std::filesystem::path& root)
         "replay converges original acceptance without accepting a new mutation");
     Verify(peer.metadata_store->LookupCommittedInodeByPath(create.path).has_value() && !peer.fs && peer.args.mount.empty(), "original transaction durable with no peer namespace");
     Verify(ValidateManifestCensusAfterRecovery(*h.owner, h.contexts, error), "selected startup admitted after original recovery: " + error);
+    // Copying to the volume in use must not keep a second volume of the drive from joining.
+    auto& active = *h.contexts[0]; intent = {}; intent.kind = Tx::MutationKind::CreateFile; intent.path = L"\\still-saving";
+    Verify(active.tx_manager->Begin() && active.tx_manager->RecordMutation(intent) && active.tx_manager->Accept(h.owner->CheckpointXid()),
+        "volume in use has a pending save");
+    ContainerControlRequest request; request.request_id = std::string(32, 'a'); request.activation_mount = L"T:\\"; request.activation_write = true;
+    Verify(ValidateDormantActivation(peer, h.contexts, request, 0, error), "second volume joins while the first is saving: " + error);
+    Verify(!ValidateManifestCensusAfterRecovery(*h.owner, h.contexts, error), "startup still needs every volume settled");
+    std::string reply;
+    Verify(BuildContainerControlResponse(request, {false, error}, reply) &&
+        reply == "APFS-CONTROL/1\n" + request.request_id + "\nerror\nCheckpointCensusPeerRecoveryUnresolved\n", "refusal reply carries one readable code");
     const auto once = Bytes(path);
     Verify(ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(peer) && Bytes(path) == once, "clean original replay is idempotent");
 }

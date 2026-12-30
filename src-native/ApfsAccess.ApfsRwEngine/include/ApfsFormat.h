@@ -109,6 +109,7 @@ inline constexpr std::array<std::byte, 16> kApfsPartitionTypeGuidBytes = {
 // read-only-compatible and incompatible features gate writes downstream.
 inline constexpr std::uint64_t kNxKnownOptionalFeaturesMask = 0x3ULL;
 inline constexpr std::uint64_t kNxSupportedIncompatibleFeaturesMask = 0x2ULL;
+inline constexpr std::uint64_t kNxIncompatFusion = 0x100ULL; // recognised and refused
 inline constexpr std::uint64_t kNxKnownIncompatibleFeaturesMask = 0x103ULL;
 inline constexpr std::uint64_t kVolumeKnownOptionalFeaturesMask = 0x1FULL;
 inline constexpr std::uint64_t kIncompatCaseInsensitive = 0x1ULL;
@@ -142,6 +143,10 @@ struct GptLayout
 // validates the header and entry-array CRC32, and requires 128-byte entries
 // ([CODE] layout: NativeApfsBackend.TryReadGptPartitions). Entries outside
 // the declared usable range or overlapping a previous entry fail the parse.
+// Whether the boot record in the first sector divides the drive itself. A GUID
+// table behind it is then a leftover of an earlier use, as Windows sees it too.
+[[nodiscard]] bool BootRecordReplacesGpt(std::span<const std::byte> first_sector);
+
 [[nodiscard]] std::optional<GptLayout> ParseGpt(
     const RandomAccessSource& source, std::uint64_t base_offset, std::uint64_t size_bytes);
 
@@ -187,9 +192,9 @@ struct NxSuperblock
 
 // Parses one block_size-sized NXSB block ([CODE] offsets:
 // NativeApfsBackend.TryParseApfsContainerHeader). Requires magic, sane
-// geometry, a valid object checksum, and a nonzero UUID.
+// geometry, a valid object checksum (unless !verified), and a nonzero UUID.
 [[nodiscard]] std::optional<NxSuperblock> ParseNxSuperblock(
-    const std::vector<std::byte>& block);
+    const std::vector<std::byte>& block, bool verified = true);
 
 struct CheckpointMapping
 {
@@ -272,6 +277,8 @@ struct BtreeReadPolicy
     bool require_complete_traversal = false;
     // Snapshot walks accept only understood, header-bearing node layouts.
     bool reject_unsupported_flags = false;
+    // Reading an older state: the checkpoint the object map belongs to. Zero: the map is as old as the tree.
+    std::uint64_t object_map_xid = 0;
     // Resolve historical virtual children through a checkpoint-bound OMAP.
     // Retain the selected mapping XID: the referenced header must not be newer
     // than either that version or the walk's XID limit. OMAP generation is
@@ -378,9 +385,10 @@ struct OmapValue
     std::string& out_error);
 
 // Opt-in strict physical OMAP profile; the original overload retains its defaults.
+// map_xid: the checkpoint the map belongs to, when that is newer than the wanted mapping.
 [[nodiscard]] std::optional<OmapValue> ResolveOmapValue(
     const RandomAccessSource& source, std::uint32_t block_size, std::uint64_t map_oid,
-    std::uint64_t oid, std::uint64_t max_xid, std::string& error, bool strict);
+    std::uint64_t oid, std::uint64_t max_xid, std::string& error, bool strict, std::uint64_t map_xid = 0);
 
 // ---- volume superblock (APSB) -------------------------------------------------
 
@@ -427,7 +435,7 @@ struct ApsbVolume
 // Requires APSB magic, FS object type, valid checksum, and nonzero
 // oid/omap/root. Does NOT judge freshness (caller compares xid).
 [[nodiscard]] std::optional<ApsbVolume> ParseApsb(
-    const std::vector<std::byte>& block);
+    const std::vector<std::byte>& block, bool kept_by_snapshot = false);
 
 struct AppleObjectLocation
 {
@@ -449,12 +457,6 @@ struct AppleOmapView
     std::uint32_t snapshot_tree_type = 0;
     std::uint64_t snapshot_tree_oid = 0;
 };
-
-// Container-only metadata admission also applies before the first volume exists.
-// This view does not load or authorize allocation.
-std::optional<AppleOmapView> LoadAppleContainerObjectMapView(
-    const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
-    std::string& out_error);
 
 struct AppleSpacemanFreeQueueEntry
 {
@@ -507,6 +509,38 @@ struct AppleSpacemanInternalPoolView
 
 };
 
+// The used-block bits of one chunk. Copies share them until one is edited: a big drive has
+// thousands of chunks, and a save changes a few.
+class ChunkBits
+{
+public:
+    using Bytes = std::vector<std::byte>;
+    ChunkBits() = default;
+    ChunkBits(Bytes bytes) : bytes_(bytes.empty() ? nullptr : std::make_shared<Bytes>(std::move(bytes))) {}
+    // Every bit set. All full chunks share one.
+    [[nodiscard]] static ChunkBits Full(std::size_t bytes);
+
+    [[nodiscard]] const Bytes& Get() const { static const Bytes none; return bytes_ ? *bytes_ : none; }
+    operator const Bytes&() const { return Get(); }
+    [[nodiscard]] Bytes& Edit()
+    {
+        if (!bytes_ || bytes_.use_count() != 1) bytes_ = std::make_shared<Bytes>(Get());
+        return *bytes_;
+    }
+    [[nodiscard]] bool empty() const { return Get().empty(); }
+    [[nodiscard]] std::size_t size() const { return Get().size(); }
+    [[nodiscard]] const std::byte* data() const { return Get().data(); }
+    [[nodiscard]] auto begin() const { return Get().begin(); }
+    [[nodiscard]] auto end() const { return Get().end(); }
+    [[nodiscard]] std::byte operator[](std::size_t at) const { return Get()[at]; }
+    [[nodiscard]] std::byte at(std::size_t at) const { return Get().at(at); }
+    [[nodiscard]] bool SameObject(const ChunkBits& other) const { return bytes_ == other.bytes_; }
+    friend bool operator==(const ChunkBits& a, const ChunkBits& b) { return a.bytes_ == b.bytes_ || a.Get() == b.Get(); }
+
+private:
+    std::shared_ptr<Bytes> bytes_;
+};
+
 struct AppleSpacemanChunkView
 {
     std::uint64_t xid = 0;
@@ -517,7 +551,7 @@ struct AppleSpacemanChunkView
     std::size_t device_index = 0;
     std::size_t cib_index = 0;
     std::size_t index_in_cib = 0;
-    std::vector<std::byte> allocation_bitmap;
+    ChunkBits allocation_bitmap;
 
 };
 
@@ -613,11 +647,6 @@ struct AppleReadOnlyVolumeView
 std::optional<AppleReadOnlyVolumeView> LoadAppleReadOnlyVolumeView(
     const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
     std::string& error);
-// Same held-checkpoint/read-only contract, with the canonical inactive plain
-// file-extent type admitted for transition history. No allocation authority.
-std::optional<AppleReadOnlyVolumeView> LoadApplePlainTransitionVolumeView(
-    const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
-    std::string& error);
 bool ReadAppleVolumeFileSystemRecords(const RandomAccessSource& source,
     const ContainerCheckpointView& checkpoint, const AppleVolumeCheckpointView& volume,
     std::vector<BtreeRecord>& records, std::string& error);
@@ -643,13 +672,6 @@ struct AppleSnapshotRecord
     AppleVolumeCheckpointView volume;
 };
 
-// The source is store-relative and bounded to the NXSB geometry. The supplied
-// checkpoint must come from LoadAppleCheckpointView on this same stable source.
-// On any failure no partial inventory escapes. This grants no write authority.
-bool LoadAppleSnapshotRecords(const RandomAccessSource& source,
-    const AppleCheckpointView& checkpoint, std::uint64_t volume_oid,
-    std::vector<AppleSnapshotRecord>& out_records, std::string& out_error);
-
 // Optional selected records are captured by the same authoritative inventory
 // walk, never by a second raw parser. Selection is exact; failure clears both.
 struct AppleSnapshotTreeRecords
@@ -664,10 +686,6 @@ struct AppleSnapshotTreeRecords
     std::vector<std::uint64_t> filesystem_blocks;
     std::vector<std::uint64_t> extentref_blocks;
 };
-bool LoadAppleSnapshotRecords(const RandomAccessSource& source,
-    const AppleCheckpointView& checkpoint, std::uint64_t volume_oid,
-    std::vector<AppleSnapshotRecord>& out_records, std::string& out_error,
-    std::uint64_t exact_snapshot_xid, AppleSnapshotTreeRecords& out_trees);
 
 // Owned results of one complete canonical inventory walk. These decoded trees
 // establish parsing/version bounds, not allocator currency or release rights.
@@ -746,7 +764,6 @@ public:
     AppleEncryptedMetadataReadContext& operator=(const AppleEncryptedMetadataReadContext&) = delete;
 private:
     friend class ApfsEncryptedReadSession;
-    friend class AppleEncryptedSnapshotReadContext;
     struct State;
     explicit AppleEncryptedMetadataReadContext(std::shared_ptr<State> state);
     std::shared_ptr<State> state_;

@@ -2,7 +2,7 @@
 
 #include "AppleVolumeTransaction.h"
 #include "ApfsExtendedRecordCodec.h"
-#include "FusionExtentCoalescing.h"
+#include "ExtentCoalescing.h"
 #include <map>
 #include <set>
 
@@ -24,9 +24,9 @@ inline Owners Eligible(const Records& before, const Records& after, const Record
         std::map<std::uint64_t, unsigned> inodes, streams;
         Owners mapped, empty;
         for (const auto& record : records)
-            if ((Header(record) >> 60) == 8) mapped.insert(Header(record) & fusion_compact::detail::Mask);
+            if ((Header(record) >> 60) == 8) mapped.insert(Header(record) & extent_compact::detail::Mask);
         for (const auto& record : records) {
-            const auto header = Header(record), id = header & fusion_compact::detail::Mask;
+            const auto header = Header(record), id = header & extent_compact::detail::Mask;
             std::string error;
             if ((header >> 60) == 3) {
                 AppleInodeRecord inode;
@@ -81,7 +81,7 @@ inline Owners Eligible(const Records& before, const Records& after, const Record
             !physical.emplace(extent.physical_block, extent).second) return {};
     }
     for (const auto& record : before) {
-        const auto header = Header(record), id = header & fusion_compact::detail::Mask;
+        const auto header = Header(record), id = header & extent_compact::detail::Mask;
         if ((header >> 60) != 8 || !owners.contains(id)) continue;
         AppleFileExtentRecord extent; std::string error;
         if (!DecodeAppleFileExtentRecord(record, block_size, extent, error)) { owners.erase(id); continue; }
@@ -104,7 +104,7 @@ inline bool Coalesce(Records& files, Records& references, const Owners& owners,
     std::uint32_t block_size, std::string& error, const std::shared_ptr<catalog::ApfsReadBudget>& budget = {}) {
     if (owners.empty()) return true;
     const auto file_selected = [&](const auto& r) {
-        return (Header(r) >> 60) == 8 && owners.contains(Header(r) & fusion_compact::detail::Mask);
+        return (Header(r) >> 60) == 8 && owners.contains(Header(r) & extent_compact::detail::Mask);
     };
     const auto ref_selected = [&](const auto& r) {
         ApplePhysicalExtentRecord e; std::string detail;
@@ -114,8 +114,8 @@ inline bool Coalesce(Records& files, Records& references, const Owners& owners,
     Records selected_files, selected_refs;
     for (const auto& r : files) if (file_selected(r)) selected_files.push_back(r);
     for (const auto& r : references) if (ref_selected(r)) selected_refs.push_back(r);
-    if (!fusion_compact::FileRecords(selected_files, block_size, error, budget) ||
-        !fusion_compact::PhysicalRecords(selected_refs, error, budget)) return false;
+    if (!extent_compact::FileRecords(selected_files, block_size, error, budget) ||
+        !extent_compact::PhysicalRecords(selected_refs, error, budget)) return false;
     std::erase_if(files, file_selected);
     std::erase_if(references, ref_selected);
     files.insert(files.end(), std::make_move_iterator(selected_files.begin()), std::make_move_iterator(selected_files.end()));
@@ -123,34 +123,37 @@ inline bool Coalesce(Records& files, Records& references, const Owners& owners,
     return true;
 }
 
+// `attributes`: which file a large attribute, stored under a number of its own, belongs to.
 inline bool AppendPayloadRecords(const std::vector<AppleVolumeDataWrite>& writes,
     std::span<const std::uint64_t> blocks, const Owners& owners, std::uint32_t block_size,
     Records& files, Records& references, std::string& error,
-    const std::span<const std::uint64_t>* capacity_bytes = nullptr) {
+    const std::span<const std::uint64_t>* capacity_bytes = nullptr,
+    const std::map<std::uint64_t, std::uint64_t>& attributes = {}) {
     std::size_t cursor = 0;
     for (const auto& write : writes) {
-        const auto size = capacity_bytes ? (*capacity_bytes)[&write - writes.data()] : write.bytes.size();
+        const auto size = capacity_bytes ? (*capacity_bytes)[&write - writes.data()] : write.Size();
         const auto count = (size + block_size - 1) / block_size;
         if (cursor > blocks.size() || count > blocks.size() - cursor)
-            return fusion_compact::detail::Fail(error, "ApplePlainPayloadAllocationInvalid");
+            return extent_compact::detail::Fail(error, "ApplePlainPayloadAllocationInvalid");
+        const auto file = attributes.find(write.file_private_id);
+        const auto owner = file == attributes.end() ? write.file_private_id : file->second;
         for (std::size_t ordinal = 0; ordinal < count;) {
             std::size_t run = 1;
             const auto physical = blocks[cursor + ordinal];
             if (owners.contains(write.file_private_id) && !write.crypto_id) {
-                while (run < count - ordinal && run < fusion_compact::detail::LengthMask / block_size &&
-                    blocks[cursor + ordinal + run] == physical + run &&
-                    fusion_compact::detail::SameMember(physical, physical + run + 1, catalog::kFusionTier2ByteAddress / block_size)) ++run;
+                while (run < count - ordinal && run < extent_compact::detail::LengthMask / block_size &&
+                    blocks[cursor + ordinal + run] == physical + run) ++run;
             }
             catalog::BtreeRecord record;
             if (!EncodeAppleFileExtentRecord({write.file_private_id, write.logical_address + ordinal * block_size,
                     run * block_size, physical, write.crypto_id, block_size}, record, error)) return false;
             files.push_back(std::move(record));
-            if (!EncodeApplePhysicalExtentRecord({physical, run, kApplePhysicalExtentKindNew, write.file_private_id, 1}, record, error)) return false;
+            if (!EncodeApplePhysicalExtentRecord({physical, run, kApplePhysicalExtentKindNew, owner, 1}, record, error)) return false;
             references.push_back(std::move(record));
             ordinal += run;
         }
         cursor += count;
     }
-    return cursor == blocks.size() || fusion_compact::detail::Fail(error, "ApplePlainPayloadAllocationInvalid");
+    return cursor == blocks.size() || extent_compact::detail::Fail(error, "ApplePlainPayloadAllocationInvalid");
 }
 }

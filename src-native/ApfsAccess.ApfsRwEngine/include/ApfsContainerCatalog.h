@@ -27,7 +27,6 @@ class BlockDevice;
 
 namespace apfsaccess::catalog
 {
-class ApfsFusionStore;
 enum class CatalogValidation { Legacy, CompleteAllocator, ReadOnlyObjects };
 enum class VolumeReadSupport { Ordinary, EncryptionUnsupported, FeaturesUnsupported, FileExtentTreeUnsupported };
 
@@ -95,7 +94,7 @@ struct ApfsVolumeGroupDescriptor
     // valid-system-data|incomplete|ambiguous|malformed
     std::string association_status;
     // Filled only for one well-formed System/Data pair. These are metadata
-    // relationships, not firmlink routing or mount/write authorization.
+    // relationships, not mount/write authorization.
     std::string system_volume_id;
     std::string data_volume_id;
 };
@@ -118,7 +117,7 @@ struct ApfsContainerDescriptor
     std::vector<std::string> incompatible_bits;
     std::vector<std::string> unknown_bits;
     CatalogValidation validation = CatalogValidation::Legacy;
-    bool fusion = false; // more than one member store
+    bool fusion = false; // more than one member store: recognised, never mounted
 };
 
 struct ResolvedMountVolume
@@ -134,6 +133,8 @@ enum class CatalogLoadPolicy
 {
     AllowLegacySynthetic,
     StrictApple,
+    // StrictApple, but a container with an encrypted volume is listed too. Not for mounting.
+    AppleListing,
 };
 
 struct ApfsStoreCheckpointView
@@ -145,10 +146,7 @@ struct ApfsStoreCheckpointView
 class ApfsContainerCatalog
 {
 public:
-    static bool TryLoadFusion(const ApfsFusionStore& source, const std::string& disk_id,
-        const std::string& device_identifier, ApfsContainerCatalog& out, std::string& error);
     bool CheckAvailable(std::string& error) const;
-    const AppleReadOnlyVolumeView* TryGetReadOnlyVolumeView() const;
     // Loads one image file (regular fixture). `disk_id` becomes the disk slug
     // (apfs-disk:<disk_id>); `device_identifier` is recorded verbatim.
     static bool TryLoadImage(

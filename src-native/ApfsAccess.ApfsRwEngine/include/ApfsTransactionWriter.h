@@ -35,6 +35,9 @@ enum class AppleBtreeKeyOrder
     SnapshotObjectMap, // numeric xid_t key, ordinary omap_snapshot_t value
 };
 
+// 4 GiB of index: far more files than fit into memory.
+constexpr std::size_t kAppleBtreeMostNodes = 1u << 20;
+
 struct AppleBtreeOptions
 {
     std::uint32_t block_size = 0;
@@ -53,7 +56,7 @@ struct AppleBtreeOptions
     std::uint32_t minimum_longest_key = 0;
     std::uint32_t minimum_longest_value = 0;
     AppleBtreeKeyOrder key_order = AppleBtreeKeyOrder::Lexicographic;
-    std::size_t max_nodes = 4096;
+    std::size_t max_nodes = kAppleBtreeMostNodes;
 };
 
 struct AppleSerializedObject
@@ -167,6 +170,7 @@ struct AppleDataStreamIdRecord
 
 inline constexpr std::uint8_t kApplePhysicalExtentKindNew = 1;
 inline constexpr std::uint8_t kApplePhysicalExtentKindUpdate = 2;
+inline constexpr std::uint64_t kAppleNoPhysicalExtentOwner = ~0ull;
 
 struct ApplePhysicalExtentRecord
 {
@@ -197,6 +201,7 @@ struct AppleXattrRecord
     std::string name_utf8;
     std::uint16_t flags = 0;
     std::vector<std::byte> data;
+    bool operator==(const AppleXattrRecord&) const = default;
 };
 
 bool EncodeAppleOmapRecord(
@@ -207,6 +212,29 @@ bool EncodeAppleInodeRecord(
     const AppleInodeRecord& value,
     catalog::BtreeRecord& out_record,
     std::string& out_error);
+
+// Builds before 2.0 counted the xfield descriptor table in xf_used_data and wrote no Apple
+// xfield or resource-fork flags. A recovery proof that re-runs one of their commits does so
+// inside this scope (this thread only) so the rebuilt bytes match what that build published.
+class LegacyRecordLayoutScope
+{
+public:
+    LegacyRecordLayoutScope() noexcept;
+    ~LegacyRecordLayoutScope();
+    LegacyRecordLayoutScope(const LegacyRecordLayoutScope&) = delete;
+    LegacyRecordLayoutScope& operator=(const LegacyRecordLayoutScope&) = delete;
+    [[nodiscard]] static bool Active() noexcept;
+
+private:
+    bool previous_;
+};
+
+// The one rule for the flags Apple keeps on every inode and xfield (apfsck checks it): exactly
+// one of HAS_RSRC_FORK / NO_RSRC_FORK, HAS_SECURITY_EA only with com.apple.system.Security, and
+// fixed x_flags on the name and data-stream fields. The commit and every recovery proof that
+// rebuilds a commit call these; inside LegacyRecordLayoutScope they change nothing.
+void ApplyAppleInodeAttributeFlags(AppleInodeRecord& inode, bool has_resource_fork, bool has_security) noexcept;
+void ApplyAppleXfieldFlags(AppleExtendedField& field) noexcept;
 bool EncodeAppleDirectoryRecord(
     const AppleDirectoryRecord& value,
     catalog::BtreeRecord& out_record,
@@ -284,16 +312,6 @@ bool ResolveAppleSnapshotExtentLayer(
     const std::vector<catalog::BtreeRecord>& layer,
     std::uint32_t block_size, std::uint64_t container_blocks,
     std::vector<ApplePhysicalExtentRecord>& out_resolved, std::string& out_error);
-
-// Produces a canonical NEW/UPDATE layer from two independently validated views.
-// The after view is checked against exact filesystem mappings before encoding.
-bool PlanAppleSnapshotExtentLayer(
-    const std::vector<ApplePhysicalExtentRecord>& prior,
-    const std::vector<ApplePhysicalExtentRecord>& historical,
-    const std::vector<catalog::BtreeRecord>& filesystem,
-    const std::vector<catalog::BtreeRecord>& complete_extentrefs,
-    std::uint32_t block_size, std::uint64_t container_blocks,
-    std::vector<catalog::BtreeRecord>& out_layer, std::string& out_error);
 
 bool EncodeAppleSiblingLinkRecord(
     const AppleSiblingLinkRecord& value,

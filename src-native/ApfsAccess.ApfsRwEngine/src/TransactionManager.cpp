@@ -1,17 +1,9 @@
 #include "TransactionManager.h"
-#include "FusionOriginalContinuation.h"
-#include "NativeClone.h"
-#include "NativeHardLink.h"
-#include "NativeSparse.h"
-#include "NativeSparseV2.h"
-#include "NativeCloneRange.h"
 #include "NativeVolumeRename.h"
 #include "NativeSnapshotIntent.h"
-#include "NativeCountRepair.h"
 
 #include "WriteAheadLog.h"
 #include "InodeMetadataPatch.h"
-#include "ProtectedJournalEpoch.h"
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +32,42 @@ constexpr std::uint64_t kWalFlagAborted = 0x2;
 constexpr std::uint64_t kWalFlagReplaceIfExists = 0x4;
 constexpr std::uint64_t kWalFlagAccepted = 0x8;
 constexpr auto kDeferredWalGroupCommitWindow = std::chrono::milliseconds(8);
+// Flushes that keep the window after durability waiters last overlapped.
+constexpr std::uint32_t kDeferredWalWindowCredit = 32;
+// Kill switch: APFSACCESS_DISABLE_ADAPTIVE_WAL_GROUP_WINDOW=1 always waits.
+bool IsAdaptiveWalGroupWindowEnabled()
+{
+    static const bool enabled = []
+    {
+        wchar_t value[2]{};
+        return !(GetEnvironmentVariableW(L"APFSACCESS_DISABLE_ADAPTIVE_WAL_GROUP_WINDOW", value, 2) == 1 &&
+            value[0] == L'1');
+    }();
+    return enabled;
+}
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+// sleep_for rounds up to the 15.6 ms system timer tick unless the process
+// raised its timer resolution; a high-resolution waitable timer keeps the
+// group-commit window at its nominal length.
+void SleepForGroupCommitWindow()
+{
+    struct TimerHandle
+    {
+        HANDLE value = CreateWaitableTimerExW(nullptr, nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        ~TimerHandle() { if (value) CloseHandle(value); }
+    };
+    thread_local TimerHandle timer;
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(
+        std::chrono::duration_cast<std::chrono::microseconds>(kDeferredWalGroupCommitWindow).count() * 10);
+    if (timer.value && SetWaitableTimer(timer.value, &due, 0, nullptr, nullptr, FALSE) &&
+        WaitForSingleObject(timer.value, INFINITE) == WAIT_OBJECT_0) return;
+    std::this_thread::sleep_for(kDeferredWalGroupCommitWindow);
+}
 std::uint64_t ElapsedMicroseconds(const std::chrono::steady_clock::time_point& started)
 {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -86,22 +114,12 @@ WriteAheadLog::OperationKind ToWalOperation(TransactionManager::MutationKind kin
         return WriteAheadLog::OperationKind::SetAllocationSize;
     case TransactionManager::MutationKind::RestoreDirectoryFromSymbolicLink:
         return WriteAheadLog::OperationKind::RestoreDirectoryFromSymbolicLink;
-    case TransactionManager::MutationKind::CloneFile:
-        return WriteAheadLog::OperationKind::CloneFile;
-    case TransactionManager::MutationKind::HardLink:
-        return WriteAheadLog::OperationKind::HardLink;
-    case TransactionManager::MutationKind::NativeSparse:
-        return WriteAheadLog::OperationKind::NativeSparse;
-    case TransactionManager::MutationKind::CloneRange:
-        return WriteAheadLog::OperationKind::CloneRange;
     case TransactionManager::MutationKind::CreateSnapshot: return WriteAheadLog::OperationKind::CreateSnapshot;
     case TransactionManager::MutationKind::DeleteSnapshot: return WriteAheadLog::OperationKind::DeleteSnapshot;
     case TransactionManager::MutationKind::SetVolumeQuotaReserve:
         return WriteAheadLog::OperationKind::SetVolumeQuotaReserve;
     case TransactionManager::MutationKind::RenameVolume:
         return WriteAheadLog::OperationKind::RenameVolume;
-    case TransactionManager::MutationKind::RepairVolumeFileCount:
-        return WriteAheadLog::OperationKind::RepairVolumeFileCount;
     case TransactionManager::MutationKind::RewriteCompressedContent:
         return WriteAheadLog::OperationKind::RewriteCompressedContent;
     default:
@@ -135,15 +153,10 @@ bool IsMutationOperation(WriteAheadLog::OperationKind operation)
     case WriteAheadLog::OperationKind::SetInodeMetadata:
     case WriteAheadLog::OperationKind::SetAllocationSize:
     case WriteAheadLog::OperationKind::RestoreDirectoryFromSymbolicLink:
-    case WriteAheadLog::OperationKind::CloneFile:
-    case WriteAheadLog::OperationKind::HardLink:
-    case WriteAheadLog::OperationKind::NativeSparse:
-    case WriteAheadLog::OperationKind::CloneRange:
     case WriteAheadLog::OperationKind::CreateSnapshot:
     case WriteAheadLog::OperationKind::DeleteSnapshot:
     case WriteAheadLog::OperationKind::SetVolumeQuotaReserve:
     case WriteAheadLog::OperationKind::RenameVolume:
-    case WriteAheadLog::OperationKind::RepairVolumeFileCount:
     case WriteAheadLog::OperationKind::RewriteCompressedContent:
         return true;
     default:
@@ -168,7 +181,7 @@ bool ValidateWalSemantics(const std::vector<WriteAheadLog::Record>& records)
 {
     constexpr auto exhausted = (std::numeric_limits<std::uint64_t>::max)();
     std::unordered_map<std::uint64_t, std::size_t> prepared_counts;
-    std::unordered_map<std::uint64_t,std::uint64_t> clone_checkpoints;
+    std::unordered_map<std::uint64_t,std::uint64_t> intent_checkpoints;
     std::unordered_set<std::uint64_t> terminal_transactions;
     std::uint64_t previous_sequence = 0;
     std::uint64_t compaction_floor = 0;
@@ -236,8 +249,8 @@ bool ValidateWalSemantics(const std::vector<WriteAheadLog::Record>& records)
 
             if (accepted || committed)
             {
-                if(const auto clone=clone_checkpoints.find(record.transaction_id);clone!=clone_checkpoints.end())
-                    if(record.object_id!=clone->second || record.logical_length!=1)return false;
+                if(const auto intent=intent_checkpoints.find(record.transaction_id);intent!=intent_checkpoints.end())
+                    if(record.object_id!=intent->second || record.logical_length!=1)return false;
                 const auto prepared = prepared_counts.find(record.transaction_id);
                 const bool compacted_before_this_boundary = record.sequence == compaction_floor;
                 if (!compacted_before_this_boundary)
@@ -271,7 +284,8 @@ bool ValidateWalSemantics(const std::vector<WriteAheadLog::Record>& records)
                 record.flags != 0 ||
                 record.logical_offset == 0 ||
                 (record.state != WriteAheadLog::RecordState::Checkpointed &&
-                 record.state != WriteAheadLog::RecordState::Cleaned))
+                 record.state != WriteAheadLog::RecordState::Cleaned &&
+                 record.state != WriteAheadLog::RecordState::PublishArmed))
             {
                 return false;
             }
@@ -287,52 +301,24 @@ bool ValidateWalSemantics(const std::vector<WriteAheadLog::Record>& records)
         {
             return false;
         }
-        if(record.operation==WriteAheadLog::OperationKind::CloneFile) {
-            NativeCloneProof p;
-            if(!WriteAheadLog::NativeCloneIsConsistent(record) || !DecodeNativeClone(record.inline_payload,p) ||
-                !clone_checkpoints.emplace(record.transaction_id,p.checkpoint).second)return false;
-        }
-        if (record.operation == WriteAheadLog::OperationKind::HardLink) {
-            NativeHardLinkProof proof;
-            if (!WriteAheadLog::NativeHardLinkIsConsistent(record) ||
-                !DecodeNativeHardLink(record.inline_payload, proof) ||
-                !clone_checkpoints.emplace(record.transaction_id, proof.checkpoint).second) return false;
-        }
-        if (record.operation == WriteAheadLog::OperationKind::CloneRange) {
-            NativeCloneRangeProof proof;
-            if (!WriteAheadLog::NativeCloneRangeIsConsistent(record) || !DecodeNativeCloneRange(record.inline_payload, proof) ||
-                !clone_checkpoints.emplace(record.transaction_id, proof.checkpoint).second) return false;
-        }
-        if (record.operation == WriteAheadLog::OperationKind::NativeSparse) {
-            std::uint64_t checkpoint=0;
-            if (!WriteAheadLog::NativeSparseIsConsistent(record) ||
-                !DecodeNativeSparseOriginalCheckpoint(record.inline_payload, checkpoint) ||
-                !clone_checkpoints.emplace(record.transaction_id, checkpoint).second) return false;
-        }
         if (record.operation == WriteAheadLog::OperationKind::SetVolumeQuotaReserve) {
             NativeVolumeQuotaReserve rename;
             if (!WriteAheadLog::VolumeQuotaReserveIsConsistent(record) ||
                 !DecodeNativeVolumeQuotaReserve(record.inline_payload, rename) ||
-                !clone_checkpoints.emplace(record.transaction_id, rename.checkpoint).second) return false;
+                !intent_checkpoints.emplace(record.transaction_id, rename.checkpoint).second) return false;
         }
         if (record.operation == WriteAheadLog::OperationKind::RenameVolume) {
             NativeVolumeRename rename;
-            if (!WriteAheadLog::SnapshotIntentIsConsistent(record) || !WriteAheadLog::CountRepairIsConsistent(record) || !WriteAheadLog::VolumeQuotaReserveIsConsistent(record) || !WriteAheadLog::VolumeRenameIsConsistent(record) ||
+            if (!WriteAheadLog::SnapshotIntentIsConsistent(record) || !WriteAheadLog::VolumeQuotaReserveIsConsistent(record) || !WriteAheadLog::VolumeRenameIsConsistent(record) ||
                 !DecodeNativeVolumeRename(record.inline_payload, rename) ||
-                !clone_checkpoints.emplace(record.transaction_id, rename.checkpoint).second) return false;
+                !intent_checkpoints.emplace(record.transaction_id, rename.checkpoint).second) return false;
         }
         if (record.operation == WriteAheadLog::OperationKind::CreateSnapshot || record.operation == WriteAheadLog::OperationKind::DeleteSnapshot) {
             NativeSnapshotIntent intent;
             if (!WriteAheadLog::SnapshotIntentIsConsistent(record) || !DecodeNativeSnapshotIntent(record.inline_payload,intent) ||
-                !clone_checkpoints.emplace(record.transaction_id,intent.scope.checkpoint_xid).second) return false;
+                !intent_checkpoints.emplace(record.transaction_id,intent.scope.checkpoint_xid).second) return false;
         }
         active_transaction_id = record.transaction_id;
-        if (record.operation == WriteAheadLog::OperationKind::RepairVolumeFileCount) {
-            NativeCountRepair repair;
-            if (!WriteAheadLog::CountRepairIsConsistent(record) ||
-                !DecodeNativeCountRepair(record.inline_payload, repair) ||
-                !clone_checkpoints.emplace(record.transaction_id, repair.checkpoint).second) return false;
-        }
         ++prepared_counts[record.transaction_id];
     }
 
@@ -352,42 +338,6 @@ bool AppendSnapshotCheckpointPins(const WriteAheadLog::Record& record, std::vect
     return true;
 }
 
-struct OriginalHistoryCleanup
-{
-    std::vector<WriteAheadLog::Record>& records;
-    void Clear()
-    {
-        for (auto& r : records) {
-            for (auto* text : {&r.volume_identity, &r.path_utf8, &r.secondary_path_utf8})
-                if (!text->empty()) SecureZeroMemory(text->data(), text->size());
-            if (!r.inline_payload.empty()) SecureZeroMemory(r.inline_payload.data(), r.inline_payload.size());
-            SecureZeroMemory(r.payload_sha256.data(), r.payload_sha256.size());
-        }
-        std::vector<WriteAheadLog::Record>().swap(records);
-    }
-    ~OriginalHistoryCleanup() { Clear(); }
-};
-
-bool HasOriginalProtectedAnchor(const std::filesystem::path& path, std::uint64_t expected_bytes)
-{
-    // The existing authenticated reader validates the anchor plaintext. This
-    // header-only check refuses its larger retained-checkpoint variant, even
-    // when compaction happened to retain sequences 1..N without any gaps.
-    constexpr std::array<std::uint8_t, 40> normal{
-        0xe4, 'A', 'P', 'F', 'S', 'W', 'A', 'L', 1, 0, 0, 0, 16, 0, 0, 0,
-        'A', 'P', 'F', 'S', 'R', 'E', 'C', '1', 1, 0, 0, 0, 64, 0, 0, 0, 88, 0, 0, 0, 24, 0, 0, 0};
-    struct Handle { HANDLE h; ~Handle() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } file{
-        CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT, nullptr)};
-    BY_HANDLE_FILE_INFORMATION info{}; LARGE_INTEGER size{}; wchar_t resolved[1024]{};
-    if (file.h == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.h, &info) || info.nNumberOfLinks != 1 ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        !GetFileSizeEx(file.h, &size) || size.QuadPart < 0 || static_cast<std::uint64_t>(size.QuadPart) != expected_bytes) return false;
-    const auto n = GetFinalPathNameByHandleW(file.h, resolved, 1024, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (!n || n >= 1024 || CompareStringOrdinal(resolved, -1, (L"\\\\?\\" + path.wstring()).c_str(), -1, TRUE) != CSTR_EQUAL) return false;
-    std::array<std::uint8_t, normal.size()> header{}; DWORD read = 0;
-    return ReadFile(file.h, header.data(), static_cast<DWORD>(header.size()), &read, nullptr) && read == header.size() && header == normal;
-}
 }
 
 TransactionManager::TransactionManager(std::wstring safety_level)
@@ -420,9 +370,6 @@ bool TransactionManager::Begin()
             return false;
         }
     }
-
-    if (preserve_startup_evidence_ && journal_.ValidatedAppendLeaseGeneration(true) == 0)
-        return false;
 
     current_transaction_id_ = next_transaction_id_++;
     pending_mutations_.clear();
@@ -490,7 +437,8 @@ bool TransactionManager::Accept(std::uint64_t preimage_checkpoint_xid)
 
 bool TransactionManager::AcceptForDeferredCommit(
     std::uint64_t* accepted_sequence,
-    std::uint64_t preimage_checkpoint_xid)
+    std::uint64_t preimage_checkpoint_xid,
+    bool hold)
 {
     if (accepted_sequence)
     {
@@ -503,7 +451,7 @@ bool TransactionManager::AcceptForDeferredCommit(
 
     state_ = State::Committing;
     NotifyStage("accept-start");
-    if (!PersistTransactionBatchLocked(L"accepted", false, preimage_checkpoint_xid))
+    if (!PersistTransactionBatchLocked(L"accepted", false, preimage_checkpoint_xid, hold))
     {
         state_ = State::Failed;
         NotifyStage("accept-failed");
@@ -518,6 +466,8 @@ bool TransactionManager::AcceptForDeferredCommit(
     state_ = State::Idle;
     {
         std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
+        if (deferred_wal_pending_sequence_ <= deferred_wal_durable_sequence_)
+            deferred_wal_oldest_unflushed_ = std::chrono::steady_clock::now();
         deferred_wal_pending_sequence_ =
             (std::max)(deferred_wal_pending_sequence_, accepted);
     }
@@ -530,6 +480,16 @@ bool TransactionManager::AcceptForDeferredCommit(
     return true;
 }
 
+bool TransactionManager::WriteHeldAcceptances()
+{
+    {
+        std::lock_guard<std::mutex> append_lock(deferred_wal_append_mutex_);
+        if (journal_.WriteHeld()) return true;
+    }
+    MarkDeferredAcceptanceDurabilityFailure();
+    return false;
+}
+
 bool TransactionManager::WaitForDeferredAcceptanceDurability(std::uint64_t accepted_sequence)
 {
     return EnsureDeferredAcceptanceDurability(accepted_sequence, true);
@@ -540,329 +500,12 @@ bool TransactionManager::FlushDeferredAcceptanceDurabilityNow(std::uint64_t acce
     return EnsureDeferredAcceptanceDurability(accepted_sequence, false);
 }
 
-bool TransactionManager::FlushAcceptedEvidenceDurability(std::uint64_t accepted_sequence)
+std::chrono::milliseconds TransactionManager::OldestUnflushedAcceptanceAge() const
 {
-    if (!recovery_state_valid_ || state_ != State::Idle || journal_path_.empty() ||
-        !accepted_sequence || accepted_sequence > watermarks_.accepted_sequence ||
-        accepted_sequence <= watermarks_.cleanup_sequence || !IsAcceptedBoundary(accepted_sequence) ||
-        !JournalStateMatchesWriterLease()) return false;
-    // The external journal gate prevents a new acceptance during this barrier.
-    // The append mutex also excludes an already scheduled deferred flusher.
-    bool flushed = false;
-    {
-        std::lock_guard append_lock(deferred_wal_append_mutex_);
-        flushed = journal_.FlushPendingAppends();
-        if (flushed) {
-            std::lock_guard state_lock(deferred_wal_state_mutex_);
-            deferred_wal_durable_sequence_ = (std::max)(deferred_wal_durable_sequence_, accepted_sequence);
-        }
-    }
-    deferred_wal_state_cv_.notify_all();
-    if (!flushed) MarkDeferredAcceptanceDurabilityFailure();
-    return flushed;
-}
-
-bool TransactionManager::FlushRetainedOriginalEvidenceDurability()
-try
-{
-    if (!recovery_state_valid_ || state_ != State::Idle || journal_path_.empty() || volume_identity_.empty() ||
-        current_transaction_id_ || journal_append_ambiguous_ || !pending_mutations_.empty() ||
-        !buffered_prepared_records_.empty() || !watermarks_.accepted_sequence ||
-        watermarks_.cleanup_sequence > watermarks_.apfs_durable_sequence ||
-        watermarks_.apfs_durable_sequence > watermarks_.accepted_sequence || !JournalStateMatchesWriterLease()) return false;
-    const auto lease = journal_state_writer_generation_;
-    bool flushed = false;
-    {
-        std::lock_guard append_lock(deferred_wal_append_mutex_);
-        {
-            std::lock_guard state_lock(deferred_wal_state_mutex_);
-            if (deferred_wal_flush_failed_) return false;
-        }
-        // Validate the retained append handle without opening, repair or reseed.
-        flushed = journal_.ValidatedAppendLeaseGeneration(true) == lease &&
-            journal_.FlushPendingAppends() && journal_.ValidatedAppendLeaseGeneration(true) == lease &&
-            JournalStateMatchesWriterLease();
-        if (flushed) {
-            std::lock_guard state_lock(deferred_wal_state_mutex_);
-            deferred_wal_durable_sequence_ = (std::max)(deferred_wal_durable_sequence_, watermarks_.accepted_sequence);
-        }
-    }
-    deferred_wal_state_cv_.notify_all();
-    if (!flushed) MarkDeferredAcceptanceDurabilityFailure();
-    return flushed;
-}
-catch (...) { MarkDeferredAcceptanceDurabilityFailure(); return false; }
-
-bool TransactionManager::ProtectedSpoolOwnerValid() const
-{
-    if (!journal_protection_ || journal_path_.empty() || volume_identity_.empty() ||
-        !recovery_state_valid_ || state_ != State::Idle || current_transaction_id_ || journal_append_ambiguous_ ||
-        !pending_mutations_.empty() || !buffered_prepared_records_.empty() ||
-        !journal_.HasExclusiveWriterLease() || !JournalStateMatchesWriterLease()) return false;
-    std::lock_guard state_lock(deferred_wal_state_mutex_);
-    return !deferred_wal_flush_failed_ && !deferred_wal_flush_in_progress_;
-}
-
-bool TransactionManager::ReadProtectedOriginalHistory(WriteAheadLog::ProtectedHistoryHead& head,
-    std::vector<WriteAheadLog::Record>& records, std::string& error)
-{
-    head = {}; error.clear();
-    const auto fail = [&](const char* reason) { head = {}; error = reason; return false; };
-    if (!ProtectedSpoolOwnerValid()) return fail("ProtectedSpoolOriginalOwnerInvalid");
-    const auto retired = continuation_seed_ ? continuation_seed_->last_sequence : 0;
-    if (!journal_.CaptureProtectedHistoryHead(head) || head.records > 65536 ||
-        head.records > UINT64_MAX - retired || head.last_sequence != retired + head.records ||
-        (!continuation_seed_ && !HasOriginalProtectedAnchor(journal_path_, head.bytes))) return fail("ProtectedSpoolOriginalHistoryUnavailable");
-    const auto budget = journal_protection_->max_allocation_bytes;
-    if (head.bytes > budget / 8 || head.records > (budget - head.bytes * 8) / (3 * sizeof(WriteAheadLog::Record) + 256))
-        return fail("ProtectedSpoolOriginalResourceLimit");
-    auto read = journal_.ReadAllAtProtectedHead(head); OriginalHistoryCleanup cleanup{read.records};
-    if (read.status != WriteAheadLog::ReadStatus::Ok || read.recovered_torn_tail || read.records.size() != head.records)
-        return fail("ProtectedSpoolOriginalHistoryUnavailable");
-    const auto identity = EffectiveVolumeIdentity(volume_identity_);
-    for (std::size_t n = 0; n < read.records.size(); ++n)
-        if (read.records[n].sequence != retired + n + 1 || read.records[n].volume_identity != identity ||
-            read.records[n].operation == WriteAheadLog::OperationKind::CompactionIndex)
-            return fail("ProtectedSpoolOriginalHistoryIncomplete");
-    TransactionManager verifier(safety_level_);
-    verifier.continuation_seed_ = continuation_seed_;
-    if (continuation_seed_) verifier.journal_protection_ = journal_protection_;
-    if (!verifier.SeedIdsFromJournalRecords(read.records, 0) || !verifier.RecoveryStateValid() ||
-        verifier.watermarks_.accepted_sequence != watermarks_.accepted_sequence ||
-        verifier.watermarks_.apfs_durable_sequence != watermarks_.apfs_durable_sequence ||
-        verifier.watermarks_.cleanup_sequence != watermarks_.cleanup_sequence || next_sequence_ != head.last_sequence + 1 ||
-        !ProtectedSpoolOwnerValid()) return fail("ProtectedSpoolOriginalStateMismatch");
-    records = std::move(read.records);
-    return true;
-}
-
-bool TransactionManager::ReadAuthorizationDispositionHistory(WriteAheadLog::ProtectedHistoryHead& head,
-    std::vector<WriteAheadLog::Record>& records, std::string& error)
-{
-    records.clear(); head = {};
-    const bool begun = recovery_state_valid_ && state_ == State::Active && current_transaction_id_ &&
-        pending_mutations_.empty() && buffered_prepared_records_.empty() && !journal_append_ambiguous_ &&
-        journal_protection_ && journal_.HasExclusiveWriterLease() && JournalStateMatchesWriterLease();
-    const bool prepared_recovery = !recovery_state_valid_ && state_ == State::Idle && !current_transaction_id_ &&
-        journal_protection_ && !journal_path_.empty() && !volume_identity_.empty() && journal_.HasExclusiveWriterLease() &&
-        !journal_append_ambiguous_ && pending_mutations_.empty() && buffered_prepared_records_.empty();
-    if (!begun && !prepared_recovery && !ProtectedSpoolOwnerValid()) { error = "AuthorizationDispositionOriginalOwnerInvalid"; return false; }
-    if (begun || prepared_recovery) {
-        std::lock_guard lock(deferred_wal_state_mutex_);
-        if (deferred_wal_flush_failed_ || deferred_wal_flush_in_progress_) {
-            error = "AuthorizationDispositionOriginalOwnerInvalid"; return false;
-        }
-    }
-    const auto attributes = GetFileAttributesW(journal_path_.c_str());
-    if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const auto code = GetLastError();
-        if (code != ERROR_FILE_NOT_FOUND || continuation_seed_ || next_sequence_ != 1 ||
-            (begun ? current_transaction_id_ != 1 : next_transaction_id_ != 1) ||
-            watermarks_.accepted_sequence || watermarks_.apfs_durable_sequence || watermarks_.cleanup_sequence) {
-            error = "AuthorizationDispositionOriginalMissing"; return false;
-        }
-        auto read = journal_.ReadAllWithExclusiveWriterLease(journal_protection_->read_limits);
-        if (read.status != WriteAheadLog::ReadStatus::Ok || read.recovered_torn_tail || !read.records.empty()) {
-            error = "AuthorizationDispositionOriginalUnreadable"; return false;
-        }
-        return true;
-    }
-    if (!begun && !prepared_recovery) return ReadProtectedOriginalHistory(head, records, error);
-    if (!journal_.CaptureProtectedHistoryHead(head)) { error = "AuthorizationDispositionOriginalUnreadable"; return false; }
-    const auto budget = journal_protection_->max_allocation_bytes;
-    if (head.records > 65536 || head.bytes > budget / 8 ||
-        head.records > (budget - head.bytes * 8) / (3 * sizeof(WriteAheadLog::Record) + 256)) {
-        error = "AuthorizationDispositionOriginalResourceLimit"; return false;
-    }
-    auto read = journal_.ReadAllAtProtectedHead(head); OriginalHistoryCleanup clear{read.records};
-    const auto retired = continuation_seed_ ? continuation_seed_->last_sequence : 0;
-    if (read.status != WriteAheadLog::ReadStatus::Ok || read.recovered_torn_tail || head.records != read.records.size() ||
-        head.last_sequence != retired + head.records ||
-        (!continuation_seed_ && !HasOriginalProtectedAnchor(journal_path_, head.bytes))) {
-        error = "AuthorizationDispositionOriginalIncomplete"; return false;
-    }
-    for (std::size_t n = 0; n < read.records.size(); ++n)
-        if (read.records[n].sequence != retired + n + 1 || read.records[n].volume_identity != EffectiveVolumeIdentity(volume_identity_) ||
-            read.records[n].operation == WriteAheadLog::OperationKind::CompactionIndex) {
-            error = "AuthorizationDispositionOriginalIncomplete"; return false;
-        }
-    if (prepared_recovery) {
-        if (!SeedAuthorizationPreparedPrefix(read.records, journal_.ExclusiveWriterLeaseGeneration())) {
-            error = "AuthorizationDispositionPreparedPrefixInvalid"; return false;
-        }
-        records = std::move(read.records); return true;
-    }
-    TransactionManager verifier(safety_level_); verifier.continuation_seed_ = continuation_seed_;
-    if (continuation_seed_) verifier.journal_protection_ = journal_protection_;
-    if (!verifier.SeedIdsFromJournalRecords(read.records, 0) || current_transaction_id_ != verifier.next_transaction_id_ ||
-        next_sequence_ != verifier.next_sequence_ || watermarks_.accepted_sequence != verifier.watermarks_.accepted_sequence ||
-        watermarks_.apfs_durable_sequence != verifier.watermarks_.apfs_durable_sequence ||
-        watermarks_.cleanup_sequence != verifier.watermarks_.cleanup_sequence) {
-        error = "AuthorizationDispositionOriginalStateMismatch"; return false;
-    }
-    records = std::move(read.records); return true;
-}
-
-bool TransactionManager::SeedAuthorizationPreparedPrefix(
-    const std::vector<WriteAheadLog::Record>& records, std::uint64_t writer_generation)
-{
-    if (state_ != State::Idle || records.empty() || records.back().sequence >= UINT64_MAX - 1 ||
-        records.back().transaction_id >= UINT64_MAX - 1 || !records.back().transaction_id ||
-        journal_append_ambiguous_ || !pending_mutations_.empty() || !buffered_prepared_records_.empty()) return false;
-    const auto transaction = records.back().transaction_id;
-    const auto& path = records.back().path_utf8;
-    if (path != "\\$apfs-keybag-rewrap-v2" && path != "\\$apfs-software-transition-v1" &&
-        path != "\\$apfs-software-key-rotation-v1") return false;
-    std::uint64_t count = 0;
-    for (auto it = records.rbegin(); it != records.rend() && it->transaction_id == transaction; ++it) {
-        if (it->operation != WriteAheadLog::OperationKind::Write || it->state != WriteAheadLog::RecordState::Prepared ||
-            it->path_utf8 != path || !WriteAheadLog::InlinePayloadIsConsistent(*it) || it->inline_payload.empty() ||
-            it->inline_payload.size() > 4096) return false;
-        ++count;
-    }
-    // Seed only the actual closed predecessor, without inventing a terminal
-    // record for the prepared suffix. The suffix burns its own real IDs but
-    // cannot make recovery valid until Journal appends its exact durable abort.
-    std::vector<WriteAheadLog::Record> closed(records.begin(), records.end() - static_cast<std::ptrdiff_t>(count));
-    OriginalHistoryCleanup clear{closed};
-    TransactionManager verifier(safety_level_); verifier.continuation_seed_ = continuation_seed_;
-    if (continuation_seed_) verifier.journal_protection_ = journal_protection_;
-    if (!verifier.SeedIdsFromJournalRecords(closed, 0) || transaction != verifier.next_transaction_id_ ||
-        records[closed.size()].sequence != verifier.next_sequence_ ||
-        verifier.watermarks_.accepted_sequence != verifier.watermarks_.cleanup_sequence ||
-        verifier.watermarks_.apfs_durable_sequence != verifier.watermarks_.cleanup_sequence) return false;
-    next_sequence_ = records.back().sequence + 1; next_transaction_id_ = transaction + 1;
-    watermarks_ = verifier.watermarks_; journal_state_writer_generation_ = writer_generation;
-    recovery_state_valid_ = false;
-    return true;
-}
-
-bool TransactionManager::AppendAuthorizationAbort(const WriteAheadLog::ProtectedHistoryHead& expected,
-    const WriteAheadLog::Record& marker, std::string& error)
-{
-    std::unique_lock append_lock(deferred_wal_append_mutex_);
-    WriteAheadLog::ProtectedHistoryHead head;
-    std::vector<WriteAheadLog::Record> records; OriginalHistoryCleanup cleanup{records};
-    if (!ReadAuthorizationDispositionHistory(head, records, error) || head != expected ||
-        marker.sequence != next_sequence_ || marker.sequence == UINT64_MAX || !marker.transaction_id ||
-        marker.transaction_id == UINT64_MAX || marker.operation != WriteAheadLog::OperationKind::TransactionMarker ||
-        marker.state != WriteAheadLog::RecordState::Cleaned || marker.flags != kWalFlagAborted ||
-        marker.object_id || marker.parent_object_id || marker.payload_spool_id || marker.payload_offset ||
-        marker.payload_length || marker.logical_offset || marker.payload_sha256 != decltype(marker.payload_sha256){} ||
-        !marker.inline_payload.empty() || marker.unlink_outcome || !marker.secondary_path_utf8.empty() ||
-        marker.volume_identity != EffectiveVolumeIdentity(volume_identity_)) {
-        error = "AuthorizationDispositionAbortMismatch"; return false;
-    }
-    records.push_back(marker);
-    if (!ValidateWalSemantics(records) || (expected.bytes && !journal_.FlushPendingAppends())) {
-        error = "AuthorizationDispositionOriginalBarrierFailed"; return false;
-    }
-    if (expected.bytes) {
-        WriteAheadLog::ProtectedHistoryHead checked;
-        if (!journal_.CaptureProtectedHistoryHead(checked) || checked != expected) {
-            error = "AuthorizationDispositionOriginalChanged"; return false;
-        }
-    }
-    const auto result = journal_.AppendWithResult(marker, true, journal_.ExclusiveWriterLeaseGeneration());
-    if (result != WriteAheadLog::AppendResult::Succeeded) {
-        if (result == WriteAheadLog::AppendResult::BytesMayHavePersisted) {
-            recovery_state_valid_ = false; journal_append_ambiguous_ = true; state_ = State::Failed;
-        }
-        error = "AuthorizationDispositionAbortAppendFailed"; return false;
-    }
-    if (!SeedIdsFromJournalRecords(records, journal_.ExclusiveWriterLeaseGeneration())) {
-        state_ = State::Failed; error = "AuthorizationDispositionAbortReseedFailed"; return false;
-    }
-    return true;
-}
-
-bool TransactionManager::CaptureProtectedOriginalHistoryHead(WriteAheadLog::ProtectedHistoryHead& head, std::string& error)
-{
-    std::lock_guard append_lock(deferred_wal_append_mutex_);
-    std::vector<WriteAheadLog::Record> records; OriginalHistoryCleanup cleanup{records};
-    try { return ReadProtectedOriginalHistory(head, records, error); }
-    catch (...) { head = {}; error = "ProtectedSpoolOriginalHistoryUnavailable"; return false; }
-}
-
-PayloadSpool::ProtectedMaintenanceResult TransactionManager::ReconcileProtectedPayloadSpool(PayloadSpool& spool,
-    const WriteAheadLog::ProtectedHistoryHead& expected, std::string& error)
-{
-    std::lock_guard append_lock(deferred_wal_append_mutex_);
-    error.clear();
-    const auto fail = [&](const char* reason) { error = reason; return PayloadSpool::ProtectedMaintenanceResult::RejectedBeforeWrite; };
-    bool entered_spool = false;
-    std::vector<WriteAheadLog::Record> records; OriginalHistoryCleanup cleanup{records};
-    try {
-        if (!ProtectedSpoolOwnerValid() || !spool.MatchesProtectedMaintenanceAuthority(journal_protection_->source_binding,
-            EffectiveVolumeIdentity(volume_identity_), journal_protection_->key_directory)) return fail("ProtectedSpoolAuthorityMismatch");
-        WriteAheadLog::ProtectedHistoryHead head;
-        if (!ReadProtectedOriginalHistory(head, records, error)) return PayloadSpool::ProtectedMaintenanceResult::RejectedBeforeWrite;
-        if (head != expected) return fail("ProtectedSpoolOriginalHeadMismatch");
-        PayloadSpool::ProtectedCleanupProof proof;
-        proof.source_binding = journal_protection_->source_binding; proof.wal_sha256 = head.sha256;
-        proof.wal_bytes = head.bytes;
-        // The private continuation baseline certifies the retired prefix. The
-        // bounded active count must not be confused with a global sequence.
-        proof.wal_records = head.records;
-        proof.wal_last_sequence = head.last_sequence;
-        proof.durable_sequence = watermarks_.apfs_durable_sequence; proof.cleanup_sequence = watermarks_.cleanup_sequence;
-        std::vector<PayloadSpool::PersistedRangeReference> refs;
-        std::vector<std::uint64_t> optional_inline_sequences;
-        for (const auto& r : records) {
-            if (r.operation != WriteAheadLog::OperationKind::Write &&
-                r.operation != WriteAheadLog::OperationKind::CreateFile) continue;
-            if (!r.payload_length) {
-                if (r.payload_spool_id || r.payload_offset || !r.inline_payload.empty()) return fail("ProtectedSpoolOriginalReferenceInvalid");
-                continue;
-            }
-            const bool complete_inline = !r.inline_payload.empty() && WriteAheadLog::InlinePayloadIsConsistent(r);
-            if (!r.inline_payload.empty() && !complete_inline) return fail("ProtectedSpoolOriginalReferenceInvalid");
-            if (complete_inline) {
-                if (r.payload_spool_id && r.payload_spool_id != r.sequence) return fail("ProtectedSpoolOriginalReferenceInvalid");
-                if (!r.parent_object_id) {
-                    if (r.payload_offset) return fail("ProtectedSpoolOriginalReferenceInvalid");
-                    continue; // A zero generation cannot authenticate a physical frame.
-                }
-                optional_inline_sequences.push_back(r.sequence);
-            } else if (!r.parent_object_id) {
-                return fail("ProtectedSpoolOriginalReferenceInvalid");
-            }
-            if (refs.size() >= 4096 || !r.object_id || !r.parent_object_id || r.payload_spool_id != r.sequence ||
-                r.payload_length > journal::kMaxJournalPlaintextBytes || r.logical_length != r.payload_length ||
-                r.logical_offset > UINT64_MAX - r.payload_length ||
-                std::all_of(r.payload_sha256.begin(), r.payload_sha256.end(), [](auto b) { return b == 0; }) ||
-                (!r.inline_payload.empty() && !WriteAheadLog::InlinePayloadIsConsistent(r))) return fail("ProtectedSpoolOriginalReferenceInvalid");
-            refs.push_back({r.volume_identity, r.object_id, r.parent_object_id, r.logical_offset,
-                r.payload_length, r.payload_offset, r.sequence, r.payload_sha256});
-        }
-        cleanup.Clear();
-        const auto generation = journal_.ExclusiveWriterLeaseGeneration();
-        NotifyStage("protected-spool-before-original-barrier");
-        if (!ProtectedSpoolOwnerValid() || !journal_.FlushPendingAppends()) {
-            MarkDeferredAcceptanceDurabilityFailure(); return fail("ProtectedSpoolOriginalFlushFailed");
-        }
-        NotifyStage("protected-spool-after-original-barrier");
-        std::vector<WriteAheadLog::Record> rechecked; OriginalHistoryCleanup recheck_cleanup{rechecked};
-        WriteAheadLog::ProtectedHistoryHead after;
-        if (!ReadProtectedOriginalHistory(after, rechecked, error) || after != expected ||
-            generation != journal_.ExclusiveWriterLeaseGeneration()) {
-            MarkDeferredAcceptanceDurabilityFailure(); return fail("ProtectedSpoolOriginalChanged");
-        }
-        recheck_cleanup.Clear();
-        {
-            std::lock_guard state_lock(deferred_wal_state_mutex_);
-            deferred_wal_durable_sequence_ = (std::max)(deferred_wal_durable_sequence_, watermarks_.accepted_sequence);
-        }
-        deferred_wal_state_cv_.notify_all();
-        entered_spool = true;
-        const auto result = spool.ReconcileProtectedOriginalHistory(proof, refs, optional_inline_sequences);
-        if (result != PayloadSpool::ProtectedMaintenanceResult::Succeeded)
-            error = result == PayloadSpool::ProtectedMaintenanceResult::RecoveryRequired ? "ProtectedSpoolRecoveryRequired" : "ProtectedSpoolReconciliationRefused";
-        return result;
-    } catch (...) {
-        try { error = entered_spool ? "ProtectedSpoolRecoveryRequired" : "ProtectedSpoolOriginalHistoryUnavailable"; } catch (...) {}
-        return entered_spool ? PayloadSpool::ProtectedMaintenanceResult::RecoveryRequired : PayloadSpool::ProtectedMaintenanceResult::RejectedBeforeWrite;
-    }
+    std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
+    if (deferred_wal_pending_sequence_ <= deferred_wal_durable_sequence_) return {};
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - deferred_wal_oldest_unflushed_);
 }
 
 void TransactionManager::MarkDeferredAcceptanceDurabilityFailure() noexcept
@@ -889,6 +532,21 @@ bool TransactionManager::EnsureDeferredAcceptanceDurability(
         return true;
     }
 
+    // The group-commit window only pays off while other callers are waiting
+    // too; a lone serial caller (one Explorer copy) would just sleep. Only a
+    // coalescing caller that actually needs a flush counts as a waiter.
+    struct WaiterExit
+    {
+        TransactionManager* self;
+        bool registered = false;
+        ~WaiterExit()
+        {
+            if (!registered) return;
+            std::lock_guard<std::mutex> state_lock(self->deferred_wal_state_mutex_);
+            --self->deferred_wal_waiters_;
+        }
+    } waiter_exit{this};
+
     for (;;)
     {
         bool become_flusher = false;
@@ -902,6 +560,11 @@ bool TransactionManager::EnsureDeferredAcceptanceDurability(
             if (deferred_wal_flush_failed_)
             {
                 return false;
+            }
+            if (coalesce && !waiter_exit.registered)
+            {
+                waiter_exit.registered = true;
+                if (++deferred_wal_waiters_ > 1) deferred_wal_window_credit_ = kDeferredWalWindowCredit;
             }
             if (!deferred_wal_flush_in_progress_)
             {
@@ -926,7 +589,13 @@ bool TransactionManager::EnsureDeferredAcceptanceDurability(
 
         if (coalesce)
         {
-            std::this_thread::sleep_for(kDeferredWalGroupCommitWindow);
+            bool window = !IsAdaptiveWalGroupWindowEnabled();
+            {
+                std::lock_guard<std::mutex> state_lock(deferred_wal_state_mutex_);
+                window = window || deferred_wal_waiters_ > 1 || deferred_wal_window_credit_ != 0;
+                if (deferred_wal_waiters_ <= 1 && deferred_wal_window_credit_ != 0) --deferred_wal_window_credit_;
+            }
+            if (window) SleepForGroupCommitWindow();
         }
 
         std::unique_lock<std::mutex> append_lock(deferred_wal_append_mutex_);
@@ -1144,32 +813,8 @@ void TransactionManager::ClearBufferedPreparedRecords() noexcept
     buffered_prepared_records_have_incomplete_inline_payload_ = false;
 }
 
-bool TransactionManager::OpenExistingRepairJournal(std::wstring path, std::wstring identity, std::string& error)
-{
-    if (state_ != State::Idle || !journal_path_.empty() || !volume_identity_.empty()) {
-        error = "Fresh transaction owner required"; return false;
-    }
-    journal_path_ = std::move(path); volume_identity_ = std::move(identity);
-    ConfigureJournal();
-    if (!journal_.AcquireExistingRepairLease(error)) return false;
-    // No second parser/collector: bytes are now protected by the actual writer lease.
-    if (!SeedIdsFromExistingJournal(true)) {
-        error = "Canonical journal semantic validation failed; evidence retained"; return false;
-    }
-    return true;
-}
-
 void TransactionManager::SetJournalPath(std::wstring journal_path, bool acquire_writer_lease)
 {
-    if (journal_protection_)
-    {
-        if (journal_path != journal_path_)
-        {
-            recovery_state_valid_ = false;
-            InvalidateFinalizationCoverage(true);
-        }
-        return;
-    }
     journal_path_ = std::move(journal_path);
     {
         std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
@@ -1187,368 +832,8 @@ void TransactionManager::SetJournalPath(std::wstring journal_path, bool acquire_
     }
 }
 
-bool TransactionManager::OpenStartupJournal(std::wstring path, std::wstring identity, std::string& error)
-{
-    error.clear();
-    if (state_ != State::Idle || !journal_path_.empty() || !volume_identity_.empty() ||
-        path.empty() || identity.empty() || !std::filesystem::path(path).is_absolute())
-    {
-        error = "StartupJournalFreshOwnerRequired";
-        return false;
-    }
-    journal_path_ = std::move(path);
-    volume_identity_ = std::move(identity);
-    preserve_startup_evidence_ = true;
-    ConfigureJournal();
-    if (!SeedIdsFromExistingJournal(true))
-    {
-        error = "StartupJournalEvidenceInvalid";
-        return false;
-    }
-    return true;
-}
-
-bool TransactionManager::MaterializeAbsentStartupJournal(std::string& error)
-{
-    error.clear();
-    if (!preserve_startup_evidence_ || !recovery_state_valid_ || state_ != State::Idle ||
-        journal_path_.empty() || volume_identity_.empty() || !JournalStateMatchesWriterLease() ||
-        current_transaction_id_ != 0 || next_transaction_id_ != 1 || next_sequence_ != 1 ||
-        !pending_mutations_.empty() || !buffered_prepared_records_.empty() || journal_append_ambiguous_ ||
-        watermarks_.accepted_sequence != 0 || watermarks_.apfs_durable_sequence != 0 ||
-        watermarks_.cleanup_sequence != 0 || last_committed_sequence_ != 0 ||
-        highest_checkpointed_marker_sequence_ != 0 || !accepted_boundaries_.empty())
-    {
-        error = "AbsentStartupJournalStateInvalid";
-        return false;
-    }
-    if (!journal_.MaterializeAbsentStartupJournal())
-    {
-        error = "AbsentStartupJournalMaterializationRefused";
-        return false;
-    }
-    if (!SeedIdsFromExistingJournal(true))
-    {
-        error = "MaterializedStartupJournalEvidenceInvalid";
-        return false;
-    }
-    return true;
-}
-
-bool TransactionManager::SnapshotEvidenceCapacityAvailable(const MutationIntent& intent, std::string& error) const
-{
-    error.clear();
-    if (state_ != State::Idle || !recovery_state_valid_ || !pending_mutations_.empty() ||
-        watermarks_.accepted_sequence != watermarks_.apfs_durable_sequence ||
-        watermarks_.accepted_sequence != watermarks_.cleanup_sequence ||
-        (intent.kind != MutationKind::CreateSnapshot && intent.kind != MutationKind::DeleteSnapshot) ||
-        intent.length != intent.inline_payload.size() || intent.payload_length != intent.inline_payload.size() ||
-        intent.offset || intent.timestamp_utc || intent.replace_if_exists || !intent.secondary_path.empty() ||
-        intent.payload_spool_offset || intent.unlink_outcome ||
-        next_sequence_ > (std::numeric_limits<std::uint64_t>::max)() - 8)
-    {
-        error = "SnapshotRuntimeEvidenceCapacityAdmissionInvalid";
-        return false;
-    }
-    WriteAheadLog::Record mutation{};
-    mutation.volume_identity = EffectiveVolumeIdentity(volume_identity_);
-    mutation.transaction_id = next_transaction_id_;
-    mutation.sequence = next_sequence_;
-    mutation.operation = ToWalOperation(intent.kind);
-    mutation.object_id = intent.object_id;
-    mutation.parent_object_id = intent.generation;
-    mutation.payload_length = intent.payload_length;
-    mutation.payload_sha256 = intent.payload_checksum;
-    mutation.inline_payload = intent.inline_payload;
-    mutation.path_utf8 = WideToUtf8(intent.path);
-    if (!WriteAheadLog::SnapshotIntentIsConsistent(mutation))
-    {
-        error = "SnapshotRuntimeEvidenceCapacityAdmissionInvalid";
-        return false;
-    }
-    std::vector<WriteAheadLog::Record> records{std::move(mutation)};
-    // Include the actual acceptance label plus durability and terminal records
-    // before accepting bytes. Extra fixed records conservatively cover cleanup.
-    for (unsigned i = 0; i < 7; ++i)
-    {
-        WriteAheadLog::Record terminal{};
-        terminal.volume_identity = EffectiveVolumeIdentity(volume_identity_);
-        terminal.sequence = next_sequence_ + i;
-        terminal.transaction_id = next_transaction_id_;
-        terminal.operation = WriteAheadLog::OperationKind::TransactionMarker;
-        terminal.state = WriteAheadLog::RecordState::Accepted;
-        terminal.flags = kWalFlagAccepted;
-        terminal.logical_length = 1;
-        if (i == 0) terminal.path_utf8 = WideToUtf8(safety_level_);
-        records.push_back(std::move(terminal));
-    }
-    if (!journal_.EvidenceAppendCapacityAvailable(records, {64ull << 20, 1000000}, 256ull << 20))
-    {
-        error = "SnapshotRuntimeEvidenceCapacityExceeded";
-        return false;
-    }
-    return true;
-}
-
-bool TransactionManager::NativeSparseEvidenceCapacityAvailable(const MutationIntent& intent, std::string& error) const
-{
-    error.clear();
-    const auto fail=[&](const char* text){error=text;return false;};
-    if(journal_protection_ || state_!=State::Idle || !recovery_state_valid_ || !pending_mutations_.empty() ||
-        !buffered_prepared_records_.empty() || watermarks_.accepted_sequence!=watermarks_.apfs_durable_sequence ||
-        watermarks_.accepted_sequence!=watermarks_.cleanup_sequence || intent.kind!=MutationKind::NativeSparse ||
-        intent.length!=intent.inline_payload.size() || intent.payload_length!=intent.inline_payload.size() ||
-        intent.offset || intent.timestamp_utc || intent.replace_if_exists || !intent.secondary_path.empty() ||
-        intent.payload_spool_offset || intent.unlink_outcome || next_sequence_>UINT64_MAX-8)
-        return fail("SparseEvidenceCapacityAdmissionInvalid");
-    WriteAheadLog::Record mutation{};mutation.volume_identity=EffectiveVolumeIdentity(volume_identity_);
-    mutation.transaction_id=next_transaction_id_;mutation.sequence=next_sequence_;mutation.operation=WriteAheadLog::OperationKind::NativeSparse;
-    mutation.object_id=intent.object_id;mutation.parent_object_id=intent.generation;
-    mutation.logical_length=intent.length;mutation.payload_length=intent.payload_length;
-    mutation.inline_payload=intent.inline_payload;mutation.payload_sha256=intent.payload_checksum;mutation.path_utf8=WideToUtf8(intent.path);
-    if(!NativeSparseV2WalIsConsistent(mutation))return fail("SparseEvidenceCapacityAdmissionInvalid");
-    std::vector<WriteAheadLog::Record> records{std::move(mutation)};
-    for(unsigned i=0;i<7;++i){WriteAheadLog::Record marker{};
-        marker.volume_identity=EffectiveVolumeIdentity(volume_identity_);marker.sequence=next_sequence_+i;marker.transaction_id=next_transaction_id_;
-        marker.operation=WriteAheadLog::OperationKind::TransactionMarker;marker.state=WriteAheadLog::RecordState::Accepted;
-        marker.flags=kWalFlagAccepted;marker.logical_length=1;if(!i)marker.path_utf8=WideToUtf8(safety_level_);records.push_back(std::move(marker));}
-    if(!journal_.EvidenceAppendCapacityAvailable(records,{(std::min)(journal_max_bytes_,64ull<<20),1000000},256ull<<20))
-        return fail("SparseEvidenceCapacityExceeded");
-    return true;
-}
-
-bool TransactionManager::NativeCloneRangeEvidenceCapacityAvailable(const MutationIntent& intent, std::string& error) const
-{
-    error.clear(); const auto fail = [&](const char* text) { error = text; return false; };
-    if (journal_protection_ || state_ != State::Idle || !recovery_state_valid_ || !pending_mutations_.empty() ||
-        !buffered_prepared_records_.empty() || watermarks_.accepted_sequence != watermarks_.apfs_durable_sequence ||
-        watermarks_.accepted_sequence != watermarks_.cleanup_sequence || intent.kind != MutationKind::CloneRange ||
-        intent.length != intent.inline_payload.size() || intent.payload_length != intent.inline_payload.size() ||
-        intent.offset || intent.timestamp_utc || intent.replace_if_exists || intent.payload_spool_offset ||
-        intent.unlink_outcome || next_sequence_ > UINT64_MAX - 8) return fail("CloneRangeEvidenceCapacityAdmissionInvalid");
-    WriteAheadLog::Record mutation{}; mutation.volume_identity = EffectiveVolumeIdentity(volume_identity_);
-    mutation.transaction_id = next_transaction_id_; mutation.sequence = next_sequence_; mutation.operation = WriteAheadLog::OperationKind::CloneRange;
-    mutation.object_id = intent.object_id; mutation.parent_object_id = intent.generation;
-    mutation.logical_length = intent.length; mutation.payload_length = intent.payload_length; mutation.inline_payload = intent.inline_payload;
-    mutation.payload_sha256 = intent.payload_checksum; mutation.path_utf8 = WideToUtf8(intent.path); mutation.secondary_path_utf8 = WideToUtf8(intent.secondary_path);
-    if (!NativeCloneRangeWalIsConsistent(mutation)) return fail("CloneRangeEvidenceCapacityAdmissionInvalid");
-    std::vector<WriteAheadLog::Record> records{std::move(mutation)};
-    for (unsigned i = 0; i < 7; ++i) {
-        WriteAheadLog::Record marker{}; marker.volume_identity = EffectiveVolumeIdentity(volume_identity_);
-        marker.sequence = next_sequence_ + i; marker.transaction_id = next_transaction_id_;
-        marker.operation = WriteAheadLog::OperationKind::TransactionMarker; marker.state = WriteAheadLog::RecordState::Accepted;
-        marker.flags = kWalFlagAccepted; marker.logical_length = 1; if (!i) marker.path_utf8 = WideToUtf8(safety_level_);
-        records.push_back(std::move(marker));
-    }
-    if (!journal_.EvidenceAppendCapacityAvailable(records, {(std::min)(journal_max_bytes_, 64ull << 20), 1000000}, 256ull << 20))
-        return fail("CloneRangeEvidenceCapacityExceeded");
-    return true;
-}
-
-bool TransactionManager::ProtectedAcceptanceCapacityAvailable(
-    std::span<const MutationIntent> mutations, std::string& error) const
-{
-    error.clear();
-    const auto fail = [&](const char* reason) { error = reason; return false; };
-    if (!journal_protection_ || !recovery_state_valid_ || state_ != State::Idle ||
-        !pending_mutations_.empty() || !buffered_prepared_records_.empty() || mutations.empty() ||
-        mutations.size() > 256 || next_sequence_ > UINT64_MAX - mutations.size() - 8)
-        return fail("ProtectedAcceptanceCapacityAdmissionInvalid");
-    try {
-        const auto& protection = *journal_protection_;
-        WriteAheadLog::ProtectedHistoryHead head;
-        std::error_code ec;
-        const auto exists = std::filesystem::exists(journal_path_, ec);
-        if (ec || (exists && !journal_.CaptureProtectedHistoryHead(head)))
-            return fail("ProtectedAcceptanceCapacityEvidenceUnavailable");
-        // The initial protected anchor is smaller than this reserve. Existing
-        // files use their authenticated exact byte/record counts instead.
-        std::uint64_t bytes = exists ? head.bytes : 512, count = exists ? head.records : 0;
-        const auto capacity = (std::min)({journal_max_bytes_, protection.read_limits.bytes,
-            protection.max_allocation_bytes / 4});
-        const auto account = [&](const WriteAheadLog::Record& record) {
-            const auto encoded = WriteAheadLog::EncodeForTest(record);
-            const auto extra = encoded.size() + journal::kJournalRecordHeaderBytes + crypto::kGcmTagBytes;
-            if (encoded.empty() || bytes > capacity || extra > capacity - bytes) return false;
-            bytes += extra; ++count;
-            return count <= protection.read_limits.records &&
-                count <= (protection.max_allocation_bytes - bytes * 4) / (2 * sizeof(WriteAheadLog::Record) + 4);
-        };
-        const auto identity = EffectiveVolumeIdentity(volume_identity_);
-        auto sequence = next_sequence_;
-        for (const auto& intent : mutations) {
-            if (intent.kind != MutationKind::Write || intent.inline_payload.empty() || intent.inline_payload.size() > 4096 ||
-                intent.length != intent.inline_payload.size() || intent.payload_length != intent.inline_payload.size() ||
-                intent.replace_if_exists || intent.unlink_outcome || !intent.secondary_path.empty() || intent.payload_spool_offset)
-                return fail("ProtectedAcceptanceCapacityAdmissionInvalid");
-            WriteAheadLog::Record record;
-            record.volume_identity = identity; record.transaction_id = next_transaction_id_; record.sequence = sequence++;
-            record.operation = WriteAheadLog::OperationKind::Write; record.state = WriteAheadLog::RecordState::Prepared;
-            record.object_id = intent.object_id; record.parent_object_id = intent.generation;
-            record.logical_offset = intent.offset; record.logical_length = intent.length;
-            record.payload_length = intent.payload_length; record.payload_sha256 = intent.payload_checksum;
-            record.inline_payload = intent.inline_payload; record.path_utf8 = WideToUtf8(intent.path);
-            if (!account(record)) return fail("ProtectedAcceptanceCapacityExceeded");
-        }
-        for (unsigned index = 0; index < 7; ++index) {
-            WriteAheadLog::Record marker;
-            marker.volume_identity = identity; marker.transaction_id = next_transaction_id_; marker.sequence = sequence++;
-            marker.operation = WriteAheadLog::OperationKind::TransactionMarker; marker.state = WriteAheadLog::RecordState::Accepted;
-            marker.flags = kWalFlagAccepted; marker.logical_length = mutations.size(); marker.path_utf8 = WideToUtf8(safety_level_);
-            if (!account(marker)) return fail("ProtectedAcceptanceCapacityExceeded");
-        }
-        return true;
-    } catch (...) { return fail("ProtectedAcceptanceCapacityEvidenceUnavailable"); }
-}
-
-bool TransactionManager::ProtectedMutationCapacityAvailable(const MutationIntent& intent, std::string& error)
-{
-    std::lock_guard append_lock(deferred_wal_append_mutex_);
-    error.clear();
-    const auto fail = [&](const char* reason) { error = reason; return false; };
-    const auto valid_path = [](const std::wstring& p) {
-        return !p.empty() && p.size() <= 65536 && p.find(L'\0') == std::wstring::npos;
-    };
-    if (!ProtectedSpoolOwnerValid() || !next_sequence_ || next_sequence_ > UINT64_MAX - 9 ||
-        !next_transaction_id_ || next_transaction_id_ == UINT64_MAX || !intent.object_id ||
-        !valid_path(intent.path) || intent.secondary_path.size() > 65536 || intent.timestamp_utc ||
-        (intent.unlink_outcome && intent.unlink_outcome->path_utf8.size() > 65536) ||
-        (intent.wal_sequence && intent.wal_sequence != next_sequence_))
-        return fail("ProtectedMutationCapacityAdmissionInvalid");
-    const bool data = intent.kind == MutationKind::Write || intent.kind == MutationKind::CreateFile;
-    const bool inode_metadata = intent.kind == MutationKind::SetInodeMetadata;
-    const bool hard_link = intent.kind == MutationKind::HardLink;
-    const bool attribute = intent.kind == MutationKind::SetExtendedAttribute ||
-        intent.kind == MutationKind::RemoveExtendedAttribute;
-    const bool zero_hash = std::all_of(intent.payload_checksum.begin(), intent.payload_checksum.end(), [](auto b) { return b == 0; });
-    if (inode_metadata) {
-        if ((intent.inline_payload.size() != InodeMetadataPatch::EncodedSize &&
-                intent.inline_payload.size() != InodeMetadataPatch::BsdEncodedSize) ||
-            intent.length != intent.inline_payload.size() || intent.payload_length != intent.inline_payload.size() ||
-            intent.offset || intent.payload_spool_offset || !intent.secondary_path.empty() ||
-            intent.replace_if_exists || intent.unlink_outcome)
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-    } else if (hard_link) {
-        if (!intent.generation || intent.offset || intent.payload_spool_offset || intent.wal_sequence ||
-            intent.replace_if_exists || intent.unlink_outcome || !valid_path(intent.secondary_path) ||
-            intent.inline_payload.empty() || intent.inline_payload.size() > MaxNativeHardLinkProofBytes ||
-            intent.length != intent.inline_payload.size() || intent.payload_length != intent.inline_payload.size())
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-    } else if (attribute) {
-        const bool set = intent.kind == MutationKind::SetExtendedAttribute;
-        if (!intent.generation || intent.offset || intent.length || intent.payload_spool_offset ||
-            intent.wal_sequence || intent.replace_if_exists || intent.unlink_outcome ||
-            intent.payload_length != intent.inline_payload.size() ||
-            intent.inline_payload.size() > WriteAheadLog::MaxExtendedAttributePayloadBytes ||
-            (!set && (intent.payload_length || !zero_hash)))
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-    } else if (data) {
-        const auto limit = intent.kind == MutationKind::CreateFile ? 4096ull : 256ull * 1024;
-        if (intent.length != intent.payload_length || intent.payload_length > limit ||
-            intent.inline_payload.size() > limit || intent.offset > UINT64_MAX - intent.length ||
-            !intent.secondary_path.empty() || intent.replace_if_exists || intent.unlink_outcome ||
-            (!intent.payload_length && (intent.payload_spool_offset || !intent.inline_payload.empty())) ||
-            (intent.payload_length && intent.inline_payload.empty() &&
-                (!intent.generation || intent.wal_sequence != next_sequence_ || zero_hash ||
-                    intent.payload_spool_offset > UINT64_MAX - intent.payload_length - 80)) ||
-            (!intent.inline_payload.empty() && intent.payload_spool_offset))
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-    } else {
-        if (intent.payload_length || intent.payload_spool_offset || !intent.inline_payload.empty() || !zero_hash)
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-        switch (intent.kind) {
-        case MutationKind::CreateDirectory:
-            if (!intent.generation || intent.length || !intent.secondary_path.empty() || intent.replace_if_exists || intent.unlink_outcome)
-                return fail("ProtectedMutationCapacityAdmissionInvalid");
-            break;
-        case MutationKind::SetFileSize:
-            if (intent.offset || !intent.secondary_path.empty() || intent.replace_if_exists || intent.unlink_outcome)
-                return fail("ProtectedMutationCapacityAdmissionInvalid");
-            break;
-        case MutationKind::Rename:
-            if (!valid_path(intent.secondary_path) || !intent.generation || !intent.offset || intent.length || intent.unlink_outcome)
-                return fail("ProtectedMutationCapacityAdmissionInvalid");
-            break;
-        case MutationKind::Delete:
-            if (!intent.secondary_path.empty() || intent.offset || intent.length || intent.replace_if_exists)
-                return fail("ProtectedMutationCapacityAdmissionInvalid");
-            break;
-        default: return fail("ProtectedMutationCapacityAdmissionInvalid");
-        }
-    }
-    try {
-        const auto& protection = *journal_protection_;
-        WriteAheadLog::ProtectedHistoryHead head;
-        std::error_code ec;
-        const auto exists = std::filesystem::exists(journal_path_, ec);
-        if (ec) return fail("ProtectedMutationCapacityEvidenceUnavailable");
-        if (exists) {
-            if (!journal_.CaptureProtectedHistoryHead(head) || head.last_sequence != next_sequence_ - 1)
-                return fail("ProtectedMutationCapacityEvidenceUnavailable");
-        } else {
-            auto read = journal_.ReadAllWithExclusiveWriterLease(protection.read_limits);
-            OriginalHistoryCleanup cleanup{read.records};
-            if (read.status != WriteAheadLog::ReadStatus::Ok || read.recovered_torn_tail ||
-                !read.records.empty() || next_sequence_ != 1)
-                return fail("ProtectedMutationCapacityEvidenceUnavailable");
-        }
-        std::uint64_t bytes = exists ? head.bytes : 512, count = exists ? head.records : 0;
-        const auto capacity = (std::min)({journal_max_bytes_, protection.read_limits.bytes,
-            protection.max_allocation_bytes / 4});
-        const auto account = [&](const WriteAheadLog::Record& record) {
-            auto encoded = WriteAheadLog::EncodeForTest(record);
-            const auto size = encoded.size();
-            if (size) SecureZeroMemory(encoded.data(), size);
-            const auto extra = size + journal::kJournalRecordHeaderBytes + crypto::kGcmTagBytes;
-            if (!size || size > journal::kMaxJournalPlaintextBytes || bytes > capacity || extra > capacity - bytes) return false;
-            bytes += extra; ++count;
-            return count <= protection.read_limits.records &&
-                count <= (protection.max_allocation_bytes - bytes * 4) / (2 * sizeof(WriteAheadLog::Record) + 4);
-        };
-        std::vector<WriteAheadLog::Record> projected(1); OriginalHistoryCleanup cleanup{projected};
-        auto& record = projected.front();
-        record.volume_identity = EffectiveVolumeIdentity(volume_identity_);
-        record.transaction_id = next_transaction_id_; record.sequence = next_sequence_;
-        record.operation = ToWalOperation(intent.kind); record.state = WriteAheadLog::RecordState::Prepared;
-        record.object_id = intent.object_id; record.parent_object_id = intent.generation;
-        record.payload_spool_id = !inode_metadata && !attribute && !hard_link && intent.payload_length ? next_sequence_ : 0;
-        record.payload_offset = intent.payload_spool_offset; record.payload_length = intent.payload_length;
-        record.logical_offset = intent.offset; record.logical_length = inode_metadata || attribute ? 0 : intent.length;
-        record.flags = intent.replace_if_exists ? kWalFlagReplaceIfExists : 0;
-        record.path_utf8 = WideToUtf8(intent.path); record.secondary_path_utf8 = WideToUtf8(intent.secondary_path);
-        record.payload_sha256 = intent.payload_checksum; record.inline_payload = intent.inline_payload;
-        record.unlink_outcome = intent.unlink_outcome;
-        if (record.path_utf8.size() > 65536 || record.secondary_path_utf8.size() > 65536 ||
-            !WriteAheadLog::InlinePayloadIsConsistent(record) || !WriteAheadLog::UnlinkOutcomeIsConsistent(record) ||
-            (hard_link && !WriteAheadLog::NativeHardLinkIsConsistent(record)) ||
-            (inode_metadata && !WriteAheadLog::InodeMetadataMutationIsConsistent(record)) ||
-            (attribute && !WriteAheadLog::ExtendedAttributeMutationIsConsistent(record)))
-            return fail("ProtectedMutationCapacityAdmissionInvalid");
-        if (!account(record)) return fail("ProtectedMutationCapacityExceeded");
-        cleanup.Clear(); projected.resize(1);
-        auto& marker = projected.front();
-        marker.volume_identity = EffectiveVolumeIdentity(volume_identity_); marker.transaction_id = next_transaction_id_;
-        marker.operation = WriteAheadLog::OperationKind::TransactionMarker; marker.state = WriteAheadLog::RecordState::Accepted;
-        marker.flags = kWalFlagAccepted; marker.logical_length = 1; marker.path_utf8 = WideToUtf8(safety_level_);
-        for (unsigned n = 0; n < 7; ++n) {
-            marker.sequence = next_sequence_ + n + 1;
-            if (!account(marker)) return fail("ProtectedMutationCapacityExceeded");
-        }
-        return ProtectedSpoolOwnerValid() || fail("ProtectedMutationCapacityEvidenceUnavailable");
-    } catch (...) { return fail("ProtectedMutationCapacityEvidenceUnavailable"); }
-}
-
 void TransactionManager::SetVolumeIdentity(std::wstring volume_identity)
 {
-    if (journal_protection_)
-    {
-        if (volume_identity != volume_identity_)
-        {
-            recovery_state_valid_ = false;
-            InvalidateFinalizationCoverage(true);
-        }
-        return;
-    }
     volume_identity_ = std::move(volume_identity);
     {
         std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
@@ -1564,43 +849,6 @@ void TransactionManager::SetVolumeIdentity(std::wstring volume_identity)
     {
         (void)SeedIdsFromExistingJournal(true);
     }
-}
-
-bool TransactionManager::OpenProtectedJournal(std::wstring path, std::wstring identity,
-    WriteAheadLog::ProtectedPersistence protection, std::string& error)
-{
-    return OpenProtectedJournalImpl(std::move(path), std::move(identity), std::move(protection), false, error);
-}
-
-bool TransactionManager::OpenProtectedStartupJournal(std::wstring path, std::wstring identity,
-    WriteAheadLog::ProtectedPersistence protection, std::string& error)
-{
-    return OpenProtectedJournalImpl(std::move(path), std::move(identity), std::move(protection), true, error);
-}
-
-bool TransactionManager::OpenProtectedJournalImpl(std::wstring path, std::wstring identity,
-    WriteAheadLog::ProtectedPersistence protection, bool preserve_evidence, std::string& error)
-{
-    error.clear();
-    if (state_ != State::Idle || journal_protection_ || !journal_path_.empty() ||
-        !volume_identity_.empty() || current_transaction_id_ || next_transaction_id_ != 1 ||
-        next_sequence_ != 1 || !recovery_state_valid_ ||
-        path.empty() || identity.empty() || !std::filesystem::path(path).is_absolute())
-    {
-        error = "ProtectedJournalFreshOwnerRequired";
-        return false;
-    }
-    journal_protection_ = std::move(protection);
-    journal_path_ = std::move(path);
-    volume_identity_ = std::move(identity);
-    preserve_startup_evidence_ = preserve_evidence;
-    ConfigureJournal();
-    if (!SeedIdsFromExistingJournal(true))
-    {
-        error = "ProtectedJournalEvidenceInvalid";
-        return false;
-    }
-    return true;
 }
 
 bool TransactionManager::EnrollCanonicalJournalIdentity(std::wstring canonical_identity)
@@ -1638,15 +886,6 @@ bool TransactionManager::AcquireJournalOwnership(std::string& error)
 
 void TransactionManager::SetJournalMaxBytesForTest(std::uint64_t max_bytes)
 {
-    if (journal_protection_)
-    {
-        if (max_bytes != journal_max_bytes_)
-        {
-            recovery_state_valid_ = false;
-            InvalidateFinalizationCoverage(true);
-        }
-        return;
-    }
     journal_max_bytes_ = max_bytes;
 }
 
@@ -1762,6 +1001,19 @@ bool TransactionManager::HasUnappliedAcceptedWork() const noexcept
     return watermarks_.accepted_sequence > watermarks_.apfs_durable_sequence;
 }
 
+std::uint64_t TransactionManager::UnsavedJournalBytes()
+{
+    auto bytes = journal_.KnownBytes();
+    if (!bytes)
+    {
+        std::error_code error;
+        bytes = std::filesystem::file_size(journal_path_, error);
+        if (error) return 0;
+    }
+    if (!HasUnappliedAcceptedWork()) journal_saved_bytes_ = *bytes;
+    return *bytes > journal_saved_bytes_ ? *bytes - journal_saved_bytes_ : 0;
+}
+
 bool TransactionManager::RecoveryStateValid() const noexcept
 {
     return recovery_state_valid_;
@@ -1779,24 +1031,6 @@ bool TransactionManager::CanClearRecoveryState() const
     }
     return watermarks_.accepted_sequence <= watermarks_.apfs_durable_sequence &&
            watermarks_.apfs_durable_sequence <= watermarks_.cleanup_sequence;
-}
-
-std::uint64_t TransactionManager::ValidatedCleanJournalGeneration() const
-{
-    if (journal_path_.empty() || !recovery_state_valid_ || state_ != State::Idle ||
-        !pending_mutations_.empty() || !accepted_boundaries_.empty() ||
-        watermarks_.accepted_sequence != watermarks_.apfs_durable_sequence ||
-        watermarks_.apfs_durable_sequence != watermarks_.cleanup_sequence ||
-        last_committed_sequence_ > watermarks_.cleanup_sequence ||
-        highest_checkpointed_marker_sequence_ > watermarks_.cleanup_sequence ||
-        finalization_coverage_trust_ != FinalizationCoverageTrust::Trusted ||
-        journal_state_writer_generation_ == 0 ||
-        finalization_coverage_writer_generation_ != journal_state_writer_generation_)
-    {
-        return 0;
-    }
-    const auto generation = journal_.ValidatedAppendLeaseGeneration();
-    return generation == journal_state_writer_generation_ ? generation : 0;
 }
 
 bool TransactionManager::LoadUnappliedAcceptedTransactions(
@@ -1832,16 +1066,16 @@ bool TransactionManager::LoadRequiredCheckpointXidsSinceCleanup(
         watermarks_.apfs_durable_sequence <= watermarks_.accepted_sequence &&
         highest_checkpointed_marker_sequence_ <= watermarks_.cleanup_sequence &&
         finalization_coverage_trust_ == FinalizationCoverageTrust::Trusted &&
-        accepted_checkpoint_pins_.size() == accepted_boundaries_.size())
+        cached_checkpoint_pin_boundaries_ == accepted_boundaries_.size())
     {
-        const auto generation = journal_.ValidatedAppendLeaseGeneration();
+        const auto generation = journal_.HeldAppendLeaseGeneration();
         if (generation != 0 && generation == journal_state_writer_generation_ &&
             generation == finalization_coverage_writer_generation_ &&
             generation == checkpoint_pin_census_writer_generation_)
         {
             checkpoint_xids.reserve(cached_checkpoint_pin_entries_);
-            for (const auto& [sequence, pins] : accepted_checkpoint_pins_)
-                checkpoint_xids.insert(checkpoint_xids.end(), pins.begin(), pins.end());
+            for (const auto& run : accepted_checkpoint_pins_)
+                checkpoint_xids.insert(checkpoint_xids.end(), run.pins.begin(), run.pins.end());
             std::sort(checkpoint_xids.begin(), checkpoint_xids.end());
             checkpoint_xids.erase(std::unique(checkpoint_xids.begin(), checkpoint_xids.end()), checkpoint_xids.end());
             return true;
@@ -1942,9 +1176,7 @@ bool TransactionManager::LoadAcceptedTransactionsAfter(
         return fail("Active transaction lost exclusive WAL ownership");
     }
 
-    const auto existing = preserve_startup_evidence_
-        ? journal_.ReadStartupEvidence(limits, 256ull << 20)
-        : journal_.ReadAllWithExclusiveWriterLease(limits);
+    const auto existing = journal_.ReadAllWithExclusiveWriterLease(limits);
     if (existing.status == WriteAheadLog::ReadStatus::ResourceLimit)
         return fail("WAL read resource budget exceeded");
     if (existing.status != WriteAheadLog::ReadStatus::Ok)
@@ -2069,9 +1301,6 @@ bool TransactionManager::CollectAcceptedTransactions(const std::vector<WriteAhea
     return true;
 }
 
-#include "TransactionManagerRetainedHistory.inc"
-#include "TransactionManagerFusionContinuation.inc"
-
 bool TransactionManager::InspectAcceptedTransactionsReadOnly(const std::filesystem::path& path,
     const std::string& identity, std::vector<AcceptedTransaction>& transactions,
     DurabilityWatermarks& watermarks, std::string& error)
@@ -2115,12 +1344,6 @@ std::uint64_t TransactionManager::DeferredWalGroupFlushCount() const noexcept
     return deferred_wal_group_flush_count_;
 }
 
-std::uint64_t TransactionManager::DeferredWalGroupFlushMicroseconds() const noexcept
-{
-    std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
-    return deferred_wal_group_flush_microseconds_;
-}
-
 std::uint64_t TransactionManager::JournalAppendHandleOpenCount() const
 {
     return journal_.SnapshotCounters().append_handle_open_count;
@@ -2148,7 +1371,7 @@ std::uint64_t TransactionManager::FinalizationCoverageWalScanMicroseconds() cons
 
 bool TransactionManager::FlushPreparedRecords()
 {
-    if(std::any_of(pending_mutations_.begin(),pending_mutations_.end(),[](const auto& m){return m.kind==MutationKind::CloneFile || m.kind==MutationKind::HardLink || m.kind==MutationKind::NativeSparse || m.kind==MutationKind::CloneRange || m.kind==MutationKind::RenameVolume || m.kind==MutationKind::SetVolumeQuotaReserve || m.kind==MutationKind::CreateSnapshot || m.kind==MutationKind::DeleteSnapshot || m.kind==MutationKind::RepairVolumeFileCount;}))return false;
+    if(std::any_of(pending_mutations_.begin(),pending_mutations_.end(),[](const auto& m){return m.kind==MutationKind::RenameVolume || m.kind==MutationKind::SetVolumeQuotaReserve || m.kind==MutationKind::CreateSnapshot || m.kind==MutationKind::DeleteSnapshot;}))return false;
     if (!recovery_state_valid_)
     {
         return false;
@@ -2226,6 +1449,7 @@ bool TransactionManager::FlushPreparedRecords()
             return false;
         }
         compacted_for_retry = true;
+        journal_saved_bytes_ = 0;
         const auto retry_generation = journal_.ExclusiveWriterLeaseGeneration();
         if (retry_generation == 0)
         {
@@ -2281,6 +1505,25 @@ bool TransactionManager::FlushPreparedRecords()
     return true;
 }
 
+bool TransactionManager::NotePublication(std::uint64_t checkpoint_xid,
+    const std::array<std::uint8_t, WriteAheadLog::PayloadHashSize>& superblock_sha256)
+{
+    const auto covered = watermarks_.accepted_sequence;
+    if (!recovery_state_valid_ || state_ != State::Idle || checkpoint_xid == 0 || journal_path_.empty() ||
+        !HasUnappliedAcceptedWork() || !IsAcceptedBoundary(covered) || !JournalStateMatchesWriterLease() ||
+        !FlushDeferredAcceptanceDurabilityNow(covered)) return false;
+    WriteAheadLog::Record record{};
+    record.volume_identity = EffectiveVolumeIdentity(volume_identity_);
+    record.operation = WriteAheadLog::OperationKind::DurabilityWatermark;
+    record.state = WriteAheadLog::RecordState::PublishArmed;
+    record.logical_offset = covered;
+    record.object_id = checkpoint_xid;
+    record.payload_sha256 = superblock_sha256;
+    if (!AppendWalRecordWithCleanup(record, true, watermarks_.cleanup_sequence + 1)) return false;
+    publication_notes_.push_back({covered, checkpoint_xid, superblock_sha256});
+    return true;
+}
+
 bool TransactionManager::MarkApfsDurableThrough(std::uint64_t accepted_sequence)
 {
     if (!recovery_state_valid_ || state_ != State::Idle)
@@ -2320,6 +1563,7 @@ bool TransactionManager::MarkApfsDurableThrough(std::uint64_t accepted_sequence)
     }
     watermarks_.apfs_durable_sequence = accepted_sequence;
     last_committed_sequence_ = accepted_sequence;
+    std::erase_if(publication_notes_, [&](const auto& note) { return note.accepted_sequence <= accepted_sequence; });
     for (auto it = accepted_boundaries_requiring_payload_spool_flush_.begin();
          it != accepted_boundaries_requiring_payload_spool_flush_.end();)
     {
@@ -2397,7 +1641,8 @@ void TransactionManager::NotifyStage(const std::string& stage)
 bool TransactionManager::PersistTransactionBatchLocked(
     const wchar_t* outcome,
     bool durable_flush,
-    std::uint64_t preimage_checkpoint_xid)
+    std::uint64_t preimage_checkpoint_xid,
+    bool hold)
 {
     if (next_sequence_ == 0 ||
         next_sequence_ == (std::numeric_limits<std::uint64_t>::max)())
@@ -2405,37 +1650,6 @@ bool TransactionManager::PersistTransactionBatchLocked(
         return false;
     }
 
-    for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::CloneFile && outcome && wcscmp(outcome,L"aborted")!=0) {
-        NativeCloneProof p;
-        // Proof payload lives in the buffered record until the acceptance flush.
-        const auto it=std::find_if(buffered_prepared_records_.begin(),buffered_prepared_records_.end(),[](const auto& r){return r.operation==WriteAheadLog::OperationKind::CloneFile;});
-        if(journal_path_.empty() || pending_mutations_.size()!=1 || it==buffered_prepared_records_.end() ||
-            !DecodeNativeClone(it->inline_payload,p) || p.checkpoint!=preimage_checkpoint_xid) return false;
-    }
-    for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::HardLink && outcome && wcscmp(outcome, L"aborted") != 0) {
-        NativeHardLinkProof proof;
-        const auto it = std::find_if(buffered_prepared_records_.begin(), buffered_prepared_records_.end(),
-            [](const auto& record) { return record.operation == WriteAheadLog::OperationKind::HardLink; });
-        if (journal_path_.empty() || pending_mutations_.size() != 1 || it == buffered_prepared_records_.end() ||
-            !WriteAheadLog::NativeHardLinkIsConsistent(*it) || !DecodeNativeHardLink(it->inline_payload, proof) ||
-            proof.checkpoint != preimage_checkpoint_xid) return false;
-    }
-    for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::CloneRange && outcome && wcscmp(outcome, L"aborted") != 0) {
-        NativeCloneRangeProof proof;
-        const auto it = std::find_if(buffered_prepared_records_.begin(), buffered_prepared_records_.end(),
-            [](const auto& record) { return record.operation == WriteAheadLog::OperationKind::CloneRange; });
-        if (journal_path_.empty() || pending_mutations_.size() != 1 || it == buffered_prepared_records_.end() ||
-            !WriteAheadLog::NativeCloneRangeIsConsistent(*it) || !DecodeNativeCloneRange(it->inline_payload, proof) ||
-            proof.checkpoint != preimage_checkpoint_xid) return false;
-    }
-    for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::NativeSparse && outcome && wcscmp(outcome, L"aborted") != 0) {
-        std::uint64_t checkpoint=0;
-        const auto it = std::find_if(buffered_prepared_records_.begin(), buffered_prepared_records_.end(),
-            [](const auto& record) { return record.operation == WriteAheadLog::OperationKind::NativeSparse; });
-        if (journal_path_.empty() || pending_mutations_.size() != 1 || it == buffered_prepared_records_.end() ||
-            !WriteAheadLog::NativeSparseIsConsistent(*it) || !DecodeNativeSparseOriginalCheckpoint(it->inline_payload, checkpoint) ||
-            checkpoint != preimage_checkpoint_xid) return false;
-    }
     for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::SetVolumeQuotaReserve && outcome && wcscmp(outcome, L"aborted") != 0) {
         NativeVolumeQuotaReserve rename;
         const auto it = std::find_if(buffered_prepared_records_.begin(), buffered_prepared_records_.end(),
@@ -2449,13 +1663,6 @@ bool TransactionManager::PersistTransactionBatchLocked(
             [](const auto& r){return r.operation == WriteAheadLog::OperationKind::CreateSnapshot || r.operation == WriteAheadLog::OperationKind::DeleteSnapshot;});
         if (journal_path_.empty() || pending_mutations_.size()!=1 || it==buffered_prepared_records_.end() ||
             !DecodeNativeSnapshotIntent(it->inline_payload,intent) || intent.scope.checkpoint_xid != preimage_checkpoint_xid) return false;
-    }
-    for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::RepairVolumeFileCount && outcome && wcscmp(outcome, L"aborted") != 0) {
-        NativeCountRepair repair;
-        const auto it = std::find_if(buffered_prepared_records_.begin(), buffered_prepared_records_.end(),
-            [](const auto& r) { return r.operation == WriteAheadLog::OperationKind::RepairVolumeFileCount; });
-        if (journal_path_.empty() || pending_mutations_.size() != 1 || it == buffered_prepared_records_.end() ||
-            !DecodeNativeCountRepair(it->inline_payload, repair) || repair.checkpoint != preimage_checkpoint_xid) return false;
     }
     for (const auto& mutation : pending_mutations_) if (mutation.kind == MutationKind::RenameVolume && outcome && wcscmp(outcome, L"aborted") != 0) {
         NativeVolumeRename rename;
@@ -2541,7 +1748,8 @@ bool TransactionManager::PersistTransactionBatchLocked(
     const auto append_result = journal_.AppendBatchWithResult(
         records,
         durable_flush,
-        coverage_generation_before_append);
+        coverage_generation_before_append,
+        hold);
     if (append_result == WriteAheadLog::AppendResult::BytesMayHavePersisted)
     {
         journal_append_ambiguous_ = true;
@@ -2565,6 +1773,7 @@ bool TransactionManager::PersistTransactionBatchLocked(
             return false;
         }
         compacted_for_retry = true;
+        journal_saved_bytes_ = 0;
         const auto retry_generation = journal_.ExclusiveWriterLeaseGeneration();
         if (retry_generation == 0)
         {
@@ -2577,7 +1786,8 @@ bool TransactionManager::PersistTransactionBatchLocked(
         const auto retry_result = journal_.AppendBatchWithResult(
             records,
             durable_flush,
-            retry_generation);
+            retry_generation,
+            hold);
         if (retry_result == WriteAheadLog::AppendResult::BytesMayHavePersisted)
         {
             journal_append_ambiguous_ = true;
@@ -2737,6 +1947,7 @@ bool TransactionManager::AppendWalRecordWithCleanup(
             return false;
         }
         compacted_for_retry = true;
+        journal_saved_bytes_ = 0;
         const auto retry_generation = journal_.ExclusiveWriterLeaseGeneration();
         if (retry_generation == 0)
         {
@@ -2809,7 +2020,6 @@ void TransactionManager::ConfigureJournal()
         std::filesystem::path(journal_path_),
         EffectiveVolumeIdentity(volume_identity_),
         journal_max_bytes_,
-        journal_protection_,
     });
 }
 
@@ -2835,6 +2045,13 @@ WriteAheadLog::Record TransactionManager::BuildTransactionMarkerLocked(
     marker.object_id = (accepted || committed) ? preimage_checkpoint_xid : 0;
     marker.logical_length = static_cast<std::uint64_t>(pending_mutations_.size());
     marker.path_utf8 = WideToUtf8(safety_level_);
+    if (accepted)
+    {
+        // One more than the last sequence known to be on the disk; 0 is what older versions wrote.
+        std::lock_guard<std::mutex> lock(deferred_wal_state_mutex_);
+        marker.logical_offset = 1 + (std::max)({deferred_wal_durable_sequence_,
+            watermarks_.apfs_durable_sequence, watermarks_.cleanup_sequence});
+    }
     return marker;
 }
 
@@ -2873,10 +2090,9 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
     const bool extended_attribute_mutation =
         mutation.kind == MutationKind::SetExtendedAttribute ||
         mutation.kind == MutationKind::RemoveExtendedAttribute;
-    const bool hard_link_mutation = mutation.kind == MutationKind::HardLink || mutation.kind == MutationKind::NativeSparse || mutation.kind == MutationKind::CloneRange;
     const bool inode_metadata_mutation = mutation.kind == MutationKind::SetInodeMetadata ||
-        mutation.kind == MutationKind::RewriteCompressedContent || mutation.kind == MutationKind::CloneFile ||
-        mutation.kind == MutationKind::RenameVolume || mutation.kind == MutationKind::SetVolumeQuotaReserve || mutation.kind == MutationKind::CreateSnapshot || mutation.kind == MutationKind::DeleteSnapshot || mutation.kind == MutationKind::RepairVolumeFileCount;
+        mutation.kind == MutationKind::RewriteCompressedContent ||
+        mutation.kind == MutationKind::RenameVolume || mutation.kind == MutationKind::SetVolumeQuotaReserve || mutation.kind == MutationKind::CreateSnapshot || mutation.kind == MutationKind::DeleteSnapshot;
     const bool allocation_size_mutation = mutation.kind == MutationKind::SetAllocationSize;
     const bool directory_restore_mutation = mutation.kind == MutationKind::RestoreDirectoryFromSymbolicLink;
     if (directory_restore_mutation && !mutation.secondary_path.empty())
@@ -2889,14 +2105,11 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
     }
     if (inode_metadata_mutation &&
         (mutation.length != mutation.inline_payload.size() || mutation.timestamp_utc != 0 ||
-            (mutation.kind != MutationKind::CloneFile && !mutation.secondary_path.empty())))
+            !mutation.secondary_path.empty()))
     {
         return false;
     }
-    if (hard_link_mutation && (mutation.length != mutation.inline_payload.size() ||
-        mutation.payload_length != mutation.inline_payload.size() || mutation.timestamp_utc || mutation.offset ||
-        mutation.payload_spool_offset || mutation.replace_if_exists || mutation.unlink_outcome)) return false;
-    if (extended_attribute_mutation || inode_metadata_mutation || hard_link_mutation || allocation_size_mutation || directory_restore_mutation)
+    if (extended_attribute_mutation || inode_metadata_mutation || allocation_size_mutation || directory_restore_mutation)
     {
         WriteAheadLog::Record validation_record{};
         validation_record.volume_identity = EffectiveVolumeIdentity(volume_identity_);
@@ -2913,7 +2126,10 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
         validation_record.path_utf8 = WideToUtf8(mutation.path);
         validation_record.secondary_path_utf8 = WideToUtf8(mutation.secondary_path);
         validation_record.unlink_outcome = mutation.unlink_outcome;
-        if (!WriteAheadLog::NativeCloneRangeIsConsistent(validation_record) || !WriteAheadLog::NativeSparseIsConsistent(validation_record) || !WriteAheadLog::NativeHardLinkIsConsistent(validation_record) || !WriteAheadLog::SnapshotIntentIsConsistent(validation_record) || !WriteAheadLog::CountRepairIsConsistent(validation_record) || !WriteAheadLog::VolumeQuotaReserveIsConsistent(validation_record) || !WriteAheadLog::VolumeRenameIsConsistent(validation_record) || !WriteAheadLog::NativeCloneIsConsistent(validation_record) || !WriteAheadLog::CompressionRewriteIsConsistent(validation_record) ||
+        if (!WriteAheadLog::SnapshotIntentIsConsistent(validation_record) ||
+            !WriteAheadLog::VolumeQuotaReserveIsConsistent(validation_record) ||
+            !WriteAheadLog::VolumeRenameIsConsistent(validation_record) ||
+            !WriteAheadLog::CompressionRewriteIsConsistent(validation_record) ||
             !WriteAheadLog::ExtendedAttributeMutationIsConsistent(validation_record) ||
             !WriteAheadLog::AllocationSizeMutationIsConsistent(validation_record) ||
             !WriteAheadLog::DirectoryRestoreMutationIsConsistent(validation_record) ||
@@ -2955,7 +2171,7 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
     record.state = WriteAheadLog::RecordState::Prepared;
     record.object_id = mutation.object_id;
     record.parent_object_id = mutation.generation;
-    record.payload_spool_id = extended_attribute_mutation || inode_metadata_mutation || hard_link_mutation || mutation.payload_length == 0
+    record.payload_spool_id = extended_attribute_mutation || inode_metadata_mutation || mutation.payload_length == 0
         ? 0
         : mutation.wal_sequence;
     record.payload_offset = mutation.payload_spool_offset;
@@ -2970,7 +2186,7 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
     record.payload_sha256 = mutation.payload_checksum;
     record.inline_payload = std::move(mutation.inline_payload);
     record.unlink_outcome = std::move(mutation.unlink_outcome);
-    if (!WriteAheadLog::NativeCloneRangeIsConsistent(record) || !WriteAheadLog::NativeSparseIsConsistent(record) || !WriteAheadLog::NativeHardLinkIsConsistent(record) || !WriteAheadLog::SnapshotIntentIsConsistent(record) || !WriteAheadLog::CountRepairIsConsistent(record) || !WriteAheadLog::VolumeQuotaReserveIsConsistent(record) || !WriteAheadLog::VolumeRenameIsConsistent(record) || !WriteAheadLog::NativeCloneIsConsistent(record) || !WriteAheadLog::CompressionRewriteIsConsistent(record) ||
+    if (!WriteAheadLog::SnapshotIntentIsConsistent(record) || !WriteAheadLog::VolumeQuotaReserveIsConsistent(record) || !WriteAheadLog::VolumeRenameIsConsistent(record) || !WriteAheadLog::CompressionRewriteIsConsistent(record) ||
         !WriteAheadLog::ExtendedAttributeMutationIsConsistent(record) ||
         !WriteAheadLog::AllocationSizeMutationIsConsistent(record) ||
         !WriteAheadLog::DirectoryRestoreMutationIsConsistent(record) ||
@@ -2999,20 +2215,10 @@ bool TransactionManager::AppendPreparedMutationLocked(MutationIntent& mutation)
                 WriteAheadLog::InlinePayloadIsConsistent(buffered_record)
             : (buffered_record.operation == WriteAheadLog::OperationKind::CreateSnapshot || buffered_record.operation == WriteAheadLog::OperationKind::DeleteSnapshot)
                 ? WriteAheadLog::SnapshotIntentIsConsistent(buffered_record)
-            : buffered_record.operation == WriteAheadLog::OperationKind::RepairVolumeFileCount
-                ? WriteAheadLog::CountRepairIsConsistent(buffered_record)
             : buffered_record.operation == WriteAheadLog::OperationKind::SetVolumeQuotaReserve
                 ? WriteAheadLog::VolumeQuotaReserveIsConsistent(buffered_record)
             : buffered_record.operation == WriteAheadLog::OperationKind::RenameVolume
                 ? WriteAheadLog::VolumeRenameIsConsistent(buffered_record)
-            : buffered_record.operation == WriteAheadLog::OperationKind::CloneFile
-                ? WriteAheadLog::NativeCloneIsConsistent(buffered_record)
-            : buffered_record.operation == WriteAheadLog::OperationKind::HardLink
-                ? WriteAheadLog::NativeHardLinkIsConsistent(buffered_record)
-            : buffered_record.operation == WriteAheadLog::OperationKind::NativeSparse
-                ? WriteAheadLog::NativeSparseIsConsistent(buffered_record)
-            : buffered_record.operation == WriteAheadLog::OperationKind::CloneRange
-                ? WriteAheadLog::NativeCloneRangeIsConsistent(buffered_record)
             : buffered_record.operation == WriteAheadLog::OperationKind::RewriteCompressedContent
                 ? WriteAheadLog::CompressionRewriteIsConsistent(buffered_record)
             : buffered_record.operation == WriteAheadLog::OperationKind::SetInodeMetadata
@@ -3048,9 +2254,7 @@ bool TransactionManager::SeedIdsFromExistingJournal(bool acquire_writer_lease)
         return true;
     }
 
-    const auto existing = preserve_startup_evidence_
-        ? journal_.ReadStartupEvidence({64ull << 20, 1000000}, 256ull << 20)
-        : acquire_writer_lease ? journal_.ReadAllWithExclusiveWriterLease() : journal_.ReadAll();
+    const auto existing = acquire_writer_lease ? journal_.ReadAllWithExclusiveWriterLease() : journal_.ReadAll();
     if (existing.status != WriteAheadLog::ReadStatus::Ok ||
         !ValidateWalSemantics(existing.records))
     {
@@ -3081,35 +2285,16 @@ bool TransactionManager::SeedIdsFromJournalRecords(
         return false;
     }
 
-    if (continuation_seed_)
-    {
-        const auto& seed = *continuation_seed_;
-        if (!journal_protection_ || !seed.last_sequence || seed.last_sequence == UINT64_MAX ||
-            !seed.next_transaction_id || seed.next_transaction_id == UINT64_MAX ||
-            !seed.watermarks.accepted_sequence || seed.watermarks.accepted_sequence > seed.last_sequence ||
-            seed.watermarks.accepted_sequence != seed.watermarks.apfs_durable_sequence ||
-            seed.watermarks.accepted_sequence != seed.watermarks.cleanup_sequence ||
-            std::any_of(records.begin(), records.end(), [&](const auto& record) {
-                return record.sequence <= seed.last_sequence ||
-                    (record.transaction_id && record.transaction_id < seed.next_transaction_id) ||
-                    record.operation == WriteAheadLog::OperationKind::CompactionIndex;
-            }))
-        {
-            recovery_state_valid_ = false; journal_state_writer_generation_ = 0;
-            InvalidateFinalizationCoverage(true); return false;
-        }
-    }
-
     std::unordered_set<std::uint64_t> recovered_boundaries;
     std::unordered_map<std::uint64_t, std::uint64_t> recovered_transaction_sequences;
     std::unordered_map<std::uint64_t, bool> transaction_requires_spool_flush;
     std::vector<std::pair<std::uint64_t, bool>> accepted_recovery_requirements;
-    std::uint64_t max_transaction_id = continuation_seed_ ? continuation_seed_->next_transaction_id - 1 : 0;
-    std::uint64_t max_sequence = continuation_seed_ ? continuation_seed_->last_sequence : 0;
+    std::uint64_t max_transaction_id = 0;
+    std::uint64_t max_sequence = 0;
     std::uint64_t highest_checkpointed_marker = 0;
-    DurabilityWatermarks recovered_watermarks = continuation_seed_ ? continuation_seed_->watermarks : DurabilityWatermarks{};
-    if (continuation_seed_) recovered_boundaries.insert(recovered_watermarks.cleanup_sequence);
+    DurabilityWatermarks recovered_watermarks{};
     bool recovered_state_valid = true;
+    std::vector<PublicationNote> recovered_notes;
 
     for (const auto& record : records)
     {
@@ -3193,6 +2378,12 @@ bool TransactionManager::SeedIdsFromJournalRecords(
                 recovered_watermarks.cleanup_sequence,
                 target_sequence);
         }
+        else if (record.state == WriteAheadLog::RecordState::PublishArmed)
+        {
+            if (record.object_id == 0 || target_sequence > recovered_watermarks.accepted_sequence ||
+                !recovered_boundaries.contains(target_sequence)) recovered_state_valid = false;
+            recovered_notes.push_back({target_sequence, record.object_id, record.payload_sha256});
+        }
     }
 
     if (!transaction_requires_spool_flush.empty() ||
@@ -3215,6 +2406,8 @@ bool TransactionManager::SeedIdsFromJournalRecords(
         }
     }
     watermarks_ = recovered_watermarks;
+    std::erase_if(recovered_notes, [&](const auto& note) { return note.accepted_sequence <= watermarks_.apfs_durable_sequence; });
+    publication_notes_ = std::move(recovered_notes);
     last_committed_sequence_ = recovered_watermarks.apfs_durable_sequence;
     highest_checkpointed_marker_sequence_ = highest_checkpointed_marker;
     recovery_state_valid_ = recovered_state_valid && !journal_append_ambiguous_;
@@ -3288,14 +2481,18 @@ void TransactionManager::InvalidateFinalizationCoverage(bool poison) noexcept
 void TransactionManager::PruneAcceptedBoundariesThrough(
     std::uint64_t cleanup_sequence) noexcept
 {
-    for (auto it = accepted_checkpoint_pins_.begin(); it != accepted_checkpoint_pins_.end();)
+    while (!accepted_checkpoint_pins_.empty())
     {
-        if (it->first <= cleanup_sequence)
+        auto& run = accepted_checkpoint_pins_.front();
+        const auto kept = std::upper_bound(run.sequences.begin(), run.sequences.end(), cleanup_sequence);
+        cached_checkpoint_pin_boundaries_ -= static_cast<std::size_t>(kept - run.sequences.begin());
+        if (kept != run.sequences.end())
         {
-            cached_checkpoint_pin_entries_ -= it->second.size();
-            it = accepted_checkpoint_pins_.erase(it);
+            run.sequences.erase(run.sequences.begin(), kept);
+            break;
         }
-        else ++it;
+        cached_checkpoint_pin_entries_ -= run.pins.size();
+        accepted_checkpoint_pins_.pop_front();
     }
     for (auto it = accepted_boundaries_.begin(); it != accepted_boundaries_.end();)
     {
@@ -3313,6 +2510,7 @@ void TransactionManager::PruneAcceptedBoundariesThrough(
 void TransactionManager::InvalidateCheckpointPinCensus() noexcept
 {
     accepted_checkpoint_pins_.clear();
+    cached_checkpoint_pin_boundaries_ = 0;
     cached_checkpoint_pin_entries_ = 0;
     checkpoint_pin_census_writer_generation_ = 0;
     checkpoint_pin_census_trusted_ = false;
@@ -3336,15 +2534,24 @@ void TransactionManager::CacheAcceptedCheckpointPins(std::uint64_t sequence, std
     std::sort(pins.begin(), pins.end());
     pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
     if (pins.empty() || pins.front() == 0 || sequence <= watermarks_.cleanup_sequence ||
-        accepted_checkpoint_pins_.size() >= MaxCachedCheckpointPinBoundaries() ||
-        pins.size() > MaxCachedCheckpointPinEntries() - cached_checkpoint_pin_entries_ ||
-        accepted_checkpoint_pins_.contains(sequence))
+        (!accepted_checkpoint_pins_.empty() && sequence <= accepted_checkpoint_pins_.back().sequences.back()))
     {
         InvalidateCheckpointPinCensus();
         return;
     }
-    cached_checkpoint_pin_entries_ += pins.size();
-    accepted_checkpoint_pins_.emplace(sequence, std::move(pins));
+    if (accepted_checkpoint_pins_.empty() || accepted_checkpoint_pins_.back().pins != pins)
+    {
+        if (accepted_checkpoint_pins_.size() >= MaxCachedCheckpointPinRuns() ||
+            pins.size() > MaxCachedCheckpointPinEntries() - cached_checkpoint_pin_entries_)
+        {
+            InvalidateCheckpointPinCensus();
+            return;
+        }
+        cached_checkpoint_pin_entries_ += pins.size();
+        accepted_checkpoint_pins_.push_back({{}, std::move(pins)});
+    }
+    accepted_checkpoint_pins_.back().sequences.push_back(sequence);
+    ++cached_checkpoint_pin_boundaries_;
 }
 
 void TransactionManager::SeedCheckpointPinCensus(
@@ -3389,7 +2596,7 @@ void TransactionManager::SeedCheckpointPinCensus(
             prepared_count = 0;
         }
     }
-    if (accepted_checkpoint_pins_.size() != accepted_boundaries_.size()) InvalidateCheckpointPinCensus();
+    if (cached_checkpoint_pin_boundaries_ != accepted_boundaries_.size()) InvalidateCheckpointPinCensus();
 }
 
 std::string TransactionManager::WideToUtf8(const std::wstring& value)
@@ -3433,4 +2640,3 @@ std::string TransactionManager::WideToUtf8(const std::wstring& value)
 
 } // namespace apfsaccess::rw
 
-#include "TransactionManagerBackup.inc"

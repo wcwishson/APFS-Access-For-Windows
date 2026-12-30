@@ -1,5 +1,5 @@
 #include "AppleVolumeTransaction.h"
-#include "AppleCapacityPreviewInternal.h"
+#include "../src/AppleCapacityPreviewInternal.h"
 #include "ApfsExtendedRecordCodec.h"
 #include "ApfsSharedSpace.h"
 #include "TestFixtureBuilder.h"
@@ -777,11 +777,7 @@ void CapacityPartialCowAndPublishGuard()
     Check(ExecuteAppleCheckpointPublication(target,full.commit.publication,error),"actual full bytes publish: "+error);
     Check(target.image[220*kBlockSize]==std::byte{0x42}&&target.image[222*kBlockSize]==std::byte{0x42}&&
         target.image[full.payload_blocks[0]*kBlockSize]==std::byte{0xA7},"actual partial COW payload and retained bytes");
-    auto unsupported=request;unsupported.clones.push_back({100,200});
-    std::vector<std::uint64_t> sizes;for(auto& data:unsupported.data_writes){sizes.push_back(data.bytes.size());data.bytes.clear();}
-    AppleVolumeCapacityPreview result;Check(PreviewApplePlainCompactCapacity(source,f.checkpoint,unsupported,sizes,result,error)==AppleCapacityPreviewResult::Unsupported,
-        "clone profile retains full path");
-    Check(PreviewApplePlainCompactCapacity(source,f.checkpoint,request,{},result,error)==AppleCapacityPreviewResult::Refused,
+    AppleVolumeCapacityPreview result;Check(PreviewApplePlainCompactCapacity(source,f.checkpoint,request,{},result,error)==AppleCapacityPreviewResult::Refused,
         "byte-bearing/mismatched geometry is not a preview");
 }
 

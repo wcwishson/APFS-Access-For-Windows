@@ -26,13 +26,11 @@ NTSTATUS NativeXattrValue(MountContext* c, OpenContext* o, std::uint64_t offset,
         return STATUS_SUCCESS;
     }
     if (NativeXattrVisibilityUnresolved(c)) return STATUS_IO_DEVICE_ERROR;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c->metadata_store)
     {
         std::lock_guard<std::mutex> metadata(c->metadata_mutex);
         if (c->metadata_store->IsRecoveryRequired()) return STATUS_IO_DEVICE_ERROR;
     }
-#endif
     if (o->native_xattr->removed)
     {
         size = o->native_xattr->removed_value.size();
@@ -41,7 +39,6 @@ NTSTATUS NativeXattrValue(MountContext* c, OpenContext* o, std::uint64_t offset,
             o->native_xattr->removed_value.begin() + static_cast<std::size_t>(offset + count));
         return STATUS_SUCCESS;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c->metadata_store || !o->node->object_id) return STATUS_NOT_SUPPORTED;
     std::shared_lock<std::shared_mutex> gate(c->committed_read_gate);
     std::lock_guard<std::mutex> metadata(c->metadata_mutex);
@@ -88,14 +85,10 @@ NTSTATUS NativeXattrValue(MountContext* c, OpenContext* o, std::uint64_t offset,
         { bytes.clear(); return STATUS_IO_DEVICE_ERROR; }
     }
     return STATUS_SUCCESS;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 NTSTATUS CaptureNativeXattrsBeforeUnlink(MountContext* c, const std::wstring& path)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c) return STATUS_INVALID_PARAMETER;
     if (c->native_xattr_streams.empty()) return STATUS_SUCCESS;
     if (!c->metadata_store)
@@ -142,9 +135,6 @@ NTSTATUS CaptureNativeXattrsBeforeUnlink(MountContext* c, const std::wstring& pa
     {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-#else
-    (void)c; (void)path;
-#endif
     return STATUS_SUCCESS;
 }
 
@@ -180,7 +170,6 @@ NTSTATUS ValidateNativeXattrEdit(MountContext* c, OpenContext* o, std::wstring& 
     }
     path = SnapshotMutationPathForNode(c, *o->node);
     if (path.empty()) return STATUS_FILE_DELETED;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!IsNativeWriteEnabled(c) || !c->metadata_store || !c->tx_manager) return STATUS_NOT_SUPPORTED;
     std::lock_guard<std::mutex> metadata(c->metadata_mutex);
     const auto inode = c->metadata_store->LookupWorkingInodeByPath(path);
@@ -202,9 +191,6 @@ NTSTATUS ValidateNativeXattrEdit(MountContext* c, OpenContext* o, std::wstring& 
          (committed && !apfsaccess::rw::IsUncompressedAppleResourceForkOwner(committed->object_id,
             committed->private_id, committed->mode, committed->bsd_flags, false)))) return STATUS_NOT_SUPPORTED;
     return STATUS_SUCCESS;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 NTSTATUS MutateNativeXattr(MountContext* c, OpenContext* o, std::span<const std::byte> value,
@@ -213,7 +199,6 @@ NTSTATUS MutateNativeXattr(MountContext* c, OpenContext* o, std::span<const std:
     std::wstring path;
     auto status = ValidateNativeXattrEdit(c, o, path);
     if (!NT_SUCCESS(status)) return status;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     using Store = apfsaccess::rw::MetadataStore;
     using Kind = apfsaccess::rw::TransactionManager::MutationKind;
     constexpr auto limit = apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes;
@@ -228,18 +213,13 @@ NTSTATUS MutateNativeXattr(MountContext* c, OpenContext* o, std::span<const std:
     Store::PayloadIdentity identity{};
     bool staged = false;
     const auto wide_name = Utf8ToWide(o->native_xattr_name);
-    const auto request = NativeCallbackRequest(remove ? Store::MutationOperation::RemoveExtendedAttribute :
-        Store::MutationOperation::SetExtendedAttribute, path, value.size(), 0, wide_name, value);
-    status = PreflightDirectCallback(c, std::span(&request, 1));
-    if (!NT_SUCCESS(status)) return status;
     std::size_t batch = 0;
-    if (IsManifestSession(c)) batch = ManifestQueuedRequestCount(c) + 1;
-    else { std::lock_guard<std::mutex> lock(c->metadata_mutex); batch = c->metadata_store->PendingMutationCount() + 1; }
+    batch = ManifestQueuedRequestCount(c) + 1;
     const bool recorded = RecordNativeMutationBestEffort(c,
         remove ? Store::MutationOperation::RemoveExtendedAttribute : Store::MutationOperation::SetExtendedAttribute,
         path, wide_name, 0, value.size(), false, 0, &identity, &staged, nullptr, batch, value) &&
         RecordMutationBestEffort(c, remove ? Kind::RemoveExtendedAttribute : Kind::SetExtendedAttribute,
-            path, wide_name, 0, value.size(), false, 0, 0, &identity, nullptr, value);
+            path, wide_name, 0, value.size(), false, 0, value);
     if (!recorded) return BlockNativeMutationAfterStagingFailure(c, L"NativeXattr", staged);
     status = DrainNativeMutationsByPolicy(c, L"NativeXattr", false, true);
     if (!NT_SUCCESS(status)) return status;
@@ -249,9 +229,6 @@ NTSTATUS MutateNativeXattr(MountContext* c, OpenContext* o, std::span<const std:
     o->native_xattr->removed_value = remove ? std::move(previous) : std::vector<std::byte>{};
     MarkOpenContextMutation(o);
     return NativeXattrInfo(c, o, info);
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 NTSTATUS NativeXattrSetDelete(MountContext* c, OpenContext* o, bool deleting)
@@ -281,7 +258,6 @@ NTSTATUS OpenNativeXattr(MountContext* c, const NamedStreamPath& stream, UINT32 
     InitializeOpenAccess(o.get(), access);
     if (name.empty())
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!c->metadata_store) return STATUS_NOT_SUPPORTED;
         {
             std::lock_guard<std::mutex> metadata(c->metadata_mutex);
@@ -298,9 +274,6 @@ NTSTATUS OpenNativeXattr(MountContext* c, const NamedStreamPath& stream, UINT32 
         { std::lock_guard<std::mutex> lock(c->mutex); AcquireOpenContextAccountingLocked(c, node, o.get()); }
         *result = o.release();
         return STATUS_SUCCESS;
-#else
-        return STATUS_NOT_SUPPORTED;
-#endif
     }
     const auto disposition = (options >> 24) & 0xff;
     if (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF)
@@ -323,9 +296,7 @@ NTSTATUS OpenNativeXattr(MountContext* c, const NamedStreamPath& stream, UINT32 
         if (NT_SUCCESS(status)) return STATUS_OBJECT_NAME_COLLISION;
         if (status != STATUS_OBJECT_NAME_NOT_FOUND) return status;
         if (!o->allow_write_data && !o->allow_append_data) return STATUS_ACCESS_DENIED;
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (allocation > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes) return STATUS_NOT_SUPPORTED;
-#endif
         status = MutateNativeXattr(c, o.get(), {}, false, info);
     }
     if (!NT_SUCCESS(status)) return status;
@@ -347,7 +318,6 @@ NTSTATUS WriteNativeXattr(MountContext* c, OpenContext* o, PVOID buffer, UINT64 
     std::wstring path;
     auto status = ValidateNativeXattrEdit(c, o, path);
     if (!NT_SUCCESS(status)) return status;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     constexpr auto limit = apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes;
     std::vector<std::byte> value;
     std::uint64_t size = 0;
@@ -372,7 +342,4 @@ NTSTATUS WriteNativeXattr(MountContext* c, OpenContext* o, PVOID buffer, UINT64 
     status = MutateNativeXattr(c, o, value, false, info);
     if (NT_SUCCESS(status) && done) *done = length;
     return status;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }

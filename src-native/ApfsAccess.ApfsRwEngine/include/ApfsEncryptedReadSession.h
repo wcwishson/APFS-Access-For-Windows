@@ -2,7 +2,7 @@
 
 #include "ApfsKeybagUnlock.h"
 #include "ApfsNameCodec.h"
-#include "ApfsEncryptedCowOverwrite.h"
+#include "ApfsEncryptedMutation.h"
 #include <string_view>
 #include <atomic>
 #include <memory>
@@ -13,10 +13,8 @@
 namespace apfsaccess::catalog
 {
 class ApfsEncryptedReadSession;
-class ApfsEncryptedImageWriteSession;
+class EncryptedImageRuntime;
 class AppleEncryptedMetadataReadContext;
-class AppleEncryptedSnapshotReadContext;
-class SoftwareVolumeRetainedOwners;
 
 // Maximum allowance for one serialized runtime API call. A capable source may
 // lower these limits; larger advertised values are clamped to these defaults.
@@ -147,53 +145,12 @@ public:
     // Reuses this session's locked VEK, immutable source and exact selection.
     // No write capability; caller wipes canonical plaintext records after use.
     std::unique_ptr<AppleEncryptedMetadataReadContext> CreateMetadataReadContext(EncryptedReadError& error);
-    // Exact earlier checkpoint on this same admitted source and protected VEK.
-    // Reuses the private canonical keybag-era proof; no new key/source authority.
-    std::unique_ptr<AppleEncryptedMetadataReadContext> CreateRetainedVerificationContext(
-        std::uint64_t checkpoint_xid, std::string& error);
-    // Canonical snapshot reads inherit this exact current or retained parent.
-    // The separate type cannot enter checkpoint writer/context overloads.
-    std::unique_ptr<AppleEncryptedSnapshotReadContext> CreateSnapshotVerificationContext(
-        AppleEncryptedMetadataReadContext& parent, std::string& error);
-    // Exact earlier snapshot parent, using a distinct verification-only era
-    // proof. The wider parent never escapes as a metadata/writer context.
-    std::unique_ptr<AppleEncryptedSnapshotReadContext> CreateRetainedSnapshotVerificationContext(
-        std::uint64_t checkpoint_xid, std::string& error);
-    EncryptedReadError ValidateSnapshotNamespace(AppleEncryptedSnapshotReadContext& context,
-        std::uint64_t exact_snapshot_xid, EncryptedNamespaceInfo& output, std::string& error);
-    EncryptedReadError ValidateSnapshotParentNamespace(AppleEncryptedSnapshotReadContext& context,
-        EncryptedNamespaceInfo& output, std::string& error);
-    // Validates the minted earlier selection with the existing namespace
-    // projector. Uses this session's authority and budget; exports scalars only.
-    EncryptedReadError ValidateRetainedNamespace(AppleEncryptedMetadataReadContext& context,
-        EncryptedNamespaceInfo& output, std::string& error);
-    // Private image preparation: one exclusively owned existing 4 KiB extent,
-    // unchanged EOF and inode records. Exact source and current XID required.
-    // Failure returns no executable candidate.
-    std::unique_ptr<EncryptedCowOverwrite> PrepareCowOverwrite(
-        const ImmutableEncryptedReadSource& expected_source, std::uint64_t expected_checkpoint_xid,
-        std::uint64_t inode_id, std::uint64_t offset, std::span<const std::byte> replacement,
-        std::string& error, std::span<const std::uint64_t> required_checkpoint_xids = {});
-    // Private regular-file preparation, up to 64 KiB EOF/payload, 4 KiB blocks
-    // and supported leaf trees. Write can extend through a zero-filled gap;
-    // Resize zero-fills growth and discards the truncated tail. Create requires
-    // an available canonical name; Rename/Unlink require the exact source name.
-    // Source generations remain allocated. Unsupported ownership/history refuses.
-    // Locked staging failure returns EncryptedCowLockedStagingCapacityLimit with
-    // the OS status. No pageable fallback or process working-set adjustment.
-    // No mounted-write or journal admission.
-    std::unique_ptr<EncryptedCowOverwrite> PrepareMutation(
-        const ImmutableEncryptedReadSource& expected_source, std::uint64_t expected_checkpoint_xid,
-        const EncryptedMutationRequest& request, std::string& error,
-        std::span<const std::uint64_t> required_checkpoint_xids = {});
-    // Dense exclusive-file delta preparation: at most 64 changed 4 KiB blocks
-    // and 256 nodes per tree, including partial EOF tails and zero-filled growth.
-    // EOF is not a plaintext staging bound. Ownership sets charge the session
-    // budget; unsupported layouts/history and resource exhaustion still refuse.
-    std::unique_ptr<EncryptedCowOverwrite> PrepareDeltaMutation(
-        const ImmutableEncryptedReadSource&, std::uint64_t expected_checkpoint_xid,
-        const EncryptedMutationRequest&, std::string& error,
-        std::span<const std::uint64_t> required_checkpoint_xids = {});
+    // Plans one change of the volume and reads the result back in memory; nothing is written.
+    // At most 1 MB of data, 1024 nodes in a tree. Sparse, shared and compressed files, hard links
+    // and snapshots are refused. Blocks no longer needed become free; with keep_data
+    // none of those is used again yet.
+    std::unique_ptr<EncryptedChange> PrepareMutation(const ImmutableEncryptedReadSource& expected_source,
+        const EncryptedMutationRequest& request, std::string& error, bool keep_data = false);
     // All metadata APIs are serialized, bounded and revalidate the held source
     // before publication. Non-success resets scalar outputs / empties vectors;
     // no partial namespace is ever advertised as complete. Inode-only legacy
@@ -230,31 +187,12 @@ public:
 #endif
 private:
     friend class AppleEncryptedMetadataReadContext;
-    friend class AppleEncryptedSnapshotReadContext;
-    friend class ApfsEncryptedImageWriteSession;
-    EncryptedReadError ValidateSnapshotNamespaceImpl(AppleEncryptedSnapshotReadContext&,
-        std::optional<std::uint64_t> exact_snapshot_xid, EncryptedNamespaceInfo&, std::string& error);
+    friend class EncryptedImageRuntime;
     friend class SoftwareKeybagRewrap;
-    std::unique_ptr<AppleEncryptedMetadataReadContext> CreateHistoricalKeybagEraContext(
-        std::uint64_t checkpoint_xid, std::string& error);
     PasswordUnlockResult CopyKeyForImageWriter(EncryptedReadError& error);
     static std::unique_ptr<ApfsEncryptedReadSession> OpenImageWriterView(
         std::shared_ptr<const ImmutableEncryptedReadSource>, const PasswordUnlockResult&,
-        const PasswordUnlockRequest&, EncryptedReadError&);
-    static std::unique_ptr<ApfsEncryptedReadSession> OpenImageWriterView(
-        std::shared_ptr<const ImmutableEncryptedReadSource>, const PasswordUnlockResult&,
         const PasswordUnlockRequest&, EncryptedReadError&, std::shared_ptr<const std::atomic<bool>>);
-    static std::unique_ptr<ApfsEncryptedReadSession> OpenImageWriterView(
-        std::shared_ptr<const ImmutableEncryptedReadSource>, const PasswordUnlockResult&,
-        const PasswordUnlockRequest&, EncryptedReadError&, std::shared_ptr<const std::atomic<bool>>,
-        std::uint64_t retained_checkpoint_xid);
-    std::unique_ptr<EncryptedCowOverwrite> PrepareDeltaMutationWithReadPins(
-        const ImmutableEncryptedReadSource&, std::uint64_t, const EncryptedMutationRequest&,
-        std::string&, std::span<const std::uint64_t> recovery_pins, std::span<const std::uint64_t> read_pins);
-    std::unique_ptr<EncryptedCowOverwrite> PrepareDeltaMutationWithTransitionRetention(
-        const ImmutableEncryptedReadSource&, std::uint64_t, const EncryptedMutationRequest&,
-        const SoftwareVolumeRetainedOwners&, const std::array<std::byte, 32>& actual_original_journal_identity,
-        std::string&, std::span<const std::uint64_t> recovery_pins, std::span<const std::uint64_t> read_pins);
     struct Impl;
     explicit ApfsEncryptedReadSession(std::shared_ptr<Impl> impl);
     std::shared_ptr<Impl> impl_;

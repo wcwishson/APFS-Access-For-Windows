@@ -45,7 +45,6 @@ struct Image
         Store::VolumeContext context;
         context.device_path = path.wstring();
         context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         return context;
     }
 };
@@ -88,8 +87,6 @@ void TestCanonicalCapacity(bool checkpoint_shaped = false, bool legacy_options =
 {
     Image image(0);
     auto context = image.Context();
-    context.allow_legacy_scaffold_for_fixtures = legacy_options;
-    context.allow_legacy_private_checkpoint_writer_for_tests = legacy_options;
     std::vector<std::byte> payload(6 * 1024 * 1024);
     for (std::size_t index = 0; index < payload.size(); ++index)
         payload[index] = static_cast<std::byte>((index * 29u + 17u) & 0xffu);

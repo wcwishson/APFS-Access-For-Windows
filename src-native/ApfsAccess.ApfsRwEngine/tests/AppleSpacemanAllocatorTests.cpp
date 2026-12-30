@@ -805,8 +805,8 @@ bool TestPartitionsFreeQueuesAtRetentionFloorAndReleasesThemLater()
         return false;
     }
 
-    SetBit(view.chunks[0].allocation_bitmap, 5);
-    SetBit(view.chunks[0].allocation_bitmap, 6);
+    SetBit(view.chunks[0].allocation_bitmap.Edit(), 5);
+    SetBit(view.chunks[0].allocation_bitmap.Edit(), 6);
     view.chunks[0].free_count -= 2;
     view.devices[0].free_count -= 2;
     view.free_queues[1].entries = {
@@ -877,7 +877,7 @@ bool TestInternalOnlyReclamationAndHistoricalPrefix()
     std::string error;
     bool ok = Require(LoadAppleSpacemanOwnershipView(source, fixture.checkpoint, view, error), error);
     if (!ok) return false;
-    SetBit(view.chunks[0].allocation_bitmap, 5);
+    SetBit(view.chunks[0].allocation_bitmap.Edit(), 5);
     --view.chunks[0].free_count; --view.devices[0].free_count;
     view.free_queues[1].entries = {{kCheckpointXid - 1, 5, 1}};
     view.free_queues[1].block_count = 1; view.free_queues[1].oldest_xid = kCheckpointXid - 1;
@@ -924,8 +924,8 @@ bool TestRetentionFloorUsesXidBoundaryAcrossGaps()
     }
 
     view.object.xid = 100;
-    SetBit(view.chunks[0].allocation_bitmap, 5);
-    SetBit(view.chunks[0].allocation_bitmap, 6);
+    SetBit(view.chunks[0].allocation_bitmap.Edit(), 5);
+    SetBit(view.chunks[0].allocation_bitmap.Edit(), 6);
     view.chunks[0].free_count -= 2;
     view.devices[0].free_count -= 2;
     view.free_queues[1].entries = {{80, 5, 1}, {90, 6, 1}};
@@ -1177,7 +1177,7 @@ bool TestPlansMultiNodeFreeQueueWithExplicitMappings()
         chunk.start_block = start;
         chunk.block_count = 64;
         chunk.free_count = 64;
-        chunk.allocation_bitmap.assign(kBlockSize, std::byte{0});
+        chunk.allocation_bitmap = std::vector<std::byte>(kBlockSize);
         view.chunks.push_back(std::move(chunk));
     }
 
@@ -1197,7 +1197,7 @@ bool TestPlansMultiNodeFreeQueueWithExplicitMappings()
         {
             return Require(false, "expanded release block has a chunk owner");
         }
-        SetBit(chunk->allocation_bitmap, block - chunk->start_block);
+        SetBit(chunk->allocation_bitmap.Edit(), block - chunk->start_block);
         --chunk->free_count;
         --view.devices[0].free_count;
         request.released_blocks.push_back({block, 1});

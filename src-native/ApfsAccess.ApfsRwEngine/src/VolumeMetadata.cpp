@@ -1,8 +1,7 @@
 #include "VolumeMetadata.h"
 #include <bcrypt.h>
 #include "ApfsSharedSpace.h"
-#include "ApfsVerifier.h"
-#include "VolumeManagement.h"
+#include "ContainerEdit.h"
 
 namespace apfsaccess::rw
 {
@@ -26,17 +25,6 @@ private:
     const BlockDevice& device_;
 };
 bool Fail(std::string& error, const char* reason) { error = reason; return false; }
-bool QuotaJournalMatchesOwner(const TransactionManager& journal, const Owner& owner,
-    std::string_view container, std::uint64_t oid)
-{
-    const auto canonical = "apfs-vol:" + std::string(container) + ":" + std::to_string(oid);
-    const std::wstring canonical_wide(canonical.begin(), canonical.end());
-    if (journal.JournalMatchesVolumeIdentity(canonical_wide)) return true;
-    if (!owner.Device().IsRegularFile() || owner.Device().BaseOffsetBytes() != 0 ||
-        journal.EnrolledCanonicalJournalIdentity() != canonical_wide) return false;
-    const auto production = DerivePartitionlessVolumeRecoveryIdentity(container, oid);
-    return journal.JournalMatchesVolumeIdentity(std::wstring(production.begin(), production.end()));
-}
 const catalog::AppleVolumeCheckpointView* Volume(const catalog::AppleCheckpointView& cp, std::uint64_t oid)
 {
     const auto it = std::find_if(cp.volumes.begin(), cp.volumes.end(),
@@ -48,11 +36,6 @@ bool ReadSuperblock(const catalog::RandomAccessSource& source, const catalog::Ap
 {
     return source.Read(volume.superblock_object.physical_block * cp.container.superblock.block_size,
         cp.container.superblock.block_size, bytes);
-}
-bool HasSnapshots(const catalog::AppleCheckpointView& checkpoint)
-{
-    return std::any_of(checkpoint.volumes.begin(), checkpoint.volumes.end(),
-        [](const auto& volume) { return volume.object_map.snapshot_tree_oid != 0; });
 }
 bool ReadTree(const catalog::RandomAccessSource& source, const catalog::AppleCheckpointView& cp,
     const catalog::AppleVolumeCheckpointView& volume, const catalog::AppleObjectLocation& root,
@@ -93,124 +76,6 @@ bool SamePreservedSuperblock(std::vector<std::byte> before, std::vector<std::byt
     }
     return before == after;
 }
-bool Hash(std::span<const std::byte> bytes, std::array<std::uint8_t, 32>& out);
-bool SpaceCensusDigest(const catalog::RandomAccessSource& input, const catalog::AppleCheckpointView& cp,
-    std::string& out, std::string& error)
-{
-    // This private QRS1 census revision binds every current metadata input,
-    // not merely self-consistent APSB totals. Retained versions reproduce it.
-    // Do not include block zero or unrelated checkpoint-ring slots: they move
-    // after publication. The retained selected NXSB is the proof endpoint.
-    constexpr std::uint64_t max_bytes = 64ull * 1024 * 1024;
-    auto budget = input.ReadBudget();
-    if (!budget) budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull*1024*1024, 1000000, 256ull*1024*1024);
-    else budget->LimitRemainingTo(65536, 256ull*1024*1024, 1000000, 256ull*1024*1024);
-    catalog::BudgetedRandomAccessSource source(input, budget);
-    const auto block_size = cp.container.superblock.block_size;
-    const auto block_count = cp.container.superblock.block_count;
-    if (block_size < 4096 || block_size > 65536 || (block_size & (block_size-1)) ||
-        !block_count || block_count > source.SizeBytes()/block_size)
-        return Fail(error,"VolumeQuotaReserveCensusGeometryInvalid");
-    std::vector<std::byte> bytes;
-    const auto number=[&](std::uint64_t n){for(unsigned i=0;i<8;++i)bytes.push_back(std::byte((n>>(8*i))&255));};
-    const auto append=[&](std::uint64_t address, const auto& raw) {
-        if (bytes.size()>max_bytes-16 || raw.size()>max_bytes-16-bytes.size())
-            return Fail(error,"VolumeQuotaReserveCensusBudgetExceeded");
-        number(address);number(raw.size());bytes.insert(bytes.end(),raw.begin(),raw.end());return true;
-    };
-    number(2); // explicit census domain revision; old private proofs fail closed
-    const auto read=[&](std::uint64_t block, std::vector<std::byte>& raw) {
-        if(block>=block_count || !source.Read(block*block_size,block_size,raw))
-            return Fail(error,"VolumeQuotaReserveCensusReadFailed");
-        return true;
-    };
-    const auto object=[&](const catalog::AppleObjectLocation& location) {
-        if(location.size_bytes!=block_size)return Fail(error,"VolumeQuotaReserveCensusObjectSizeUnsupported");
-        std::vector<std::byte> raw;
-        return read(location.physical_block,raw)&&append(location.physical_block,raw);
-    };
-    std::vector<std::byte> raw;
-    if(!read(cp.container.superblock_physical_block,raw) || raw!=cp.container.superblock_bytes)
-        return Fail(error,"VolumeQuotaReserveCheckpointCensusChanged");
-    if(!append(cp.container.superblock_physical_block,raw)||!object(cp.spaceman.object)||!object(cp.container_object_map.object))return false;
-    for(const auto block:cp.container.checkpoint_map_blocks)
-        if(!read(block,raw)||!append(block,raw))return false;
-    for(const auto& device:cp.spaceman.devices) {
-        for(const auto& cab:device.cabs)if(!object(cab.object))return false;
-        for(const auto& cib:device.cibs)if(!object(cib.object))return false;
-    }
-    const auto tree=[&](const catalog::AppleVolumeCheckpointView& volume, const catalog::AppleObjectLocation& root,
-                        std::vector<catalog::BtreeRecord>& records, std::vector<std::uint64_t>& owned) {
-        catalog::BtreeReadPolicy policy;
-        policy.enforce_object_identity=true;policy.root_object_id=root.object_id;
-        policy.storage_type=root.type;policy.subtype=root.subtype;
-        policy.require_complete_traversal=true;policy.reject_unsupported_flags=true;
-        policy.ephemeral_checkpoint=&cp.container;
-        std::vector<std::uint64_t> visited;policy.visited_physical_blocks=&visited;
-        const bool physical=(root.type&catalog::kObjectStorageTypeMask)==catalog::kObjectPhysical;
-        if(!catalog::ReadBtreeLeafRecords(source,block_size,root.physical_block,physical,
-            physical?0:volume.superblock.omap_oid,cp.container.superblock.xid,policy,records,error))return false;
-        for(const auto block:visited) {
-            if(!read(block,raw)||!append(block,raw))return false;
-            owned.push_back(block);
-        }
-        return true;
-    };
-    if(cp.volumes.empty())return Fail(error,"VolumeQuotaReserveCensusVolumeMissing");
-    std::vector<catalog::BtreeRecord> records;std::vector<std::uint64_t> container_nodes;
-    if(!tree(cp.volumes.front(),cp.container_object_map.tree,records,container_nodes))return false;
-    // The spaceman loader already resolves the complete ephemeral queue,
-    // including its valid ghost entries. Bind those exact visited blocks.
-    for(const auto& queue:cp.spaceman.free_queues)
-        for(const auto block:queue.tree_blocks)
-            if(!read(block,raw)||!append(block,raw))return false;
-    for(const auto& v:cp.volumes) {
-        if(!read(v.superblock_object.physical_block,raw))return false;
-        const auto parsed=catalog::ParseApsb(raw);
-        if(!parsed || parsed->object_id!=v.superblock.object_id || parsed->uuid_hex!=v.superblock.uuid_hex ||
-            parsed->xid!=v.superblock.xid || parsed->space.allocated_block_count!=v.superblock.space.allocated_block_count ||
-            parsed->space.reserve_block_count!=v.superblock.space.reserve_block_count ||
-            parsed->space.quota_block_count!=v.superblock.space.quota_block_count)
-            return Fail(error,"VolumeQuotaReserveSiblingCensusChanged");
-        if(!append(v.superblock_object.physical_block,raw)||!object(v.object_map.object))return false;
-        std::vector<std::uint64_t> owned{v.superblock_object.physical_block,v.object_map.object.physical_block};
-        std::vector<catalog::BtreeRecord> filesystem,extentrefs;
-        if(!tree(v,v.object_map.tree,records,owned)||!tree(v,v.root_tree,filesystem,owned))return false;
-        if(!v.extentref_tree || v.file_extent_tree)
-            return Fail(error,"VolumeQuotaReserveExactChargeProfileUnsupported");
-        if(!tree(v,*v.extentref_tree,extentrefs,owned))return false;
-        if(v.snapshot_metadata_tree&&!tree(v,*v.snapshot_metadata_tree,records,owned))return false;
-        std::vector<ApplePhysicalExtentRecord> payload;
-        if(!ValidateApplePayloadExtentGraph(filesystem,extentrefs,block_size,block_count,payload,error))return false;
-        std::sort(owned.begin(),owned.end());owned.erase(std::unique(owned.begin(),owned.end()),owned.end());
-        std::uint64_t charged=owned.size();
-        if(charged>block_count)return Fail(error,"VolumeQuotaReserveChargeOverflow");
-        for(const auto& extent:payload) {
-            if(extent.block_count>block_count-charged)return Fail(error,"VolumeQuotaReserveChargeOverflow");
-            charged+=extent.block_count;
-        }
-        // Historical/unattributed ownership cannot discharge a reserve promise.
-        // Admit only the exact ordinary current-charge profile we can prove.
-        if(charged!=v.superblock.space.allocated_block_count)
-            return Fail(error,"VolumeQuotaReserveExactChargedAllocationUnproven");
-    }
-    for(const auto& chunk:cp.spaceman.chunks) {
-        if(bytes.size()>max_bytes-32)return Fail(error,"VolumeQuotaReserveCensusBudgetExceeded");
-        number(chunk.start_block);number(chunk.block_count);number(chunk.free_count);number(chunk.bitmap_block);
-        if(!chunk.allocation_bitmap.empty()) {
-            if(chunk.allocation_bitmap.size()!=block_size || !read(chunk.bitmap_block,raw) || raw!=chunk.allocation_bitmap)
-                return Fail(error,"VolumeQuotaReserveAllocationCensusChanged");
-            if(!append(chunk.bitmap_block,raw))return false;
-        }
-    }
-    for(const auto& bitmap:cp.spaceman.internal_pool.active_bitmaps) {
-        if(bitmap.bytes.size()!=block_size || !read(bitmap.physical_block,raw)||raw!=bitmap.bytes)
-            return Fail(error,"VolumeQuotaReserveInternalCensusChanged");
-        if(!append(bitmap.physical_block,raw))return false;
-    }
-    std::array<std::uint8_t,32> digest{};if(!Hash(bytes,digest))return Fail(error,"VolumeQuotaReserveCensusHashFailed");
-    out.clear();const char hex[]="0123456789abcdef";for(auto b:digest){out+=hex[b>>4];out+=hex[b&15];}return true;
-}
 bool ValidatePreimage(const catalog::RandomAccessSource& source, const catalog::AppleCheckpointView& cp,
     const NativeVolumeRename& rename, std::string& error)
 {
@@ -222,51 +87,18 @@ bool ValidatePreimage(const catalog::RandomAccessSource& source, const catalog::
         volume->superblock.name_utf8 != rename.old_label)
         return Fail(error, "VolumeRenameStaleIdentityOrCheckpoint");
     if (!CheckAppleVolumeWriteFeatures(cp.container.superblock, volume->superblock, error)) return false;
-    if (cp.container_object_map.snapshot_tree_oid)
-        return Fail(error, "VolumeRenameSnapshotsUnsupported");
-    const bool snapshots = HasSnapshots(cp);
-    if (snapshots && !rename.quota_reserve) {
-        std::vector<std::uint64_t> metadata;
-        std::vector<ApplePhysicalExtentRecord> payload;
-        if (!LoadAppleSnapshotCheckpointOwners(source, cp, metadata, payload, error)) return false;
-    }
-    if (rename.quota_reserve && (catalog::ReadU64LE(rename.superblock, 0xd8).value_or(UINT64_MAX) != 0 ||
-        volume->object_map.snapshot_tree_oid)) return Fail(error, "VolumeRenameSnapshotsUnsupported");
-    if (!snapshots && catalog::ReadU64LE(rename.superblock, 0xd8).value_or(UINT64_MAX) != 0)
-        return Fail(error, "VolumeRenameSnapshotsUnsupported");
-    if (volume->snapshot_metadata_tree)
-    {
-        std::vector<catalog::BtreeRecord> records;
-        if (!ReadTree(source, cp, *volume, *volume->snapshot_metadata_tree, records, error) ||
-            ((!snapshots || rename.quota_reserve) && !records.empty()))
-            return Fail(error, "VolumeRenameSnapshotsUnsupported");
-    }
+    // Everyone who shows these limits multiplies them by the block size.
+    if ((std::max)(rename.quota_blocks, rename.reserve_blocks) > INT64_MAX / cp.container.superblock.block_size)
+        return Fail(error, "VolumeQuotaReserveTooLarge");
     std::vector<std::byte> bytes;
     if (!ReadSuperblock(source, cp, *volume, bytes) || bytes != rename.superblock)
         return Fail(error, "VolumeRenameSuperblockPreimageChanged");
-    if (rename.quota_reserve) {
-        std::string digest;
-        if(!SpaceCensusDigest(source,cp,digest,error))return false;
-        if(digest!=rename.space_census_sha256)return Fail(error,"VolumeQuotaReserveSpaceCensusPreimageChanged");
+    if (rename.reserve_blocks) {
         auto proposed = cp;
-        for (auto& peer : proposed.volumes) {
-            std::vector<std::byte> apsb;
-            if (!ReadSuperblock(source, cp, peer, apsb) ||
-                catalog::ReadU64LE(apsb, 0xd8).value_or(UINT64_MAX) || peer.object_map.snapshot_tree_oid)
-                return Fail(error, "VolumeQuotaReserveSnapshotAccountingUnproven");
-            if (peer.snapshot_metadata_tree) {
-                std::vector<catalog::BtreeRecord> records;
-                if (!ReadTree(source, cp, peer, *peer.snapshot_metadata_tree, records, error) || !records.empty())
-                    return Fail(error, "VolumeQuotaReserveSnapshotAccountingUnproven");
-            }
-            if (peer.superblock.object_id == rename.volume) {
-                peer.superblock.space.quota_block_count = rename.quota_blocks;
-                peer.superblock.space.reserve_block_count = rename.reserve_blocks;
-            }
-        }
-        catalog::ApfsSharedSpaceProjection census;
-        if (!catalog::TryProjectAppleSharedSpace(cp, census, error) ||
-            !catalog::TryProjectAppleSharedSpace(proposed, census, error)) return false;
+        for (auto& peer : proposed.volumes) if (peer.superblock.object_id == rename.volume)
+            peer.superblock.space.reserve_block_count = rename.reserve_blocks;
+        catalog::ApfsSharedSpaceProjection space;
+        if (!catalog::TryProjectAppleSharedSpace(proposed, space, error)) return false;
     }
     return true;
 }
@@ -278,18 +110,6 @@ bool Hash(std::span<const std::byte> bytes, std::array<std::uint8_t, 32>& out)
         reinterpret_cast<PUCHAR>(const_cast<std::byte*>(bytes.data())), static_cast<ULONG>(bytes.size()), out.data(), 32);
     BCryptCloseAlgorithmProvider(algorithm, 0);
     return status >= 0;
-}
-bool QuotaSessionsIdle(Owner& owner, std::string& error, std::uint64_t staged_volume = 0)
-{
-    for(const auto& pins:owner.CheckpointCensusSnapshot()) {
-        const auto* store=owner.FindSessionStore(pins.volume_object_id);
-        if(store && (store->HasUncommittedAllocatorState() || store->IsRecoveryRequired() ||
-            (pins.volume_object_id != staged_volume && (store->PendingMutationCount() ||
-            store->PendingAllocationCount() || store->PendingDeallocationCount() ||
-            store->PendingObjectMapUpdateCount() || store->PendingBtreeRecordCount() || store->PendingPayloadByteEstimate()))))
-            return Fail(error,"VolumeQuotaReserveActiveSessionReservation");
-    }
-    return true;
 }
 bool Finalize(Owner& owner, TransactionManager& journal, std::uint64_t oid, std::uint64_t sequence, std::string& error)
 {
@@ -316,22 +136,6 @@ bool ValidateVolumeMetadataMutation(const Store& store, const Store::MutationReq
         return Fail(error, "VolumeRenameRequestInvalid");
     if (rename.quota_reserve != (request.operation == Store::MutationOperation::SetVolumeQuotaReserve))
         return Fail(error, "VolumeMetadataOperationMismatch");
-    if (rename.quota_reserve) {
-        std::string identity;
-        if (store.Context().device_path!=store.Device().Path() ||
-            store.Context().device_offset_bytes!=store.Device().BaseOffsetBytes() ||
-            !store.Device().QueryRegularImageIdentity(identity) || identity != rename.image_identity)
-            return Fail(error, "VolumeQuotaReserveImageIdentityMismatch");
-        catalog::VerificationScope scope;
-        scope.source_identity = identity;
-        scope.exact = {0, store.Device().GetGeometry().total_bytes, rename.container_uuid,
-            rename.volume_uuid, rename.volume, rename.checkpoint};
-        const auto report = catalog::ApfsVerifier::Verify(Source(store.Device()), scope);
-        if (report.outcome != catalog::VerificationOutcome::Complete || !report.allocation_census)
-        { error="VolumeQuotaReserveCurrentOwnershipUnproven";
-          if(!report.findings.empty()) error+=":"+report.findings.front().detail;
-          return false; }
-    }
     return ValidatePreimage(Source(store.Device()), *cp, rename, error);
 }
 
@@ -339,7 +143,6 @@ static bool PrepareVolumeMetadata(Owner& owner, std::uint64_t oid, std::string_v
     std::optional<std::pair<std::uint64_t, std::uint64_t>> limits, VolumeRenamePlan& out, std::string& error)
 {
     error.clear();
-    if (limits && !QuotaSessionsIdle(owner,error)) return false;
     if (!limits && !ValidNativeVolumeLabel(label)) return Fail(error, "VolumeRenameLabelInvalid");
     auto* store = owner.FindSessionStore(oid);
     if (!oid || owner.IsRecoveryRequired() || !owner.CheckpointCensusRequired() || !store ||
@@ -357,8 +160,6 @@ static bool PrepareVolumeMetadata(Owner& owner, std::uint64_t oid, std::string_v
     if (limits) {
         rename.quota_reserve = true; rename.reserve_blocks = limits->first; rename.quota_blocks = limits->second;
         rename.new_label = rename.old_label;
-        if (!store->Device().QueryRegularImageIdentity(rename.image_identity)) return Fail(error, "VolumeQuotaReserveRequiresRegularImage");
-        if(!SpaceCensusDigest(Source(store->Device()),*cp,rename.space_census_sha256,error))return false;
     }
     Store::MutationRequest request;
     request.operation = limits ? Store::MutationOperation::SetVolumeQuotaReserve : Store::MutationOperation::RenameVolume; request.path = L"\\";
@@ -384,45 +185,19 @@ bool PlanVolumeMetadataCheckpoint(const catalog::RandomAccessSource& source, con
 {
     out = {}; error.clear();
     if (!ValidatePreimage(source, cp, rename, error)) return false;
-    const auto& volume = *Volume(cp, rename.volume);
-    AppleVolumeTransactionRequest request;
-    request.volume_object_id = rename.volume; request.required_checkpoint_xids = pins;
-    if (rename.quota_reserve) request.volume_reserve_quota = {rename.reserve_blocks, rename.quota_blocks};
-    if (!ReadTree(source, cp, volume, volume.root_tree, request.filesystem_records, error)) return false;
-    AppleVolumeTransactionPlan planned;
-    if (!rename.quota_reserve && HasSnapshots(cp)) {
-        request.preserve_source_metadata = true;
-        if (!PlanAppleSnapshotMetadataTransaction(source, cp, request, planned, error)) return false;
+    auto superblock = rename.superblock;
+    const auto put = [&](std::size_t at, std::uint64_t n) { for (unsigned i = 0; i < 8; ++i) superblock[at + i] = std::byte((n >> (8 * i)) & 255); };
+    if (rename.quota_reserve) {
+        // Reserve accounting is not maintained: the spaceman reserve totals
+        // (sm_fs_reserve_block_count/alloc_count, 0xb8/0xc0) stay as found,
+        // so only reserve 0 keeps them consistent. The product keeps 0.
+        put(0x48, rename.reserve_blocks); put(0x50, rename.quota_blocks);
+    } else {
+        std::fill_n(superblock.begin() + 0x2c0, 256, std::byte{});
+        std::transform(rename.new_label.begin(), rename.new_label.end(), superblock.begin() + 0x2c0,
+            [](char c) { return std::byte(static_cast<unsigned char>(c)); });
     }
-    else if (!PlanAppleVolumeTransaction(source, cp, request, planned, error)) return false;
-    if (!planned.payload_blocks.empty() || !EqualRecords(request.filesystem_records, planned.filesystem_records))
-        return Fail(error, "VolumeRenameUnexpectedPayloadMutation");
-    unsigned changed = 0;
-    for (auto& write : planned.commit.publication.before_superblock_writes)
-    {
-        const auto apsb = catalog::ParseApsb(write.bytes);
-        if (!apsb || apsb->object_id != rename.volume) continue;
-        if (++changed != 1 || apsb->uuid_hex != rename.volume_uuid ||
-            !SamePreservedSuperblock(rename.superblock, write.bytes, rename.quota_reserve))
-            return Fail(error, "VolumeRenameUnexpectedMetadataMutation");
-        if (rename.quota_reserve) {
-            for (unsigned i=0; i<8; ++i) {
-                write.bytes[0x48+i] = std::byte((rename.reserve_blocks>>(8*i))&255);
-                write.bytes[0x50+i] = std::byte((rename.quota_blocks>>(8*i))&255);
-            }
-        } else {
-        std::fill_n(write.bytes.begin() + 0x2c0, 256, std::byte{});
-        for (std::size_t i = 0; i < rename.new_label.size(); ++i)
-            write.bytes[0x2c0 + i] = std::byte(static_cast<unsigned char>(rename.new_label[i]));
-        }
-        if (!FinalizeAppleObjectChecksum(write.bytes, error)) return false;
-        const auto renamed = catalog::ParseApsb(write.bytes);
-        if (!renamed || !renamed->name_valid || renamed->name_utf8 != rename.new_label)
-            return Fail(error, "VolumeRenameLabelRoundTripFailed");
-    }
-    if (changed != 1) return Fail(error, "VolumeRenamePublicationSuperblockMissing");
-    out = std::move(planned);
-    return true;
+    return volume_management::PlanVolumeSuperblock(source, cp, rename.volume, std::move(superblock), pins, out, error);
 }
 
 bool VolumeMetadataFromWal(const WriteAheadLog::Record& record, Store::MutationRequest& out)
@@ -443,38 +218,29 @@ bool VerifyPublishedVolumeRename(const Store& store, const NativeVolumeRename& r
     if (!current || store.PendingMutationCount() || current->container.superblock.xid <= rename.checkpoint ||
         store.Context().volume_object_id != rename.volume || current->container.superblock.uuid_hex != rename.container_uuid)
         return Fail(error, "VolumeRenamePublicationNotObserved");
-    if (rename.quota_reserve) {
-        std::string identity;
-        if (!store.Device().QueryRegularImageIdentity(identity) || identity != rename.image_identity ||
-            store.Context().volume_uuid_hex != rename.volume_uuid)
-            return Fail(error, "VolumeQuotaReservePublishedImageMismatch");
-    }
     Source source(store.Device());
-    AppleVolumeReplayBoundary boundary;
-    const bool snapshots = !rename.quota_reserve && HasSnapshots(*current);
-    const auto find_boundary = snapshots ? FindAppleSnapshotVolumeReplayBoundary : FindAppleVolumeReplayBoundary;
-    if (!find_boundary(source, *current, rename.volume, rename.checkpoint, boundary, error) ||
-        !boundary.first_changed_checkpoint_xid) return Fail(error, "VolumeRenamePublicationBoundaryMissing");
-    // The retention API returns the complete continuity chain, including all
-    // intermediate checkpoints. Select proof endpoints by XID, not count or
-    // vector order, so later selected-volume and sibling commits remain valid.
-    std::vector<AppleRecoveryCheckpointView> history;
-    const auto load_history = snapshots ? LoadAppleSnapshotRecoveryCheckpoints : LoadAppleRecoveryCheckpoints;
-    if (!load_history(source, *current, {rename.checkpoint}, history, error)) return false;
-    const auto retained = [&](std::uint64_t xid) -> const catalog::AppleCheckpointView* {
-        if (current->container.superblock.xid == xid) return current;
-        const auto it = std::find_if(history.begin(), history.end(), [&](const auto& entry) {
-            return entry.checkpoint.container.superblock.xid == xid;
-        });
-        return it == history.end() ? nullptr : &it->checkpoint;
-    };
-    const auto* preimage = retained(rename.checkpoint);
-    if (!preimage) return Fail(error, "VolumeRenamePublicationPreimageMissing");
+    std::optional<catalog::AppleCheckpointView> preimage; std::vector<AppleRecoveryCheckpointView> history;
+    const catalog::AppleCheckpointView* after = nullptr;
+    if (current->container.superblock.xid == rename.checkpoint + 1) {
+        // Just published: the generation before the current one is the preimage.
+        preimage = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), error, rename.checkpoint); after = current;
+        if (!preimage) return false;
+    } else {
+        // Found again after a restart: later generations of this or another volume may
+        // have followed. Pick the proof endpoints by generation from the retained chain.
+        AppleVolumeReplayBoundary boundary;
+        if (!FindAppleVolumeReplayBoundary(source, *current, rename.volume, rename.checkpoint, boundary, error) ||
+            !boundary.first_changed_checkpoint_xid) return Fail(error, "VolumeRenamePublicationBoundaryMissing");
+        if (!LoadAppleRecoveryCheckpoints(source, *current, {rename.checkpoint}, history, error)) return false;
+        if (*boundary.first_changed_checkpoint_xid != rename.checkpoint + 1) return Fail(error, "VolumeRenamePublicationPreimageMismatch");
+        for (const auto& entry : history) {
+            if (entry.checkpoint.container.superblock.xid == rename.checkpoint) preimage = entry.checkpoint;
+            if (entry.checkpoint.container.superblock.xid == rename.checkpoint + 1) after = &entry.checkpoint;
+        }
+        if (!preimage || !after) return Fail(error, "VolumeRenamePublicationPreimageMissing");
+    }
     const auto& before = *preimage;
-    if (*boundary.first_changed_checkpoint_xid != before.container.superblock.next_xid ||
-        !ValidatePreimage(source, before, rename, error)) return Fail(error, "VolumeRenamePublicationPreimageMismatch");
-    const auto* after = retained(*boundary.first_changed_checkpoint_xid);
-    if (!after) return Fail(error, "VolumeRenamePublicationCheckpointMissing");
+    if (!ValidatePreimage(source, before, rename, error)) return Fail(error, "VolumeRenamePublicationPreimageMismatch");
     if (before.volumes.size() != after->volumes.size()) return Fail(error, "VolumeRenameSiblingSetChanged");
     for (const auto& old_volume : before.volumes)
     {
@@ -501,17 +267,13 @@ bool VerifyPublishedVolumeRename(const Store& store, const NativeVolumeRename& r
         {
             if (old_roots[i].has_value() != new_roots[i].has_value()) return Fail(error, "VolumeRenameTreeSetChanged");
             if (!old_roots[i]) continue;
+            // The trees stay where they are; 1.0.7 and older rewrote them.
+            if (old_roots[i]->physical_block == new_roots[i]->physical_block && old_volume.superblock.omap_oid == new_volume->superblock.omap_oid) continue;
             std::vector<catalog::BtreeRecord> left, right;
             if (!ReadTree(source, before, old_volume, *old_roots[i], left, error) ||
                 !ReadTree(source, *after, *new_volume, *new_roots[i], right, error) || !EqualRecords(left, right))
                 return Fail(error, "VolumeRenameTreeRecordsChanged");
         }
-    }
-    if (rename.quota_reserve) {
-        std::string observed;
-        catalog::ApfsSharedSpaceProjection space;
-        if (!SpaceCensusDigest(source, *after, observed, error) ||
-            !catalog::TryProjectAppleSharedSpace(*after, space, error)) return false;
     }
     return true;
 }
@@ -525,18 +287,15 @@ Result ApplyVolumeMetadata(Owner& owner, TransactionManager& journal, VolumeRena
     { result.error = "VolumeRenamePlanInvalidOrConsumed"; return result; }
     NativeVolumeRename rename;
     if (!owner.CheckpointCensusRequired() || !DecodeNativeVolumeMetadata(plan.request.inline_payload, rename) ||
-        journal.CurrentState() != TransactionManager::State::Idle || journal.PendingMutationCount() ||
+        journal.JournalPath().empty() || journal.CurrentState() != TransactionManager::State::Idle || journal.PendingMutationCount() ||
         !journal.RecoveryStateValid() || journal.HasUnappliedAcceptedWork())
     { result.error = "VolumeRenameOwnerConflict"; return result; }
     observer.Mark("rename.journal-debt");
     std::vector<TransactionManager::AcceptedTransaction> existing;
     if (!journal.LoadAcceptedTransactionsSinceCleanup(existing) || !existing.empty())
     { result.error = "VolumeRenameJournalDebt"; return result; }
-    if (rename.quota_reserve) {
-        if (!QuotaJournalMatchesOwner(journal, owner, rename.container_uuid, rename.volume) ||
-            !VolumeMetadataPlanAccess::Matches(plan, owner.FindSessionStore(rename.volume)))
-        { result.error = "VolumeQuotaReservePlanOrJournalBindingMismatch"; return result; }
-    }
+    if (!VolumeMetadataPlanAccess::Matches(plan, owner.FindSessionStore(rename.volume)))
+    { result.error = "VolumeRenamePlanChanged"; return result; }
     const auto fault = [&](std::string_view stage) { return plan.fault_hook_for_tests && plan.fault_hook_for_tests(stage); };
     bool acceptance_started = false;
     std::uint64_t sequence = 0;
@@ -553,21 +312,7 @@ Result ApplyVolumeMetadata(Owner& owner, TransactionManager& journal, VolumeRena
                 // Last source/identity/census proof while the coordinator still
                 // holds serialization and before a byte enters accepted WAL.
                 const auto* live = owner.FindSessionStore(rename.volume);
-                if (!live) return Fail(error,"VolumeQuotaReserveSessionMissing");
-                if (rename.quota_reserve) {
-                    // Commit already holds serialization. Use its current full
-                    // checkpoint membership; never reacquire the census mutex.
-                    const auto* checkpoint=live->AuthoritativeAppleCheckpointView();
-                    if(!checkpoint)return Fail(error,"VolumeQuotaReserveCheckpointMissing");
-                    for(const auto& volume:checkpoint->volumes) {
-                        const auto* peer=owner.FindSessionStore(volume.superblock.object_id);
-                        if(peer && (peer->HasUncommittedAllocatorState() || peer->IsRecoveryRequired() ||
-                            (volume.superblock.object_id!=rename.volume && (peer->PendingMutationCount() ||
-                            peer->PendingAllocationCount() || peer->PendingDeallocationCount() ||
-                            peer->PendingObjectMapUpdateCount() || peer->PendingBtreeRecordCount() || peer->PendingPayloadByteEstimate()))))
-                            return Fail(error,"VolumeQuotaReserveActiveSessionReservation");
-                    }
-                }
+                if (!live) return Fail(error,"VolumeRenameSessionMissing");
                 if (!ValidateVolumeMetadataMutation(*live, requests[0], error)) return false;
                 TransactionManager::MutationIntent intent;
                 intent.kind = rename.quota_reserve ? TransactionManager::MutationKind::SetVolumeQuotaReserve : TransactionManager::MutationKind::RenameVolume; intent.path = L"\\";
@@ -639,18 +384,10 @@ static std::optional<bool> ReplayVolumeMetadata(Owner& owner, TransactionManager
     if (!found) return std::nullopt;
     if (!owner.CheckpointCensusRequired() || transactions.size() != 1 || transactions[0].mutations.size() != 1)
         return Fail(error, "VolumeRenameReplayNotIsolated");
-    if (limits && !QuotaSessionsIdle(owner,error)) return false;
-    if (limits) for (const auto& entry : owner.CheckpointCensusSnapshot())
-        if (entry.volume_object_id != oid && entry.unapplied_accepted_work)
-            return Fail(error, "VolumeQuotaReserveSiblingReplayConflict");
     const auto& tx = transactions[0];
     Store::MutationRequest request; NativeVolumeRename rename;
     if (!VolumeMetadataFromWal(tx.mutations[0], request) || !DecodeNativeVolumeMetadata(request.inline_payload, rename) ||
         rename.volume != oid || rename.checkpoint != tx.preimage_checkpoint_xid) return Fail(error, "VolumeRenameReplayIdentityInvalid");
-    if (rename.quota_reserve) {
-        if (!QuotaJournalMatchesOwner(journal, owner, rename.container_uuid, rename.volume))
-            return Fail(error, "VolumeQuotaReserveReplayJournalIdentityMismatch");
-    }
     std::vector<std::uint64_t> pins;
     if (!journal.LoadRequiredCheckpointXidsSinceCleanup(pins, &error) ||
         !owner.UpdateRequiredCheckpointXids(oid, pins, error, true) || !owner.RefreshSessionForRecovery(oid, error)) return false;

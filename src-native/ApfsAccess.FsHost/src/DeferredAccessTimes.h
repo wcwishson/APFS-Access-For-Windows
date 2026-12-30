@@ -1,7 +1,7 @@
 #pragma once
 
 // Included after the ordinary Windows metadata staging helpers in main.cpp.
-// Queue ownership: mutation_callback_mutex -> short mutex / metadata_mutex
+// Queue ownership: shared change lock -> short mutex / metadata_mutex
 // sections, released before staging or publication. Scheduler state alone uses
 // deferred_commit_mutex. No retained paths or unbound durable records.
 constexpr std::size_t kDeferredAccessTimeMaxInodes = 512;
@@ -10,7 +10,6 @@ constexpr std::chrono::milliseconds kDeferredAccessTimeMaximumDelay{2000};
 
 NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || c->draining_access_times || c->deferred_access_times.empty()) return STATUS_SUCCESS;
     if (!IsNativeMutationWriteEnabled(c) || HasBlockedRecoveryEvidence(*c))
     {
@@ -49,7 +48,11 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
 
     // Preserve the older data transaction's boundary before forming this batch.
     // Never append atime to an unresolved data/namespace transaction.
-    if (HasPendingNativeMutations(c))
+    // Work that is safe in the journal is resolved: the read times join it there and one shared
+    // save writes all of it.
+    std::uint64_t accepted = 0;
+    const bool joins_journal = (!HasPendingNativeMutations(c) || ManifestPendingWorkIsWalAccepted(c, accepted));
+    if (!joins_journal && HasPendingNativeMutations(c))
     {
         const auto status = DrainNativeMutationsByPolicy(c, L"Flush");
         if (!NT_SUCCESS(status) || !FinalizeMutationJournalBestEffort(c, L"DeferredAccessTimePrior"))
@@ -101,7 +104,6 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
         requests.push_back(std::move(request));
     }
 
-    const bool manifest = IsManifestSession(c);
     const auto batch_limit = WindowsAttributeBatchLimit(c, requests.size());
     bool any_staged = false;
     for (std::size_t i = 0; i != requests.size(); ++i)
@@ -115,16 +117,26 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
             &identity, &staged, nullptr, batch_limit, request.payload, i == 0);
         any_staged |= staged;
         if (!recorded) return fail(any_staged);
-        if (!manifest && (identity.object_id != request.object ||
-            !RecordMutationBestEffort(c,
-                apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-                request.path, L"", 0, request.payload.size(), false, 0, 0, &identity, nullptr, request.payload)))
-            return fail(true);
     }
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
     if (c->test_before_deferred_atime_publish) c->test_before_deferred_atime_publish();
 #endif
-    if (manifest)
+    apfsaccess::rw::MetadataStore::PayloadIdentity journaled{};
+    auto joined = ManifestWriteBatchResult::NotEligible;
+    if (joins_journal)
+    {
+        std::vector<apfsaccess::rw::MetadataStore::MutationRequest> expected;
+        for (const auto& request : requests)
+            expected.push_back(NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata,
+                request.path, request.payload.size(), 0, L"", request.payload));
+        joined = AcceptQueuedManifestExactWithWalBestEffort(c, expected, L"DeferredAccessTime", &journaled);
+        if (joined == ManifestWriteBatchResult::Failed) return fail(true);
+    }
+    if (joined == ManifestWriteBatchResult::Accepted)
+    {
+        if (ManifestPendingWorkIsWalAccepted(c, accepted)) RequestDeferredCloseCommit(c, accepted);
+    }
+    else
     {
         // The ordinary binder validates the expectation, stages EVERY queued
         // request under the container coordinator, binds each resulting inode
@@ -133,13 +145,7 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
         const auto& last = requests.back();
         if (!RecordMutationBestEffort(c,
             apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-            last.path, L"", 0, last.payload.size(), false, 0, 0, nullptr, nullptr, last.payload))
-            return fail();
-    }
-    else
-    {
-        const auto status = DrainNativeMutationsByPolicy(c, L"Flush");
-        if (!NT_SUCCESS(status) || !FinalizeMutationJournalBestEffort(c, L"DeferredAccessTime"))
+            last.path, L"", 0, last.payload.size(), false, 0, last.payload))
             return fail();
     }
     {
@@ -149,6 +155,7 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
             auto times = VisibleInodeTimes(*entry.node);
             times.access_time_utc = entry.time;
             SetVisiblePayloadMetadataLocked(entry.node, entry.node->file_size, times);
+            entry.node->times_generation = (std::max)(entry.node->times_generation, journaled.generation);
             entry.node->deferred_access_time = 0;
             if (entry.owner)
             {
@@ -160,14 +167,12 @@ NTSTATUS DrainDeferredAccessTimeBatch(MountContext* c)
         }
     }
     c->deferred_access_times.clear();
-#endif
     return STATUS_SUCCESS;
 }
 
 NTSTATUS DrainDeferredAccessTimes(MountContext* c)
 {
     LatencySpan latency(TraceFor(c), "atime.drain");
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || c->draining_access_times) return STATUS_SUCCESS;
     do
     {
@@ -201,13 +206,28 @@ NTSTATUS DrainDeferredAccessTimes(MountContext* c)
         c->deferred_access_time_requested = false;
     }
     c->deferred_commit_cv.notify_all();
-#endif
     return STATUS_SUCCESS;
+}
+
+// "relatime" (the Linux default since 2.6.30): an automatic read updates the
+// last-access time only when it is not newer than the last modification or
+// status change, or is at least a day old. Otherwise the stored value is
+// already current enough and no metadata change (or APFS checkpoint) is made.
+// Kill switch: APFSACCESS_STRICT_ATIME=1.
+bool AutomaticAccessTimeIsCurrent(MountContext* c, OpenContext* o)
+{
+    if (!c || !o || !o->node) return false;
+    constexpr std::uint64_t kRelatimeWindow = 24ull * 60 * 60 * 10'000'000;  // FILETIME ticks
+    std::lock_guard<std::mutex> names(c->mutex);
+    const auto times = VisibleInodeTimes(*o->node);
+    const auto now = ToFileTimeValue(UtcNow());
+    return times.access_time_utc > times.modification_time_utc &&
+        times.access_time_utc > times.change_time_utc &&
+        now >= times.access_time_utc && now - times.access_time_utc < kRelatimeWindow;
 }
 
 bool TryDeferAutomaticAccessTime(MountContext* c, OpenContext* o)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     // Caller owns the mutation gate and external admission. Unsupported,
     // detached, overlay, legacy and mixed file-data cases retain the old callback.
     const bool regular_file = o->node->node_kind == NodeKind::RegularFile;
@@ -224,7 +244,7 @@ bool TryDeferAutomaticAccessTime(MountContext* c, OpenContext* o)
             {reason, inode_writers, global_writers, pending, o->node->object_id, regular_file});
         return reason == 0;
     };
-    if (!IsDeferCloseCommitsEnabled() || !IsNativeMutationWriteEnabled(c) ||
+    if (!IsNativeMutationWriteEnabled(c) ||
         !c->tx_manager || !c->payload_spool || !ShouldCaptureNativeContentTimes(c) ||
         o->node->object_id == 0) return decision(1);
     if (regular_file || trace)
@@ -236,7 +256,7 @@ bool TryDeferAutomaticAccessTime(MountContext* c, OpenContext* o)
     const bool isolate_regular_reader = regular_file && (global_writers || pending);
     // Only the ordinary binder can give queued manifest requests identities.
     // Bound older work uses the existing drain; unbound prefixes keep fallback.
-    if (isolate_regular_reader && IsManifestSession(c) && ManifestQueuedRequestCount(c) != 0)
+    if (isolate_regular_reader && ManifestQueuedRequestCount(c) != 0)
         return decision(7);
     bool directory_reader = false;
     bool force_drain = false;
@@ -297,7 +317,4 @@ bool TryDeferAutomaticAccessTime(MountContext* c, OpenContext* o)
     // including overflow and overdue debt. Preserve the quiet-volume policy.
     if (force_drain && !directory_reader && !isolate_regular_reader) (void)DrainDeferredAccessTimes(c);
     return decision(0);
-#else
-    return false;
-#endif
 }

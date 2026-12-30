@@ -8,8 +8,3 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.{cs,csproj,props,sln,json,md,ps1}]
-indent_size = 4
-
-[*.sln]
-indent_size = 4

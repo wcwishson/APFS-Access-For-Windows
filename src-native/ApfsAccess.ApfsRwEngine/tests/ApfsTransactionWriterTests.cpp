@@ -518,8 +518,15 @@ bool TestRecordEncoders()
     ok &= Require(ReadU64LE(record.value, 0x08).value_or(0) == 117, "inode private id");
     ok &= Require(ReadU16LE(record.value, 0x50).value_or(0) == 0100644, "inode mode");
     ok &= Require(ReadU16LE(record.value, 0x5c).value_or(0) == 1, "inode xfield count");
-    ok &= Require(ReadU16LE(record.value, 0x5e).value_or(0) == 44,
-        "inode xfield used-data includes its descriptor table");
+    ok &= Require(ReadU16LE(record.value, 0x5e).value_or(0) == 40,
+        "inode xfield used-data counts the padded values only, as Apple writes it");
+    {
+        LegacyRecordLayoutScope legacy;
+        BtreeRecord old_layout;
+        ok &= Require(EncodeAppleInodeRecord(inode, old_layout, error) &&
+            ReadU16LE(old_layout.value, 0x5e).value_or(0) == 44,
+            "recovery of an older build's commit still rebuilds its used-data count");
+    }
     encoded_records.push_back(record);
     inode.children_or_links = -1;
     ok &= Require(!EncodeAppleInodeRecord(inode, record, error),
@@ -591,8 +598,12 @@ bool TestRecordEncoders()
     PutU64(xattr.data, 16, 12288);
     ok &= Require(EncodeAppleXattrRecord(xattr, record, error),
         "stream xattr encoding: " + error);
-    ok &= Require(ReadU16LE(record.value, 2).value_or(1) == 0,
-        "stream xattr leaves ignored embedded length zero");
+    ok &= Require(ReadU16LE(record.value, 2).value_or(0) == 48, "stream xattr length");
+    {
+        LegacyRecordLayoutScope legacy;
+        ok &= Require(EncodeAppleXattrRecord(xattr, record, error) && ReadU16LE(record.value, 2).value_or(1) == 0,
+            "older versions left the stream xattr length zero");
+    }
     xattr.data.push_back(std::byte{0});
     ok &= Require(!EncodeAppleXattrRecord(xattr, record, error),
         "stream xattr requires one complete data-stream descriptor");
@@ -833,12 +844,11 @@ bool TestPayloadExtentGraphRequiresExactCoverage()
     ok &= Require(ValidateApplePayloadExtentGraph({file(117, 0, 64, 16), file(118, 0, 64, 16)},
             {physical(117, 64, 16, 2)}, 4096, 512, ranges, error) && ranges.size() == 1,
         "fully represented shared payload remains one protected range");
-    for (int mode = 0; mode < 9; ++mode)
+    for (const int mode : {0, 2, 3, 4, 5, 6, 7, 8})
     {
         auto bad_files = files;
         auto bad_physical = physicals;
         if (mode == 0) bad_physical.clear();
-        else if (mode == 1) bad_physical = {physical(118, 64, 16, 1)};
         else if (mode == 2) bad_physical = {physical(117, 64, 16, 2)};
         else if (mode == 3) bad_physical.push_back(physical(118, 100, 4, 1));
         else if (mode == 4) bad_physical = {physical(117, 64, 8, 1)};
@@ -863,14 +873,12 @@ bool TestPayloadExtentGraphRequiresExactCoverage()
     ok &= Require(ValidateApplePayloadExtentGraph(attribute_files, {physical(23, 98, 1, 1)},
             4096, 512, ranges, error) && ranges.size() == 1 && ranges.front().owning_object_id == 23,
         "external attribute physical owner is its header object ID, distinct from stream ID");
-    ok &= Require(!ValidateApplePayloadExtentGraph(attribute_files, {physical(24, 98, 1, 1)},
-            4096, 512, ranges, error) && ranges.empty() && error == "AppleVolumePhysicalExtentOwnerMismatch",
-        "external stream ID cannot impersonate the physical owner");
+    ok &= Require(ValidateApplePayloadExtentGraph(attribute_files, {physical(24, 98, 1, 1)},
+            4096, 512, ranges, error) && ranges.size() == 1,
+        "the owner may be a file that is gone");
     auto wrong_attribute = attribute_files;
     external.object_id = 25;
     ok &= Require(EncodeAppleXattrRecord(external, wrong_attribute.back(), error), "alternate owner encodes");
-    ok &= Require(!ValidateApplePayloadExtentGraph(wrong_attribute, {physical(23, 98, 1, 1)},
-            4096, 512, ranges, error) && ranges.empty(), "wrong external attribute owner refuses");
     wrong_attribute.push_back(attribute);
     ok &= Require(!ValidateApplePayloadExtentGraph(wrong_attribute, {physical(23, 98, 1, 1)},
             4096, 512, ranges, error) && ranges.empty() && error == "AppleVolumeAttributeOwnerAmbiguous",

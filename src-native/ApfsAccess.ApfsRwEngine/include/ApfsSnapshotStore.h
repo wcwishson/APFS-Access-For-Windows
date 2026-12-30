@@ -2,8 +2,6 @@
 
 #include "ApfsFormat.h"
 
-namespace apfsaccess::rw { class NativeApfsReader; struct ApplePhysicalExtentRecord; }
-
 namespace apfsaccess::catalog
 {
 // All fields are exact. UUIDs are the existing opaque 32-lowercase-hex format.
@@ -43,48 +41,22 @@ struct ApfsSnapshotInfo
     AppleSnapshotRecord metadata;
 };
 
-// A read-only, exact record bundle. Addresses remain relative to scope's store.
-struct ApfsSnapshotRecords
-{
-    ApfsSnapshotInfo snapshot;
-    AppleCheckpointView checkpoint;
-    AppleSnapshotTreeRecords trees;
-};
-
 class ApfsSnapshotStore final
 {
 public:
-    // All-or-nothing inventory, ordered by snapshot XID. Empty success means a
-    // valid, empty metadata tree and consistent zero APSB/OMAP counts.
-    static bool Enumerate(const RandomAccessSource& source, const ApfsSnapshotScope& scope,
+    // The snapshots of one volume read from its snapshot list alone: the list and,
+    // for each snapshot, its superblock. No object map or file record
+    // is read, so it takes a few blocks for each snapshot at any volume size. For
+    // showing a list and for telling whether snapshots exist; an operation that
+    // removes or reads a snapshot reads it completely. Ordered by XID;
+    // metadata.volume.superblock.space holds the volume's size at that moment.
+    // `store` holds the container from its first block, as `checkpoint` was read.
+    static bool List(const RandomAccessSource& store, const AppleCheckpointView& checkpoint,
+        std::uint64_t volume_oid, std::vector<AppleSnapshotRecord>& out_snapshots, std::string& out_error);
+    // The same list for an exact scope. The object map and root addresses of each
+    // identity stay zero: Apple keeps no object map in a snapshot superblock.
+    static bool List(const RandomAccessSource& source, const ApfsSnapshotScope& scope,
         std::vector<ApfsSnapshotInfo>& out_snapshots, std::string& out_error);
 
-    // Revalidates all identity fields and returns the selected historical trees
-    // captured during that same walk. Preserves source.ReadBudget(); no retry.
-    static bool LoadExactRecords(const RandomAccessSource& source,
-        const ApfsSnapshotIdentity& expected, ApfsSnapshotRecords& out_records,
-        std::string& out_error);
-
-    // Same exact bundle with extentref resolved to a complete NEW view in memory.
-    // Reads each chronological predecessor through LoadExactRecords under one
-    // shared budget, checks every layer against that snapshot's exact mappings.
-    // The raw API above continues to return the original on-disk layer.
-    static bool LoadExactResolvedRecords(const RandomAccessSource& source,
-        const ApfsSnapshotIdentity& expected, ApfsSnapshotRecords& out_records,
-        std::string& out_error);
-
-    // Re-reads authoritative bytes; never treats a cached descriptor as proof.
-    // Mismatched XID/name/root identity fails, without selecting another view.
-    static bool ValidateExact(const RandomAccessSource& source,
-        const ApfsSnapshotIdentity& expected, ApfsSnapshotInfo& out_snapshot,
-        std::string& out_error);
-private:
-    friend class rw::NativeApfsReader;
-    // The strict chronological resolver already validates complete per-view
-    // coverage and clone counts. Only the reader may consume that owned result
-    // directly instead of encoding and validating the same NEW graph again.
-    static bool LoadExactProjectionRecords(const RandomAccessSource& source,
-        const ApfsSnapshotIdentity& expected, ApfsSnapshotRecords& out_records,
-        std::vector<rw::ApplePhysicalExtentRecord>& out_geometry, std::string& out_error);
 };
 } // namespace apfsaccess::catalog

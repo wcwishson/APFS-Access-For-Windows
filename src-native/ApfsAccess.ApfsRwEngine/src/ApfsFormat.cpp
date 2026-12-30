@@ -1,15 +1,16 @@
 #include "ApfsFormat.h"
 #include "ApfsReadOnlyMetadataAdmission.h"
-#include "ApfsEncryptedSnapshotReadContext.h"
-#include "ApfsFusionSnapshotCatalog.h"
-#include "ApfsFusionSpaceman.h"
 #include "ApfsTransactionWriter.h"
 #include "ApfsNameCodec.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <limits>
+#include <numeric>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,7 +22,6 @@ namespace
 
 constexpr std::uint64_t kFletcherModulus = 0xFFFFFFFFull;
 constexpr std::uint32_t kMaxBtreeRecords = 100000;
-constexpr std::size_t kMaxVisitedBlocks = 4096;
 constexpr std::uint64_t kMaxGptEntries = 512;
 constexpr std::size_t kMaxFsOidSlots = 100;
 
@@ -371,6 +371,31 @@ bool ReadBlockAt(
 
 } // namespace
 
+bool BootRecordReplacesGpt(std::span<const std::byte> first_sector)
+{
+    if (first_sector.size() < 512 || first_sector[510] != std::byte{0x55} || first_sector[511] != std::byte{0xaa})
+    {
+        return false;
+    }
+    bool divides = false;
+    for (std::size_t at = 446; at < 510; at += 16)
+    {
+        const auto entry = first_sector.subspan(at, 16);
+        const auto is_zero = [](std::byte value) { return value == std::byte{0}; };
+        if ((entry[0] & std::byte{0x7f}) != std::byte{0})
+        {
+            return false; // The code of a boot sector, not a table.
+        }
+        if (entry[4] == std::byte{0xee})
+        {
+            return false; // It points to the GUID table.
+        }
+        divides |= entry[4] != std::byte{0} && !std::ranges::all_of(entry.subspan(8, 4), is_zero) &&
+            !std::ranges::all_of(entry.subspan(12, 4), is_zero);
+    }
+    return divides;
+}
+
 std::optional<GptLayout> ParseGpt(
     const RandomAccessSource& source, std::uint64_t base_offset, std::uint64_t size_bytes)
 {
@@ -382,6 +407,12 @@ std::optional<GptLayout> ParseGpt(
             header.size() < 92 || !BytesEqual(header, 0, "EFI PART", 8))
         {
             continue;
+        }
+        std::vector<std::byte> first_sector;
+        if (!ReadInto(source, base_offset, static_cast<std::size_t>(sector_size), first_sector) ||
+            BootRecordReplacesGpt(first_sector))
+        {
+            return std::nullopt;
         }
         const auto header_size = ReadU32LE(header, 12).value_or(0);
         const auto stored_crc = ReadU32LE(header, 16).value_or(0);
@@ -512,7 +543,7 @@ std::optional<GptLayout> ParseGpt(
     return std::nullopt;
 }
 
-std::optional<NxSuperblock> ParseNxSuperblock(const std::vector<std::byte>& block)
+std::optional<NxSuperblock> ParseNxSuperblock(const std::vector<std::byte>& block, bool verified)
 {
     if (block.size() < 0xC0 || !BytesEqual(block, 0x20, "NXSB", 4))
     {
@@ -524,7 +555,7 @@ std::optional<NxSuperblock> ParseNxSuperblock(const std::vector<std::byte>& bloc
     {
         return std::nullopt;
     }
-    if (!VerifyObjectChecksum(block, block_size))
+    if (verified && !VerifyObjectChecksum(block, block_size))
     {
         return std::nullopt;
     }
@@ -624,6 +655,7 @@ namespace
 
 constexpr std::uint32_t kCheckpointMapLast = 0x00000001;
 constexpr std::uint32_t kMaxCheckpointAreaBlocks = 65536;
+constexpr std::uint32_t kCheckpointReadBytes = 256u * 1024u; // every save reads these areas several times
 constexpr std::size_t kCheckpointMappingBytes = 0x28;
 
 bool TryBlockOffset(
@@ -710,10 +742,12 @@ bool RingContainsRange(
     return false;
 }
 
-bool VerifyMappedObjectChecksum(
+// Checks the header and the checksum of an object in the checkpoint data area.
+bool VerifyMappedObject(
     const RandomAccessSource& source,
     std::uint64_t store_offset,
     const NxSuperblock& superblock,
+    const CheckpointMapping& mapping,
     std::uint32_t first_relative_block,
     std::uint32_t object_blocks)
 {
@@ -721,24 +755,31 @@ bool VerifyMappedObjectChecksum(
     std::uint64_t stored = 0;
     std::uint64_t sum1 = 0;
     std::uint64_t sum2 = 0;
-    for (std::uint32_t ordinal = 0; ordinal < object_blocks; ++ordinal)
+    std::vector<std::byte> block;
+    std::uint32_t blocks = 0;
+    for (std::uint32_t ordinal = 0; ordinal < object_blocks; ordinal += blocks)
     {
         const auto relative = static_cast<std::uint32_t>(
             (static_cast<std::uint64_t>(first_relative_block) + ordinal) %
             superblock.xp_data_block_count);
+        blocks = (std::min)({object_blocks - ordinal, superblock.xp_data_block_count - relative,
+            kCheckpointReadBytes / superblock.block_size});
         std::uint64_t offset = 0;
-        std::vector<std::byte> block;
         if (!TryBlockOffset(store_offset,
                 superblock.xp_data_base_block + relative,
                 superblock.block_size, offset) ||
-            !ReadInto(source, offset, superblock.block_size, block))
+            !ReadInto(source, offset, static_cast<std::size_t>(blocks) * superblock.block_size, block))
         {
             return false;
         }
         if (ordinal == 0)
         {
             stored = ReadU64LE(block, 0).value_or(0);
-            if (stored == 0 || stored == std::numeric_limits<std::uint64_t>::max())
+            if (stored == 0 || stored == std::numeric_limits<std::uint64_t>::max() ||
+                ReadU64LE(block, 0x08).value_or(0) != mapping.object_id ||
+                ReadU64LE(block, 0x10).value_or(0) != superblock.xid ||
+                ReadU32LE(block, 0x18).value_or(0) != mapping.type ||
+                ReadU32LE(block, 0x1C).value_or(0) != mapping.subtype)
             {
                 return false;
             }
@@ -847,16 +888,7 @@ bool ValidateMappedObject(
     {
         return true;
     }
-    std::vector<std::byte> header;
-    if (!ReadInto(source, object_offset, 32, header) ||
-        ReadU64LE(header, 0x08).value_or(0) != mapping.object_id ||
-        ReadU64LE(header, 0x10).value_or(0) != superblock.xid ||
-        ReadU32LE(header, 0x18).value_or(0) != mapping.type ||
-        ReadU32LE(header, 0x1C).value_or(0) != mapping.subtype)
-    {
-        return false;
-    }
-    return VerifyMappedObjectChecksum(source, store_offset, superblock,
+    return VerifyMappedObject(source, store_offset, superblock, mapping,
         static_cast<std::uint32_t>(relative), object_blocks);
 }
 
@@ -1027,6 +1059,15 @@ std::optional<ContainerCheckpointView> LoadContainerCheckpointView(
     if (!Materialize(source, 0, sizeof(NxSuperblock) + kMaxFsOidSlots * sizeof(std::uint64_t) + 64))
         return std::nullopt;
     auto anchor = ParseNxSuperblock(block_zero);
+    // Losing power while block zero is written can leave a mix of its old and new sectors. It only says
+    // where the checkpoints are, which never changes, and each of them has a checksum of its own.
+    bool torn = false;
+    if (!anchor.has_value())
+    {
+        anchor = ParseNxSuperblock(block_zero, false);
+        torn = anchor.has_value();
+        if (torn && (anchor->xp_desc_block_count == 0 || anchor->spaceman_oid == 0)) anchor.reset();
+    }
     if (!anchor.has_value())
     {
         if (exact_checkpoint_xid.has_value())
@@ -1102,20 +1143,29 @@ std::optional<ContainerCheckpointView> LoadContainerCheckpointView(
             static_cast<std::uint64_t>(anchor->xp_desc_block_count) * sizeof(std::vector<std::byte>)))
         return std::nullopt;
     std::vector<std::vector<std::byte>> descriptor_blocks(anchor->xp_desc_block_count);
-    for (std::uint32_t index = 0; index < anchor->xp_desc_block_count; ++index)
+    std::vector<std::byte> piece;
+    for (std::uint32_t index = 0; index < anchor->xp_desc_block_count;)
     {
+        const auto blocks = (std::min)(anchor->xp_desc_block_count - index, kCheckpointReadBytes / block_size);
         std::uint64_t offset = 0;
         if (!TryBlockOffset(store_offset_bytes, anchor->xp_desc_base_block + index,
                 block_size, offset) ||
-            !ReadBlockAt(source, offset, block_size, descriptor_blocks[index]))
+            !ReadInto(source, offset, static_cast<std::size_t>(blocks) * block_size, piece))
         {
             out_error = "CheckpointDescriptorAreaUnreadable";
             return std::nullopt;
         }
+        for (auto at = piece.begin(); at != piece.end(); at += block_size)
+            descriptor_blocks[index++].assign(at, at + block_size);
     }
 
+    // Newest first: the older ones are only needed when it is damaged.
+    std::vector<std::uint32_t> newest_first(anchor->xp_desc_block_count);
+    std::iota(newest_first.begin(), newest_first.end(), 0u);
+    std::ranges::stable_sort(newest_first, std::greater{},
+        [&](std::uint32_t index) { return ReadU64LE(descriptor_blocks[index], 0x10).value_or(0); });
     std::optional<ContainerCheckpointView> best;
-    for (std::uint32_t index = 0; index < anchor->xp_desc_block_count; ++index)
+    for (const auto index : newest_first)
     {
         auto candidate = BuildCheckpointCandidate(source, store_offset_bytes,
             store_size_bytes, anchor.value(), descriptor_blocks, index, exact_checkpoint_xid);
@@ -1133,10 +1183,10 @@ std::optional<ContainerCheckpointView> LoadContainerCheckpointView(
                 return std::nullopt;
             }
         }
-        if (candidate.has_value() &&
-            (!best.has_value() || candidate->superblock.xid > best->superblock.xid))
+        if (candidate.has_value())
         {
             best = std::move(candidate);
+            if (!exact_checkpoint_xid.has_value()) break;
         }
     }
     if (best.has_value())
@@ -1159,7 +1209,7 @@ std::optional<ContainerCheckpointView> LoadContainerCheckpointView(
         synthetic.superblock_bytes = std::move(block_zero);
         return synthetic;
     }
-    out_error = "CheckpointNoCompleteGeneration";
+    out_error = torn ? "CheckpointBlockZeroInvalid" : "CheckpointNoCompleteGeneration";
     return std::nullopt;
 }
 
@@ -1327,7 +1377,8 @@ static bool ReadBtreeLeafRecordsImpl(const RandomAccessSource& source, std::uint
     pending.push({root_block, policy.root_object_id, true, std::nullopt, root_mapping_xid,
         BtreeRoutingBytes(node_context != nullptr), BtreeRoutingBytes(node_context != nullptr)});
     std::unordered_set<std::uint64_t> visited;
-    if (!source.ReadBudget()) visited.reserve(kMaxVisitedBlocks);
+    // A tree cannot have more nodes than the drive has blocks.
+    const auto node_limit = source.SizeBytes() / block_size;
     std::vector<std::byte> ordinary_block;
     std::span<const std::byte> block;
     bool root_layout_seen = false;
@@ -1356,7 +1407,7 @@ static bool ReadBtreeLeafRecordsImpl(const RandomAccessSource& source, std::uint
             }
             continue;
         }
-        if (visited.size() > kMaxVisitedBlocks)
+        if (visited.size() > node_limit)
         {
             out_error = "CatalogBtreeCycle";
             return false;
@@ -1744,7 +1795,7 @@ static bool ReadBtreeLeafRecordsImpl(const RandomAccessSource& source, std::uint
                     {
                         child_omap.emplace();
                         if (!LoadOmapLookup(source, block_size, child_object_map_oid,
-                                max_xid_hint, false, *child_omap, out_error))
+                                policy.object_map_xid ? policy.object_map_xid : max_xid_hint, false, *child_omap, out_error))
                             return false;
                     }
                     auto mapped = SelectOmapLookup(*child_omap, child_block,
@@ -1796,7 +1847,7 @@ std::optional<OmapValue> ResolveOmapValue(
     std::uint64_t map_oid,
     std::uint64_t oid,
     std::uint64_t max_xid,
-    std::string& out_error, bool strict)
+    std::string& out_error, bool strict, std::uint64_t map_xid)
 {
     BudgetErrorScope budget_error{source, out_error};
     out_error.clear();
@@ -1806,7 +1857,7 @@ std::optional<OmapValue> ResolveOmapValue(
         out_error = "CatalogOmapRequestInvalid";
         return std::nullopt;
     }
-    if (!LoadOmapLookup(source, block_size, map_oid, max_xid, strict, entries, out_error))
+    if (!LoadOmapLookup(source, block_size, map_oid, map_xid ? map_xid : max_xid, strict, entries, out_error))
         return std::nullopt;
     return SelectOmapLookup(entries, oid, max_xid, out_error);
 }
@@ -1932,7 +1983,7 @@ std::optional<OmapValue> SelectOmapLookup(const std::vector<OmapLookupEntry>& en
 }
 } // namespace
 
-std::optional<ApsbVolume> ParseApsb(const std::vector<std::byte>& block)
+std::optional<ApsbVolume> ParseApsb(const std::vector<std::byte>& block, bool kept_by_snapshot)
 {
     if (block.size() < 0x414 || !BytesEqual(block, 0x20, "APSB", 4))
     {
@@ -1971,7 +2022,7 @@ std::optional<ApsbVolume> ParseApsb(const std::vector<std::byte>& block)
     out.features = ReadU64LE(block, 0x28).value_or(0);
     out.readonly_features = ReadU64LE(block, 0x30).value_or(0);
     out.incompatible_features = ReadU64LE(block, 0x38).value_or(0);
-    if (out.object_id == 0 || out.omap_oid == 0 || out.root_oid == 0)
+    if (out.object_id == 0 || (out.omap_oid == 0 && !kept_by_snapshot) || out.root_oid == 0)
     {
         return std::nullopt;
     }
@@ -2320,6 +2371,15 @@ bool BlockRangeFits(
     return start <= limit && count <= limit - start;
 }
 
+const AppleSpacemanChunkView* KnownChunk(const KnownSpaceChunks& known, std::size_t index, const AppleSpacemanChunkView& chunk)
+{
+    if (!known || index >= known->size()) return nullptr;
+    const auto& old = (*known)[index];
+    return !old.allocation_bitmap.empty() && old.xid == chunk.xid && old.start_block == chunk.start_block &&
+        old.block_count == chunk.block_count && old.free_count == chunk.free_count && old.bitmap_block == chunk.bitmap_block &&
+        old.device_index == chunk.device_index ? &old : nullptr;
+}
+
 bool ReadRawAppleBlock(
     const RandomAccessSource& source,
     std::uint32_t block_size,
@@ -2336,6 +2396,29 @@ bool ReadRawAppleBlock(
         block_size, out_bytes) && out_bytes.size() == block_size;
 }
 
+// Blocks that lie close together, read in a few large pieces instead of one by one.
+std::unordered_map<std::uint64_t, std::vector<std::byte>> ReadBlocksTogether(const RandomAccessSource& source,
+    std::uint32_t block_size, std::uint64_t block_count, std::vector<std::uint64_t> blocks)
+{
+    constexpr std::uint64_t MostGap = 8, MostBlocks = 256;
+    std::unordered_map<std::uint64_t, std::vector<std::byte>> out;
+    std::sort(blocks.begin(), blocks.end());
+    std::vector<std::byte> bytes;
+    for (std::size_t i = 0, end; i < blocks.size(); i = end)
+    {
+        for (end = i + 1; end < blocks.size() && blocks[end] - blocks[end - 1] <= MostGap && blocks[end] - blocks[i] < MostBlocks;) ++end;
+        const auto count = blocks[end - 1] - blocks[i] + 1;
+        if (blocks[i] >= block_count || count > block_count - blocks[i] ||
+            !source.Read(blocks[i] * block_size, static_cast<std::size_t>(count * block_size), bytes) || bytes.size() != count * block_size) continue;
+        for (auto at = i; at < end; ++at)
+        {
+            const auto first = bytes.begin() + static_cast<std::ptrdiff_t>((blocks[at] - blocks[i]) * block_size);
+            out.emplace(blocks[at], std::vector<std::byte>(first, first + block_size));
+        }
+    }
+    return out;
+}
+
 bool BitmapBitSet(const std::vector<std::byte>& bitmap, std::uint64_t bit)
 {
     const std::uint64_t byte_index = bit / 8;
@@ -2348,14 +2431,13 @@ std::uint32_t CountBitmapBits(
     const std::vector<std::byte>& bitmap,
     std::uint32_t bit_count)
 {
-    std::uint32_t count = 0;
-    for (std::uint32_t bit = 0; bit < bit_count; ++bit)
+    std::uint32_t count = 0, bit = 0;
+    for (std::uint64_t word; bit_count - bit >= 64 && bit / 8 + sizeof(word) <= bitmap.size(); bit += 64)
     {
-        if (BitmapBitSet(bitmap, bit))
-        {
-            ++count;
-        }
+        std::memcpy(&word, bitmap.data() + bit / 8, sizeof(word));
+        count += static_cast<std::uint32_t>(std::popcount(word));
     }
+    for (; bit < bit_count; ++bit) count += BitmapBitSet(bitmap, bit);
     return count;
 }
 
@@ -2398,45 +2480,6 @@ bool LoadAppleSpacemanOwnershipView(
         out_view = {};
         return false;
     }
-    return true;
-}
-
-bool LoadFusionSpacemanAllocationView(const ApfsFusionStore& store,
-    AppleSpacemanView& out_view, std::string& out_error)
-{
-    BudgetErrorScope budget_error{store, out_error};
-    out_view = {};
-    FusionSpacemanOwnership geometry;
-    if (!LoadFusionSpacemanOwnership(store, geometry, out_error)) return false;
-    std::vector<std::byte> anchor;
-    if (store.TierAheadSkewTolerated() ||
-        !store.Read(0, geometry.block_size, anchor) || anchor != store.Checkpoint().superblock_bytes)
-    { out_error = "FusionAllocationCheckpointRebindRequired"; return false; }
-    if (!LoadAppleSpacemanOwnershipViewImpl(store, store.Checkpoint(), out_view, out_error, &store) ||
-        !store.CheckAvailable(out_error))
-    { out_view = {}; return false; }
-    return true;
-}
-
-bool LoadFusionPlanningAllocation(const ApfsFusionStore& binding,
-    const RandomAccessSource& staged, const ContainerCheckpointView& checkpoint,
-    AppleSpacemanView& view, std::string& error)
-{
-    view = {};
-    BudgetErrorScope budget_error{staged, error};
-    const auto& a = binding.Checkpoint().superblock;
-    const auto& b = checkpoint.superblock;
-    if (a.uuid_hex != b.uuid_hex || a.fusion_uuid != b.fusion_uuid ||
-        a.block_size != b.block_size || a.block_count != b.block_count ||
-        a.xp_desc_base_block != b.xp_desc_base_block || a.xp_desc_block_count != b.xp_desc_block_count ||
-        a.xp_data_base_block != b.xp_data_base_block || a.xp_data_block_count != b.xp_data_block_count ||
-        a.fusion_middle_tree_oid != b.fusion_middle_tree_oid ||
-        a.fusion_writeback_start != b.fusion_writeback_start ||
-        a.fusion_writeback_blocks != b.fusion_writeback_blocks ||
-        !binding.CheckAvailable(error))
-    { error = "FusionPlanningGeometryChanged"; return false; }
-    if (!LoadAppleSpacemanOwnershipViewImpl(staged, checkpoint, view, error, &binding))
-    { view = {}; return false; }
     return true;
 }
 
@@ -2610,6 +2653,12 @@ std::optional<AppleReadOnlyVolumeView> LoadAppleVolumeViewImpl(
 }
 } // namespace
 
+ChunkBits ChunkBits::Full(std::size_t bytes)
+{
+    static const ChunkBits block(Bytes(4096, std::byte{0xff}));
+    return bytes == block.size() ? block : ChunkBits(Bytes(bytes, std::byte{0xff}));
+}
+
 std::optional<AppleCheckpointView> LoadAppleCheckpointView(
     const RandomAccessSource& source,
     std::uint64_t store_offset_bytes,
@@ -2653,24 +2702,6 @@ std::optional<AppleCheckpointView> LoadAppleCheckpointView(
     return view;
 }
 
-std::optional<AppleOmapView> LoadAppleContainerObjectMapView(
-    const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
-    std::string& out_error)
-{
-    BudgetErrorScope budget_error{source, out_error};
-    out_error.clear();
-    const auto& nxsb = checkpoint.superblock;
-    if (checkpoint.checkpoint_map_blocks.empty() || nxsb.spaceman_oid == 0 ||
-        nxsb.xid == 0 || nxsb.block_size < 4096 || nxsb.block_size > 65536 ||
-        (nxsb.block_size & (nxsb.block_size - 1)) != 0 || nxsb.block_count == 0 ||
-        nxsb.block_count > source.SizeBytes() / nxsb.block_size)
-    { out_error = "AppleReadOnlyCheckpointInvalid"; return std::nullopt; }
-    AppleOmapView view;
-    if (!LoadAppleOmap(source, nxsb.block_size, nxsb.omap_oid, nxsb.xid,
-            "AppleContainerOmap", view, out_error, true)) return std::nullopt;
-    return view;
-}
-
 std::optional<AppleReadOnlyVolumeView> LoadAppleReadOnlyVolumeView(
     const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
     std::string& out_error)
@@ -2681,23 +2712,6 @@ std::optional<AppleReadOnlyVolumeView> LoadAppleReadOnlyVolumeView(
         checkpoint.checkpoint_map_blocks.size() * sizeof(std::uint64_t) +
         checkpoint.superblock.fs_oids.size() * sizeof(std::uint64_t) + 128)) return std::nullopt;
     return LoadAppleVolumeViewImpl(source, checkpoint, out_error, true, nullptr);
-}
-
-std::optional<AppleReadOnlyVolumeView> LoadApplePlainTransitionVolumeView(
-    const RandomAccessSource& source, const ContainerCheckpointView& checkpoint,
-    std::string& out_error)
-{
-    BudgetErrorScope budget_error{source, out_error};
-    if (!Materialize(source, 1, sizeof(ContainerCheckpointView) + checkpoint.superblock_bytes.size() +
-        checkpoint.mappings.size() * sizeof(CheckpointMapping) +
-        checkpoint.checkpoint_map_blocks.size() * sizeof(std::uint64_t) +
-        checkpoint.superblock.fs_oids.size() * sizeof(std::uint64_t) + 128)) return std::nullopt;
-    auto view = LoadAppleVolumeViewImpl(source, checkpoint, out_error, true, nullptr, nullptr, nullptr,
-        InactiveFileExtentAdmission::PlainTransition);
-    if (view && (view->volumes.size() != 1 || view->volumes.front().superblock.fs_flags != kFsFlagUnencrypted ||
-        !view->volumes.front().root_tree.object_id))
-    { out_error = "ApplePlainTransitionVolumeProfileUnsupported"; return std::nullopt; }
-    return view;
 }
 
 std::optional<AppleCheckpointView> AppleEncryptedMetadataReadContext::LoadCanonical(
@@ -3062,15 +3076,6 @@ bool AppleEncryptedMetadataReadContext::ReadCanonical(const RandomAccessSource& 
         nullptr, nullptr, nullptr, 0, 0, AppleSnapshotMetadataClass::FileSystemNode, &nodes, routing);
 }
 
-bool LoadAppleSnapshotRecords(const RandomAccessSource& source,
-    const AppleCheckpointView& checkpoint, std::uint64_t volume_oid,
-    std::vector<AppleSnapshotRecord>& out_records, std::string& out_error)
-{
-    AppleSnapshotTreeRecords ignored;
-    return LoadAppleSnapshotRecords(source, checkpoint, volume_oid,
-        out_records, out_error, 0, ignored);
-}
-
 static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
     const AppleCheckpointView& checkpoint, std::uint64_t volume_oid,
     std::vector<AppleSnapshotRecord>& out_records, std::string& out_error,
@@ -3079,7 +3084,7 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
     std::uint64_t filesystem_xid = 0,
     std::vector<AppleSnapshotMetadataClaim>* out_owners = nullptr,
     SnapshotMetadataAdmission admission = SnapshotMetadataAdmission::Strict,
-    const SnapshotNodeFactory& node_factory = {}, const ApfsFusionStore* fusion = nullptr)
+    const SnapshotNodeFactory& node_factory = {})
 {
     BudgetErrorScope budget_error{source, out_error};
     out_records.clear();
@@ -3099,25 +3104,16 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
     const auto& nx = checkpoint.container.superblock;
     if (encrypted && (!node_factory || descriptor_block || nx.block_size != 4096))
         return fail("SnapshotEncryptedContextProfileUnsupported");
-    if (fusion && (&source != static_cast<const RandomAccessSource*>(fusion) || encrypted || descriptor_block || !nx.block_size ||
-        admission != SnapshotMetadataAdmission::ReadOnlyInactiveTreeDefaults ||
-        nx.incompatible_features != (kNxIncompatFusion | kNxSupportedIncompatibleFeaturesMask) ||
-        nx.block_size != fusion->Checkpoint().superblock.block_size ||
-        nx.block_count != fusion->CapacityBytes() / nx.block_size))
-        return fail("SnapshotFusionBoundProfileUnsupported");
     if (nx.block_size == 0 || nx.block_count > source.SizeBytes() / nx.block_size ||
         nx.xid == 0 || (nx.features & ~kNxKnownOptionalFeaturesMask) != 0 ||
         nx.readonly_features != 0 ||
-        (nx.incompatible_features & ~(kNxSupportedIncompatibleFeaturesMask | (fusion ? kNxIncompatFusion : 0))) != 0)
+        (nx.incompatible_features & ~kNxSupportedIncompatibleFeaturesMask) != 0)
         return fail("SnapshotContainerGeometryOrFeaturesUnsupported");
     if ((ReadU32LE(checkpoint.container.superblock_bytes, 0x18).value_or(~0u) &
             ~(kObjectStorageTypeMask | kObjectTypeMask)) != 0 ||
         ReadU32LE(checkpoint.container.superblock_bytes, 0x1C).value_or(~0u) != 0)
         return fail("SnapshotContainerObjectFlagsUnsupported");
-    // Ordinary stores are contiguous. The explicit Fusion store instead keeps
-    // its encoded span and checks each read against the two real member windows.
-    OffsetRandomAccessSource ordinary_store(&source, 0, nx.block_count * nx.block_size);
-    const RandomAccessSource& store = fusion ? source : ordinary_store;
+    OffsetRandomAccessSource store(&source, 0, nx.block_count * nx.block_size);
     const AppleVolumeCheckpointView* live = nullptr;
     for (const auto& volume : checkpoint.volumes)
         if (volume.superblock.object_id == volume_oid)
@@ -3304,7 +3300,7 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
         if (!ReadAppleObject(store, nx.block_size, item.apsb, nx.block_size,
             item.apsb, nx.xid, kObjectPhysical, kObjectTypeFs, 0,
             "SnapshotApsb", snapshot.volume.superblock_object, bytes, out_error)) return false;
-        const auto apsb = ParseApsb(bytes);
+        auto apsb = ParseApsb(bytes, true);
         // Deletion can COW reference metadata without changing the file view.
         if (!apsb || apsb->xid < snapshot.xid || apsb->uuid_hex != live->superblock.uuid_hex ||
             snapshot.volume.superblock_object.type != (kObjectPhysical | kObjectTypeFs))
@@ -3312,6 +3308,10 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
         if (encrypted && !std::equal(metadata_crypto.begin(), metadata_crypto.end(), bytes.begin() + 0x60))
             return fail("SnapshotMetadataCryptoStateChanged");
         if (!SnapshotVolumeSupported(bytes, *apsb, out_error, admission)) return false;
+        // Apple leaves these empty: the object map is the volume's, and the snapshot's record names
+        // the tree of owned data.
+        if (!apsb->omap_oid) apsb->omap_oid = live->superblock.omap_oid;
+        if (!apsb->extentref_tree_oid) { apsb->extentref_tree_oid = item.extent; apsb->extentref_tree_type = item.extent_type; }
         snapshot.volume.superblock = *apsb;
         if (!AppendSnapshotOwner(source, owners, volume_oid, apsb->omap_oid,
             snapshot.xid, nx.xid, snapshot.volume.superblock_object,
@@ -3357,7 +3357,7 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
         }
         AppleObjectLocation extent;
         if (!ReadAppleObject(store, nx.block_size, item.extent, nx.block_size,
-            item.extent, apsb->xid, kObjectPhysical, kObjectTypeBtree,
+            item.extent, nx.xid, kObjectPhysical, kObjectTypeBtree,
             kObjectTypeBlockRefTree, "SnapshotExtentTree", extent, bytes, out_error)) return false;
         snapshot.volume.extentref_tree = extent;
         // Validate complete referenced trees now; no validated descriptor may
@@ -3376,8 +3376,9 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
         }
         if (captured) captured->filesystem = std::move(records);
         else if (encrypted) WipeSnapshotRecords(records);
+        // It is newer than the snapshot once it took over the data of a deleted one.
         if (!ReadSnapshotTree(store, nx.block_size, extent, snapshot.volume.object_map,
-            apsb->xid, nx.xid, records, out_error, false, footprint,
+            nx.xid, nx.xid, records, out_error, false, footprint,
             captured ? &captured->extentref_blocks : nullptr,
             owners, volume_oid, snapshot.xid, AppleSnapshotMetadataClass::ExtentReferenceNode, nullptr, {}, encrypted)) return false;
         if (captured) captured->extentref = std::move(records);
@@ -3398,87 +3399,6 @@ static bool LoadAppleSnapshotRecordsImpl(const RandomAccessSource& source,
     if (out_catalog) *out_catalog = std::move(catalog);
     if (out_owners) *out_owners = std::move(owner_claims);
     return true;
-}
-
-bool AppleEncryptedSnapshotReadContext::LoadCatalogCanonical(const RandomAccessSource& source,
-    const AppleCheckpointView& checkpoint, std::uint64_t volume_oid, AppleEncryptedSnapshotReadContext& context,
-    AppleSnapshotCatalogRecords& output, std::vector<AppleSnapshotMetadataClaim>& owners, std::string& error)
-{
-    AppleSnapshotTreeRecords ignored;
-    std::vector<AppleSnapshotRecord> inventory;
-    const SnapshotNodeFactory factory = [&](const AppleVolumeCheckpointView& volume, std::uint64_t selection, std::string& detail) {
-        return context.CreateCanonicalNodeReader(source, checkpoint.container, volume, selection, detail);
-    };
-    if (!LoadAppleSnapshotRecordsImpl(source, checkpoint, volume_oid, inventory, error, 0, ignored,
-        &output, 0, 0, &owners, SnapshotMetadataAdmission::EncryptedReadOnly, factory)) return false;
-    output.inventory = std::move(inventory);
-    return true;
-}
-
-std::optional<OmapValue> AppleEncryptedSnapshotReadContext::ResolveCanonicalMapping(const RandomAccessSource& source,
-    const ContainerCheckpointView& checkpoint, const AppleVolumeCheckpointView& volume,
-    std::uint64_t selection, std::uint64_t oid, std::string& error)
-{
-    const auto mapping = ResolveAppleOmapValue(source, checkpoint.superblock.block_size, volume.object_map,
-        oid, selection, "SnapshotEncryptedFsOmap", error, checkpoint.superblock.xid, true, true, true);
-    if (!mapping) return {};
-    if (mapping->flags != 4 || mapping->size != 4096 || !mapping->xid || mapping->xid > selection ||
-        mapping->physical_block >= checkpoint.superblock.block_count)
-    { error = "SnapshotEncryptedFsMappingUnsupported"; return {}; }
-    return mapping;
-}
-
-bool LoadAppleFusionReadOnlySnapshotCatalog(const ApfsFusionStore& source,
-    std::uint64_t exact_checkpoint_xid, std::uint64_t volume_oid, const std::string& volume_uuid_hex,
-    AppleSnapshotCatalogRecords& output, std::vector<AppleSnapshotMetadataClaim>& owners, std::string& error)
-{
-    output = {}; owners.clear(); error.clear();
-    BudgetErrorScope budget_error{source, error};
-    const auto& bound = source.Checkpoint().superblock;
-    if (!exact_checkpoint_xid || exact_checkpoint_xid > bound.xid || !volume_oid || volume_uuid_hex.empty() ||
-        !source.CheckAvailable(error))
-    { if (error.empty()) error = "SnapshotFusionExactSelectionRequired"; return false; }
-    auto checkpoint = LoadContainerCheckpointView(source, 0, source.CapacityBytes(), error, exact_checkpoint_xid);
-    if (!checkpoint) return false;
-    const auto& nx = checkpoint->superblock;
-    if (nx.uuid_hex != bound.uuid_hex || nx.fusion_uuid != bound.fusion_uuid ||
-        nx.block_size != bound.block_size || nx.block_count != bound.block_count ||
-        nx.xp_desc_base_block != bound.xp_desc_base_block || nx.xp_desc_block_count != bound.xp_desc_block_count ||
-        nx.xp_data_base_block != bound.xp_data_base_block || nx.xp_data_block_count != bound.xp_data_block_count ||
-        nx.fusion_middle_tree_oid != bound.fusion_middle_tree_oid || nx.fusion_writeback_start != bound.fusion_writeback_start ||
-        nx.fusion_writeback_blocks != bound.fusion_writeback_blocks ||
-        (nx.xid == bound.xid && checkpoint->superblock_bytes != source.Checkpoint().superblock_bytes))
-    { error = "SnapshotFusionCheckpointBindingMismatch"; return false; }
-    auto read = LoadAppleReadOnlyVolumeView(source, std::move(*checkpoint), error);
-    if (!read) return false;
-    const auto matches = std::count_if(read->volumes.begin(), read->volumes.end(), [&](const auto& volume) {
-        return volume.superblock.object_id == volume_oid && volume.superblock.uuid_hex == volume_uuid_hex;
-    });
-    if (matches != 1 || std::count_if(read->volumes.begin(), read->volumes.end(), [&](const auto& volume) {
-        return volume.superblock.uuid_hex == volume_uuid_hex;
-    }) != 1) { error = "SnapshotFusionVolumeBindingMismatch"; return false; }
-    AppleCheckpointView canonical;
-    canonical.container = std::move(read->container); canonical.container_object_map = std::move(read->container_object_map);
-    canonical.volumes = std::move(read->volumes);
-    AppleSnapshotCatalogRecords result;
-    std::vector<AppleSnapshotRecord> inventory;
-    AppleSnapshotTreeRecords unused;
-    std::vector<AppleSnapshotMetadataClaim> claims;
-    if (!LoadAppleSnapshotRecordsImpl(source, canonical, volume_oid, inventory, error, 0, unused, &result,
-        0, 0, &claims, SnapshotMetadataAdmission::ReadOnlyInactiveTreeDefaults, {}, &source) ||
-        !source.CheckAvailable(error)) return false;
-    result.inventory = std::move(inventory);
-    output = std::move(result); owners = std::move(claims);
-    return true;
-}
-
-bool LoadAppleSnapshotRecords(const RandomAccessSource& source,
-    const AppleCheckpointView& checkpoint, std::uint64_t volume_oid,
-    std::vector<AppleSnapshotRecord>& out_records, std::string& out_error,
-    std::uint64_t exact_snapshot_xid, AppleSnapshotTreeRecords& out_trees) {
-    return LoadAppleSnapshotRecordsImpl(source, checkpoint, volume_oid,
-        out_records, out_error, exact_snapshot_xid, out_trees, nullptr, 0, 0, nullptr,
-        SnapshotMetadataAdmission::Strict);
 }
 
 bool LoadAppleSnapshotCatalog(const RandomAccessSource& source,

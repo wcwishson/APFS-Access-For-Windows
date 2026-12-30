@@ -1,0 +1,27 @@
+[package]
+name = "apfs-backend"
+description = "APFS Access native backend (port of ApfsAccess.Backend.Native): file protocols, shared state, recovery storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+apfs-ipc = { path = "../apfs-ipc" }
+apfs-json = { path = "../apfs-json" }
+apfs-model = { path = "../apfs-model" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+getrandom = "0.4"
+tokio-util = "0.7"
+apfs-win = { path = "../apfs-win" }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

@@ -1,11 +1,10 @@
 #include "ApfsEncryptedReadSession.h"
-#include "ApfsEncryptedSnapshotReadContext.h"
-#include "ApfsSoftwareKeybagEra.h"
-#include "SoftwareEncryptedRetentionAuthority.h"
+#include "MappingCache.h"
 #include "InodeMetadataPatch.h"
 #include "ApfsFormat.h"
 #include "ApfsExtendedRecordCodec.h"
 #include "ApfsEncryptedWriteTransform.h"
+#include "EncryptedCheckpoint.h"
 #include "EncryptedDeltaData.h"
 #include "EncryptedDeltaTree.h"
 #include "AppleSpacemanAllocator.h"
@@ -119,6 +118,7 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
     mutable Error failure = Error::None;
     mutable Error source_failure = Error::None;
     PasswordUnlockResult key;
+    std::vector<std::uint64_t> keybag_blocks; // Known to views that can plan changes.
     ContainerCheckpointView checkpoint;
     ApsbVolume volume;
     crypto::SecureBytes node;
@@ -178,7 +178,6 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
         files.clear(); namespace_ready = false;
     }
     ~Impl() { ReleaseNode(); ClearMetadata(); }
-
 
     bool Fail(Error error) const {
         if (failure == Error::None) failure = error;
@@ -283,10 +282,11 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
             return Fail(Error::MetadataIntegrityFailure);
         return Read(block * bs, bs, out);
     }
+    MappingCache mappings;
     std::optional<OmapValue> Mapping(std::uint64_t map, std::uint64_t oid, std::uint64_t xid)
     {
         std::string detail;
-        auto value = ResolveOmapValue(*this, checkpoint.superblock.block_size, map, oid, xid, detail, true);
+        auto value = mappings.Find(*this, checkpoint.superblock.block_size, map, oid, xid, detail);
         if (!value)
         {
             Fail(budget->Failed() ? Error::ResourceLimit :
@@ -301,20 +301,19 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
         { Fail(Error::MetadataIntegrityFailure); return {}; }
         return value;
     }
+    // Decrypted at once: Windows lets a program lock only little memory.
+    static constexpr std::size_t piece_bytes = 16384;
     bool Transform(std::span<const std::byte> cipher, std::uint64_t first_unit,
         std::span<std::byte> plain)
     {
         if (cipher.empty() || cipher.size() % 512 || plain.size() != cipher.size() ||
             cipher.size() / 512 - 1 > UINT64_MAX - first_unit)
             return Fail(Error::UnsupportedEncryptionLayout);
-        for (std::size_t offset = 0; offset < cipher.size(); offset += 512)
+        for (std::size_t offset = 0; offset < cipher.size(); offset += piece_bytes)
         {
-            if (!Charge(0, 512)) return false;
-            const auto unit = first_unit + offset / 512;
-            std::array<std::byte, 16> tweak{};
-            for (unsigned i = 0; i < 8; ++i) tweak[i] = static_cast<std::byte>(unit >> (8 * i));
-            auto result = crypto::XtsTransform(key.xts_key.Bytes(), tweak, cipher.subspan(offset, 512),
-                crypto::XtsDirection::Decrypt);
+            const auto part = cipher.subspan(offset, (std::min)(cipher.size() - offset, piece_bytes));
+            if (!Charge(0, part.size())) return false;
+            auto result = crypto::XtsSectors(key.xts_key.Bytes(), first_unit + offset / 512, part, crypto::XtsDirection::Decrypt);
             if (!result) return Fail(CryptoErrorFor(result.error));
             std::copy(result.bytes.Bytes().begin(), result.bytes.Bytes().end(), plain.begin() + offset);
         }
@@ -373,11 +372,11 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
     }
     void ReleaseNode() noexcept override { node.Clear(); Wipe(node_ciphertext); }
 
-    bool Initialize()
+    bool Initialize(std::optional<ContainerCheckpointView> selected = {})
     {
         if (!Check() || !key) return false;
         std::string detail;
-        auto selected = LoadContainerCheckpointView(*this, 0, source_size, detail, key.checkpoint_xid);
+        if (!selected) selected = LoadContainerCheckpointView(*this, 0, source_size, detail, key.checkpoint_xid);
         if (!selected) return Fail(budget->Failed() ? Error::ResourceLimit : Error::MetadataIntegrityFailure);
         checkpoint = std::move(*selected);
         const auto& nx = checkpoint.superblock;
@@ -488,7 +487,7 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
                     return Fail(Error::MetadataIntegrityFailure);
                 const auto mode = inode.mode & 0170000;
                 if ((mode != 0100000 && mode != 0040000 && mode != 0120000) || (inode.bsd_flags & rw::kAppleBsdCompressedFlag) ||
-                    (inode.internal_flags & ~(rw::kAppleInodeSparseFlag | kInodeHasResourceFork | kInodeNoResourceFork)) ||
+                    (inode.internal_flags & ~(rw::kAppleInodeSparseFlag | rw::kAppleInodeHasSecurityEa | kInodeHasResourceFork | kInodeNoResourceFork)) ||
                     (inode.internal_flags & (kInodeHasResourceFork | kInodeNoResourceFork)) ==
                         (kInodeHasResourceFork | kInodeNoResourceFork))
                     return Fail(Error::UnsupportedEncryptionLayout);
@@ -527,7 +526,7 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
                 }
                 if (mode == 0040000 || mode == 0120000)
                 {
-                    if (found || (inode.internal_flags & ~kInodeNoResourceFork))
+                    if (found || (inode.internal_flags & ~(rw::kAppleInodeHasSecurityEa | kInodeNoResourceFork)))
                         return Fail(Error::UnsupportedEncryptionLayout);
                 }
                 else if (!found) return Fail(Error::UnsupportedEncryptionLayout);
@@ -930,8 +929,8 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
         if (!size) return Error::None;
         if (size > crypto::SecureBytes::kMaxBytes) return Error::ResourceLimit;
         if (!Charge(0, 2 * static_cast<std::uint64_t>(size))) return failure;
-        auto result = crypto::SecureBytes::Allocate(size);
-        if (!result) return CryptoErrorFor(result.error);
+        std::vector<std::byte> result(size);
+        struct Clear { std::vector<std::byte>& bytes; ~Clear() { Wipe(bytes); } } clear{result};
         const auto bs = checkpoint.superblock.block_size;
         const auto end = offset + size;
         std::vector<std::byte> cipher;
@@ -941,34 +940,28 @@ struct ApfsEncryptedReadSession::Impl final : RandomAccessSource, BtreeNodeReadC
             const auto stop = std::min(end, extent.logical_address + extent.length_bytes);
             if (begin >= stop) continue;
             if (!Check()) return failure;
-            if (!extent.physical_block) continue; // VirtualAlloc output is zero-filled.
+            if (!extent.physical_block) continue;
             auto relative = ((begin - extent.logical_address) / 512) * 512;
             while (relative < stop - extent.logical_address)
             {
                 const auto physical = extent.physical_block * bs + relative;
-                if (!Read(physical, 512, cipher)) return failure;
+                const auto last = (stop - extent.logical_address + 511) / 512 * 512;
+                const auto size_now = static_cast<std::size_t>(std::min<std::uint64_t>(last - relative, piece_bytes));
+                if (!Read(physical, size_now, cipher)) return failure;
                 const auto unit = (extent.crypto_id + relative / bs) * (bs / 512) + (relative % bs) / 512;
-                if (!Charge(0, 512)) return failure;
-                auto sector = crypto::SecureBytes::Allocate(512);
-                if (!sector) return CryptoErrorFor(sector.error);
-                if (!Transform(cipher, unit, sector.bytes.Bytes())) return failure;
-                const auto sector_begin = extent.logical_address + relative;
-                const auto copy_begin = std::max(begin, sector_begin);
-                const auto copy_end = std::min(stop, sector_begin + 512);
-                std::copy_n(sector.bytes.Bytes().begin() + (copy_begin - sector_begin),
-                    static_cast<std::size_t>(copy_end - copy_begin), result.bytes.Bytes().begin() + (copy_begin - offset));
-                relative += 512;
+                if (!Charge(0, size_now)) return failure;
+                const auto piece = crypto::XtsSectors(key.xts_key.Bytes(), unit, cipher, crypto::XtsDirection::Decrypt);
+                if (!piece) return CryptoErrorFor(piece.error);
+                const auto piece_begin = extent.logical_address + relative;
+                const auto copy_begin = std::max(begin, piece_begin);
+                const auto copy_end = std::min(stop, piece_begin + size_now);
+                std::copy_n(piece.bytes.Bytes().begin() + (copy_begin - piece_begin),
+                    static_cast<std::size_t>(copy_end - copy_begin), result.begin() + static_cast<std::ptrdiff_t>(copy_begin - offset));
+                relative += size_now;
             }
         }
         if (!Check()) return failure;
-        std::vector<std::byte> published(result.bytes.Bytes().begin(), result.bytes.Bytes().end());
-        struct ClearUnpublished
-        {
-            std::vector<std::byte>& bytes;
-            ~ClearUnpublished() { Wipe(bytes); }
-        } clear_unpublished{published};
-        if (!Check()) return failure;
-        out = std::move(published);
+        out = std::move(result);
         return Error::None;
     }
 };
@@ -979,6 +972,7 @@ struct AppleEncryptedMetadataReadContext::State : BtreeNodeReadContext
     std::shared_ptr<ApfsEncryptedReadSession::Impl> session;
     std::optional<ContainerCheckpointView> historical_checkpoint;
     std::optional<ApsbVolume> historical_volume;
+    MappingCache mappings;
     std::vector<std::byte> cipher;
     crypto::SecureBytes plain;
     explicit State(std::shared_ptr<ApfsEncryptedReadSession::Impl> value) : session(std::move(value)) {}
@@ -993,7 +987,7 @@ struct AppleEncryptedMetadataReadContext::State : BtreeNodeReadContext
         std::span<const std::byte>& bytes, std::string& error) override
     {
         bytes = {}; ReleaseNode();
-        auto map = ResolveOmapValue(*session, 4096, Volume().omap_oid, oid, Volume().xid, error, true);
+        auto map = mappings.Find(*session, 4096, Volume().omap_oid, oid, Volume().xid, error);
         return map && ReadMappedNode(oid, {physical, map->xid, map->flags, map->size}, root, bytes, error);
     }
     bool ReadMappedNode(std::uint64_t oid, const BtreeVirtualChildMapping& selected, bool root,
@@ -1001,7 +995,7 @@ struct AppleEncryptedMetadataReadContext::State : BtreeNodeReadContext
     {
         bytes = {}; ReleaseNode();
         if (!historical_checkpoint || !session->Check()) return false;
-        auto map = ResolveOmapValue(*session, 4096, Volume().omap_oid, oid, Volume().xid, error, true);
+        auto map = mappings.Find(*session, 4096, Volume().omap_oid, oid, Volume().xid, error);
         if (!map || map->physical_block != selected.physical_block || map->xid != selected.xid ||
             map->flags != selected.flags || map->size != selected.size || map->flags != 4 || map->size != 4096 ||
             !map->xid || map->xid > Volume().xid || map->physical_block >= session->source_size / 4096) {
@@ -1074,86 +1068,6 @@ std::unique_ptr<AppleEncryptedMetadataReadContext> ApfsEncryptedReadSession::Cre
     catch (const std::bad_alloc&) { error = Error::ResourceLimit; return {}; }
 }
 
-std::unique_ptr<AppleEncryptedMetadataReadContext> ApfsEncryptedReadSession::CreateRetainedVerificationContext(
-    std::uint64_t xid, std::string& error)
-{
-    return CreateHistoricalKeybagEraContext(xid, error);
-}
-
-Error ApfsEncryptedReadSession::ValidateRetainedNamespace(AppleEncryptedMetadataReadContext& context,
-    EncryptedNamespaceInfo& output, std::string& error)
-{
-    output = {}; error.clear();
-    std::lock_guard lock(impl_->mutex);
-    impl_->failure = Error::None;
-    auto& state = *context.state_;
-    const auto fail = [&](Error code, const char* detail) {
-        if (error.empty()) error = detail;
-        return code;
-    };
-    if (state.session != impl_)
-        return fail(Error::SourceIdentityMismatch, "RetainedNamespaceContextOwnerMismatch");
-    if (!impl_->Check()) return fail(impl_->failure, "RetainedNamespaceSessionRevoked");
-    if (!state.historical_checkpoint || !state.historical_volume ||
-        !state.Checkpoint().superblock.xid || state.Checkpoint().superblock.xid >= impl_->checkpoint.superblock.xid)
-        return fail(Error::InvalidArgument, "RetainedNamespaceHistoricalSelectionRequired");
-    AppleEncryptedMetadataReadContext::State::NodeScope clear_node{state};
-    try
-    {
-        Impl::RuntimeScope scope(*impl_);
-        if (!state.Bound(*impl_->source, error)) return impl_->failure;
-        auto checkpoint = AppleEncryptedMetadataReadContext::LoadCanonical(*impl_, state.Checkpoint(),
-            state.Volume(), state, error, false);
-        if (!checkpoint) return fail(impl_->Check() ? Error::MetadataIntegrityFailure : impl_->failure,
-            "RetainedNamespaceCanonicalSelectionFailure");
-        const auto volume = std::find_if(checkpoint->volumes.begin(), checkpoint->volumes.end(),
-            [&](const auto& value) { return value.superblock.object_id == state.Volume().object_id; });
-        if (volume == checkpoint->volumes.end() || !state.Selection(checkpoint->container, *volume))
-            return fail(Error::SourceIdentityMismatch, "RetainedNamespaceSelectionMismatch");
-        Records records;
-        if (!AppleEncryptedMetadataReadContext::ReadCanonical(*impl_, checkpoint->container, *volume, state, records.bytes, error))
-            return fail(impl_->Check() ? Error::MetadataIntegrityFailure : impl_->failure,
-                "RetainedNamespaceCanonicalReadFailure");
-        if (!impl_->Charge(1, sizeof(Impl))) return fail(impl_->failure, "RetainedNamespaceBudgetExceeded");
-        Impl projection;
-        projection.projection_authority = impl_.get();
-        projection.source = impl_->source; projection.identity = impl_->identity;
-        projection.revision = impl_->revision; projection.source_size = impl_->source_size;
-        projection.budget = impl_->budget; projection.operation_budget = impl_->operation_budget;
-        projection.checkpoint.superblock.block_size = state.Checkpoint().superblock.block_size;
-        projection.checkpoint.superblock.block_count = state.Checkpoint().superblock.block_count;
-        projection.name_policy = rw::ApfsNamePolicy::FromIncompatibleFeatures(state.Volume().incompatible_features);
-        if (!projection.Project(records.bytes))
-            return fail(projection.failure, projection.failure == Error::UnsupportedEncryptionLayout
-                ? "RetainedNamespaceProfileUnsupported" : "RetainedNamespaceIntegrityFailure");
-        if (!projection.namespace_ready)
-            return fail(Error::NamespaceUnavailable, "RetainedNamespaceUnavailable");
-        if (!state.Bound(*impl_->source, error) || !state.Selection(checkpoint->container, *volume))
-            return fail(impl_->failure == Error::None ? Error::SourceIdentityMismatch : impl_->failure,
-                "RetainedNamespaceFinalBindingMismatch");
-        output = {2, projection.nodes.size(), projection.entries.size(), projection.name_policy};
-        return Error::None;
-    }
-    catch (const std::bad_alloc&) { return fail(Error::ResourceLimit, "RetainedNamespaceAllocationFailed"); }
-    catch (...) { return fail(Error::ReadFailure, "RetainedNamespaceReadFailure"); }
-}
-
-std::unique_ptr<AppleEncryptedMetadataReadContext> ApfsEncryptedReadSession::CreateHistoricalKeybagEraContext(
-    std::uint64_t xid, std::string& error)
-{
-    std::lock_guard lock(impl_->mutex); impl_->failure = Error::None; error.clear();
-    if (!impl_->Check()) { error = "SoftwareKeybagEraSessionRevoked"; return {}; }
-    try {
-        Impl::RuntimeScope scope(*impl_);
-        auto proof = SoftwareKeybagEraAuthority::Prove(*impl_->source, *impl_, impl_->identity, impl_->revision,
-            impl_->key, impl_->checkpoint, impl_->volume, xid, error);
-        if (!proof || !impl_->Check()) return {};
-        return std::unique_ptr<AppleEncryptedMetadataReadContext>(new AppleEncryptedMetadataReadContext(
-            std::make_shared<AppleEncryptedMetadataReadContext::State>(impl_, std::move(proof->checkpoint_), std::move(proof->volume_))));
-    } catch (const std::bad_alloc&) { error = "SoftwareKeybagEraResourceLimit"; return {}; }
-      catch (...) { error = "SoftwareKeybagEraReadFailure"; return {}; }
-}
-
 std::optional<AppleCheckpointView> LoadAppleCheckpointView(const RandomAccessSource& source,
     std::uint64_t offset, std::uint64_t size, std::string& error,
     AppleEncryptedMetadataReadContext& context, std::optional<std::uint64_t> xid)
@@ -1218,83 +1132,24 @@ bool ReadAppleVolumeFileSystemRecords(const RandomAccessSource& source,
     return false;
 }
 
-#ifdef APFSACCESS_ENCRYPTED_COW_TESTING
-namespace encrypted_cow_testing {
-thread_local unsigned fault = 0;
-void SetFault(unsigned value) { fault = value <= 3 ? value : 0; }
-}
-#endif
 #include "EncryptedCowPlanner.h"
-#include "EncryptedReadTransitionRetention.inc"
 
-std::unique_ptr<EncryptedCowOverwrite> ApfsEncryptedReadSession::PrepareCowOverwrite(
-    const ImmutableEncryptedReadSource& expected_source, std::uint64_t xid,
-    std::uint64_t inode, std::uint64_t offset, std::span<const std::byte> replacement, std::string& error,
-    std::span<const std::uint64_t> required_checkpoint_xids)
+std::unique_ptr<EncryptedChange> ApfsEncryptedReadSession::PrepareMutation(
+    const ImmutableEncryptedReadSource& expected_source, const EncryptedMutationRequest& request,
+    std::string& error, bool keep_data)
 {
     std::lock_guard lock(impl_->mutex);
     impl_->failure = Error::None; error.clear();
     try {
         Impl::RuntimeScope scope(*impl_);
         if (!impl_->Check()) { error = "EncryptedCowSessionRevoked"; return {}; }
-        if (&expected_source != impl_->source.get() || xid != impl_->checkpoint.superblock.xid)
-            { error = "EncryptedCowSourceOrCheckpointMismatch"; return {}; }
+        if (&expected_source != impl_->source.get()) { error = "EncryptedCowSourceMismatch"; return {}; }
         Impl::CowPlanner planner(*impl_, error);
-        EncryptedMutationRequest request;
-        request.kind = EncryptedMutationKind::Overwrite; request.inode = inode;
-        request.offset = offset; request.data = replacement;
-        auto result = planner.Prepare(request, required_checkpoint_xids);
-        if (!result && error.empty()) error = "EncryptedCowPreparationFailed";
+        auto result = planner.Prepare(request, keep_data);
+        if (!result && error.empty()) error = "EncryptedCowPreparationFailed:" + std::to_string(static_cast<int>(impl_->failure));
         return result;
     } catch (const std::bad_alloc&) { error = "EncryptedCowResourceLimit"; }
       catch (...) { error = "EncryptedCowPreparationException"; }
-    return {};
-}
-
-std::unique_ptr<EncryptedCowOverwrite> ApfsEncryptedReadSession::PrepareMutation(
-    const ImmutableEncryptedReadSource& expected_source, std::uint64_t xid,
-    const EncryptedMutationRequest& request, std::string& error,
-    std::span<const std::uint64_t> required_checkpoint_xids)
-{
-    std::lock_guard lock(impl_->mutex);
-    impl_->failure = Error::None; error.clear();
-    try {
-        Impl::RuntimeScope scope(*impl_);
-        if (!impl_->Check()) { error = "EncryptedCowSessionRevoked"; return {}; }
-        if (&expected_source != impl_->source.get() || xid != impl_->checkpoint.superblock.xid)
-            { error = "EncryptedCowSourceOrCheckpointMismatch"; return {}; }
-        Impl::CowPlanner planner(*impl_, error);
-        auto result = planner.Prepare(request, required_checkpoint_xids);
-        if (!result && error.empty()) error = "EncryptedCowPreparationFailed";
-        return result;
-    } catch (const std::bad_alloc&) { error = "EncryptedCowResourceLimit"; }
-      catch (...) { error = "EncryptedCowPreparationException"; }
-    return {};
-}
-
-std::unique_ptr<EncryptedCowOverwrite> ApfsEncryptedReadSession::PrepareDeltaMutation(
-    const ImmutableEncryptedReadSource& source, std::uint64_t xid, const EncryptedMutationRequest& request,
-    std::string& error, std::span<const std::uint64_t> required)
-{
-    return PrepareDeltaMutationWithReadPins(source, xid, request, error, required, {});
-}
-
-std::unique_ptr<EncryptedCowOverwrite> ApfsEncryptedReadSession::PrepareDeltaMutationWithReadPins(
-    const ImmutableEncryptedReadSource& source, std::uint64_t xid, const EncryptedMutationRequest& request,
-    std::string& error, std::span<const std::uint64_t> required, std::span<const std::uint64_t> read_pins)
-{
-    std::lock_guard lock(impl_->mutex); impl_->failure = Error::None; error.clear();
-    try {
-        Impl::RuntimeScope scope(*impl_);
-        if (!impl_->Check()) { error = "EncryptedDeltaSessionRevoked"; return {}; }
-        if (&source != impl_->source.get() || xid != impl_->checkpoint.superblock.xid)
-        { error = "EncryptedDeltaSourceOrCheckpointMismatch"; return {}; }
-        Impl::CowPlanner planner(*impl_, error, true);
-        auto result = planner.Prepare(request, required, read_pins);
-        if (!result && error.empty()) error = "EncryptedDeltaPreparationFailed";
-        return result;
-    } catch (const std::bad_alloc&) { error = "EncryptedDeltaResourceLimit"; }
-      catch (...) { error = "EncryptedDeltaPreparationException"; }
     return {};
 }
 ApfsEncryptedReadSession::ApfsEncryptedReadSession(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -1352,22 +1207,7 @@ PasswordUnlockResult ApfsEncryptedReadSession::CopyKeyForImageWriter(Error& erro
 
 std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWriterView(
     std::shared_ptr<const ImmutableEncryptedReadSource> source, const PasswordUnlockResult& key,
-    const PasswordUnlockRequest& admitted, Error& error)
-{
-    return OpenImageWriterView(std::move(source), key, admitted, error, {});
-}
-
-std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWriterView(
-    std::shared_ptr<const ImmutableEncryptedReadSource> source, const PasswordUnlockResult& key,
     const PasswordUnlockRequest& admitted, Error& error, std::shared_ptr<const std::atomic<bool>> cancellation)
-{
-    return OpenImageWriterView(std::move(source), key, admitted, error, std::move(cancellation), 0);
-}
-
-std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWriterView(
-    std::shared_ptr<const ImmutableEncryptedReadSource> source, const PasswordUnlockResult& key,
-    const PasswordUnlockRequest& admitted, Error& error, std::shared_ptr<const std::atomic<bool>> cancellation,
-    std::uint64_t retained_xid)
 {
     error = Error::InvalidArgument;
     try
@@ -1375,11 +1215,10 @@ std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWri
         if (cancellation && cancellation->load()) { error = Error::Cancelled; return {}; }
         if (!source || !key) return {};
         UnlockError inspect_error{};
-        std::uint64_t container_block = 0, volume_block = 0;
-        auto metadata = retained_xid
-            ? InspectPasswordKeybagMetadataAtCheckpoint(*source, key.volume_oid, admitted.length,
-                retained_xid, inspect_error, container_block, volume_block)
-            : InspectPasswordKeybagMetadata(*source, key.volume_oid, admitted.length, inspect_error);
+        std::string detail;
+        auto checkpoint = LoadContainerCheckpointView(*source, 0, source->SizeBytes(), detail);
+        if (!checkpoint) { error = Error::MetadataIntegrityFailure; return {}; }
+        const auto metadata = InspectPasswordKeybagMetadata(*source, *checkpoint, key.volume_oid, admitted.length, inspect_error);
         if (!metadata) { error = Error::MetadataIntegrityFailure; return {}; }
         const auto& selected = metadata->selection;
         if (selected.container_uuid != key.container_uuid || selected.volume_uuid != key.volume_uuid ||
@@ -1388,9 +1227,6 @@ std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWri
             selected.volume_bag.oid != admitted.volume_bag.oid || selected.volume_bag.xid != admitted.volume_bag.xid ||
             std::find(metadata->users.begin(), metadata->users.end(), key.user_uuid) == metadata->users.end())
         { error = Error::SourceIdentityMismatch; return {}; }
-        std::string detail;
-        auto checkpoint = LoadContainerCheckpointView(*source, 0, source->SizeBytes(), detail, selected.checkpoint_xid);
-        if (!checkpoint) { error = Error::MetadataIntegrityFailure; return {}; }
         auto volumes = LoadAppleReadOnlyVolumeView(*source, *checkpoint, detail);
         if (!volumes) { error = Error::MetadataIntegrityFailure; return {}; }
         const auto volume = std::find_if(volumes->volumes.begin(), volumes->volumes.end(),
@@ -1409,7 +1245,8 @@ std::unique_ptr<ApfsEncryptedReadSession> ApfsEncryptedReadSession::OpenImageWri
         copy.volume_xid = volume->superblock.xid;
         std::copy(key.xts_key.Bytes().begin(), key.xts_key.Bytes().end(), bytes.bytes.Bytes().begin());
         copy.xts_key = std::move(bytes.bytes); copy.error = UnlockError::None;
-        if (!impl->Initialize() || !impl->BindRuntimeLimits()) { error = impl->failure; return {}; }
+        impl->keybag_blocks = {metadata->container_block, metadata->volume_block};
+        if (!impl->Initialize(std::move(checkpoint)) || !impl->BindRuntimeLimits()) { error = impl->failure; return {}; }
         error = Error::None;
         return std::unique_ptr<ApfsEncryptedReadSession>(new ApfsEncryptedReadSession(std::move(impl)));
     }
@@ -1587,5 +1424,4 @@ void ApfsEncryptedReadSession::Close() noexcept
     impl_->ReleaseNode(); impl_->key.xts_key.Clear(); impl_->ClearMetadata();
     impl_->checkpoint = {}; impl_->volume = {}; impl_->source.reset();
 }
-#include "EncryptedSnapshotReadContext.inc"
 } // namespace apfsaccess::catalog

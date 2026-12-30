@@ -22,8 +22,10 @@ bool ParseEncryptedOption(const std::wstring& key, const std::wstring& value, en
 bool ValidateEncryptedArguments(const Arguments& a)
 {
     const auto& o=a.encrypted; const auto& p=a.device;
-    return o.enabled && p.size()>3 && ((p[0]>=L'A' && p[0]<=L'Z') || (p[0]>=L'a' && p[0]<=L'z')) &&
-        p[1]==L':' && (p[2]==L'\\' || p[2]==L'/') && p.find(L':',2)==p.npos &&
+    // An encrypted volume of a drive is only ever read.
+    const bool drive=o.write_root.empty() && apfsaccess::transport::WindowsImageLease::IsDrive(p);
+    return o.enabled && (drive || (p.size()>3 && ((p[0]>=L'A' && p[0]<=L'Z') || (p[0]>=L'a' && p[0]<=L'z')) &&
+        p[1]==L':' && (p[2]==L'\\' || p[2]==L'/') && p.find(L':',2)==p.npos)) &&
         (o.write_root.empty() ? (a.readonly && !a.readwrite) :
             (!a.readonly && a.readwrite && o.write_root.size()>3 &&
                 ((o.write_root[0]>=L'A' && o.write_root[0]<=L'Z') || (o.write_root[0]>=L'a' && o.write_root[0]<=L'z')) &&

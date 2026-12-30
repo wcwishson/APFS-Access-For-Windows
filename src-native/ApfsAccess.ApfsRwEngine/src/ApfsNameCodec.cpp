@@ -387,17 +387,57 @@ ApfsNameError MapUtf8ProcError(utf8proc_ssize_t error)
     return ApfsNameError::NormalizationFailure;
 }
 
-std::uint32_t Crc32cScalar(std::uint32_t crc, std::uint32_t scalar) noexcept
+constexpr auto kCrc32cTable = []
 {
-    for (unsigned int shift = 0; shift < 32; shift += 8)
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t value = 0; value < 256; ++value)
     {
-        crc ^= (scalar >> shift) & 0xffu;
+        auto crc = value;
         for (int bit = 0; bit < 8; ++bit)
         {
             crc = (crc >> 1) ^ ((crc & 1u) != 0 ? 0x82f63b78u : 0u);
         }
+        table[value] = crc;
+    }
+    return table;
+}();
+
+std::uint32_t Crc32cScalar(std::uint32_t crc, std::uint32_t scalar) noexcept
+{
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+    {
+        crc = (crc >> 8) ^ kCrc32cTable[(crc ^ (scalar >> shift)) & 0xffu];
     }
     return crc;
+}
+
+// ASCII is its own normal form and folding only lowers A-Z, so the usual name
+// needs none of the Unicode tables. A drive has every name read several times.
+constexpr bool FoldsCase(const ApfsNamePolicy& policy) noexcept
+{
+    return policy.case_mode == ApfsCaseMode::Insensitive &&
+        policy.normalization_mode == ApfsNormalizationMode::Insensitive;
+}
+
+template <typename Char>
+constexpr Char FoldAscii(Char ch) noexcept
+{
+    return ch >= Char{'A'} && ch <= Char{'Z'} ? static_cast<Char>(ch + ('a' - 'A')) : ch;
+}
+
+bool IsPlainAsciiWindowsName(std::wstring_view name)
+{
+    return name.size() <= ApfsNameCodec::kMaxApfsNameBytes &&
+        std::all_of(name.begin(), name.end(), [](wchar_t ch) { return ch < 0x80; }) &&
+        IsLiteralWindowsName(name);
+}
+
+void AppendAsciiKey(std::wstring_view name, bool fold, std::wstring& key)
+{
+    for (const auto ch : name)
+    {
+        key.push_back(static_cast<wchar_t>(0x0100u + (fold ? FoldAscii(ch) : ch)));
+    }
 }
 
 std::optional<std::uint32_t> DirectoryHash(
@@ -466,6 +506,27 @@ ApfsNameResult<ApfsName> ApfsNameCodec::Decode(
     {
         return Failure<ApfsName>(
             ApfsNameError::InvalidApfsName, "dot components are not file names");
+    }
+
+    if (std::all_of(original.begin(), original.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; }))
+    {
+        ApfsName plain;
+        const std::wstring wide(original.begin(), original.end());
+        plain.windows_display = IsLiteralWindowsName(wide) ? wide : ProjectBytes(utf8);
+        plain.lookup_key.assign(utf8.begin(), utf8.end());
+        if (FoldsCase(policy))
+        {
+            for (auto& item : plain.lookup_key)
+            {
+                item = static_cast<std::byte>(FoldAscii(static_cast<char>(item)));
+            }
+        }
+        if (policy.UsesHashedDirectoryKeys())
+        {
+            plain.directory_hash = DirectoryHash(plain.lookup_key);
+        }
+        plain.original_utf8 = original;
+        return Success(std::move(plain));
     }
 
     std::string full_fold_input;
@@ -541,6 +602,16 @@ ApfsNameResult<ApfsName> ApfsNameCodec::Decode(
 ApfsNameResult<std::string> ApfsNameCodec::EncodeWindowsName(
     std::wstring_view name)
 {
+    if (IsPlainAsciiWindowsName(name))
+    {
+        std::string plain;
+        plain.reserve(name.size());
+        for (const auto ch : name)
+        {
+            plain.push_back(static_cast<char>(ch));
+        }
+        return Success(std::move(plain));
+    }
     const auto exact = ApfsNamePolicy::FromIncompatibleFeatures(0);
     if (StartsWithEscapePrefixInsensitive(name))
     {
@@ -593,6 +664,13 @@ ApfsNameResult<std::wstring> ApfsNameCodec::CanonicalWindowsComponentKey(
     std::wstring_view name,
     const ApfsNamePolicy& policy)
 {
+    if (IsPlainAsciiWindowsName(name))
+    {
+        std::wstring plain;
+        plain.reserve(name.size());
+        AppendAsciiKey(name, FoldsCase(policy), plain);
+        return Success(std::move(plain));
+    }
     const auto encoded = EncodeWindowsName(name);
     if (!encoded.ok())
     {
@@ -622,6 +700,7 @@ ApfsNameResult<std::wstring> ApfsNameCodec::CanonicalWindowsPathKey(
     const ApfsNamePolicy& policy)
 {
     std::wstring key(1, L'\\');
+    key.reserve(path.size() + 1);
     std::size_t cursor = 0;
     while (cursor < path.size() && (path[cursor] == L'\\' || path[cursor] == L'/'))
     {
@@ -637,16 +716,23 @@ ApfsNameResult<std::wstring> ApfsNameCodec::CanonicalWindowsPathKey(
         const auto component = path.substr(cursor, end - cursor);
         if (!component.empty())
         {
-            const auto component_key = CanonicalWindowsComponentKey(component, policy);
-            if (!component_key.ok())
-            {
-                return Failure<std::wstring>(component_key.error, component_key.detail);
-            }
             if (key.size() > 1)
             {
                 key.push_back(L'\\');
             }
-            key.append(*component_key.value);
+            if (IsPlainAsciiWindowsName(component))
+            {
+                AppendAsciiKey(component, FoldsCase(policy), key);
+            }
+            else
+            {
+                const auto component_key = CanonicalWindowsComponentKey(component, policy);
+                if (!component_key.ok())
+                {
+                    return Failure<std::wstring>(component_key.error, component_key.detail);
+                }
+                key.append(*component_key.value);
+            }
         }
         cursor = end;
         while (cursor < path.size() && (path[cursor] == L'\\' || path[cursor] == L'/'))

@@ -24,3 +24,5 @@ message("${test_output}${test_error}")
 if(NOT test_result STREQUAL "0")
     message(FATAL_ERROR "Native file test failed: ${test_result}; evidence: ${run_root}")
 endif()
+# A passed run needs no evidence; a failed one keeps its folder.
+file(REMOVE_RECURSE "${run_root}")

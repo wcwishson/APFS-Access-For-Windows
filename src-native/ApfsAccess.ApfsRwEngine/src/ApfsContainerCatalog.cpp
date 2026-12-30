@@ -1,7 +1,6 @@
 #include "ApfsContainerCatalog.h"
 
 #include "BlockDevice.h"
-#include "ApfsFusionStore.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -37,16 +36,6 @@ std::string StoreIdFor(const std::string& partition_id)
 std::string VolumeIdFor(const std::string& container_hex, std::uint64_t oid)
 {
     return "apfs-vol:" + container_hex + ":" + std::to_string(oid);
-}
-
-bool AppendUnique(std::vector<std::string>& list, const std::string& value)
-{
-    if (std::find(list.begin(), list.end(), value) != list.end())
-    {
-        return false;
-    }
-    list.push_back(value);
-    return true;
 }
 
 bool FinalizeContainer(ApfsContainerDescriptor& container, std::string& out_error)
@@ -114,6 +103,22 @@ struct StoreCheckpoint
     std::optional<AppleCheckpointView> apple;
 };
 
+// The volumes of a container of which at least one is encrypted. Its tree cannot be checked
+// without the password, so this is only good for showing them.
+std::optional<AppleCheckpointView> ListEncryptedContainer(const RandomAccessSource& store)
+{
+    std::string error;
+    const auto container = LoadContainerCheckpointView(store, 0, store.SizeBytes(), error);
+    auto listed = container ? LoadAppleReadOnlyVolumeView(store, *container, error) : std::nullopt;
+    if (!listed || std::ranges::none_of(listed->volumes, [](const auto& volume) {
+            return EncryptionModeFor(volume.superblock.fs_flags) != "none"; })) return std::nullopt;
+    AppleCheckpointView view;
+    view.container = std::move(listed->container);
+    view.container_object_map = std::move(listed->container_object_map);
+    view.volumes = std::move(listed->volumes);
+    return view;
+}
+
 bool LoadStoreCheckpoint(
     const RandomAccessSource& store_view,
     const std::string& what,
@@ -121,11 +126,12 @@ bool LoadStoreCheckpoint(
     StoreCheckpoint& out,
     std::string& out_error)
 {
-    if (policy == CatalogLoadPolicy::StrictApple)
+    if (policy != CatalogLoadPolicy::AllowLegacySynthetic)
     {
         std::string checkpoint_error;
         auto checkpoint = LoadAppleCheckpointView(
             store_view, 0, store_view.SizeBytes(), checkpoint_error);
+        if (!checkpoint && policy == CatalogLoadPolicy::AppleListing) checkpoint = ListEncryptedContainer(store_view);
         if (!checkpoint.has_value())
         {
             out_error = "CatalogCheckpointInvalid:" + what + ":" + checkpoint_error;
@@ -511,59 +517,6 @@ bool ApfsContainerCatalog::CheckAvailable(std::string& error) const
 {
     error.clear(); return !availability_ || availability_(error);
 }
-const AppleReadOnlyVolumeView* ApfsContainerCatalog::TryGetReadOnlyVolumeView() const
-{
-    std::string error;
-    return CheckAvailable(error) && readonly_view_ ? &*readonly_view_ : nullptr;
-}
-bool ApfsContainerCatalog::TryLoadFusion(const ApfsFusionStore& source,
-    const std::string& disk_id, const std::string& device_identifier,
-    ApfsContainerCatalog& out, std::string& error)
-{
-    out = {}; error.clear();
-    if (!source.CheckAvailable(error)) return false;
-    const auto budget = source.ReadBudget();
-    try
-    {
-        ApfsContainerCatalog staged;
-        staged.availability_ = source.RetainAvailabilityLease();
-        staged.disk_id_ = "apfs-disk:" + disk_id;
-        staged.device_identifier_ = device_identifier;
-        staged.disk_size_bytes_ = source.CapacityBytes();
-        staged.stores_.assign(source.Members().begin(), source.Members().end());
-        const auto fail = [&] {
-            std::string availability_error;
-            if (!source.CheckAvailable(availability_error)) error = std::move(availability_error);
-            return false;
-        };
-        auto view = LoadAppleReadOnlyVolumeView(source, source.Checkpoint(), error);
-        if (!view) return fail();
-        auto container = source.Container();
-        container.validation = CatalogValidation::ReadOnlyObjects;
-        for (const auto& volume : view->volumes)
-        {
-            if (!budget->Materialize(1, sizeof(ApfsVolumeDescriptor) + 4096))
-            { (void)source.CheckAvailable(error); return false; }
-            auto descriptor = DescribeVolume(volume.superblock, volume.superblock_object.physical_block, false);
-            if (volume.superblock.fs_flags != kFsFlagUnencrypted) descriptor.read_support = VolumeReadSupport::EncryptionUnsupported;
-            else if ((volume.superblock.features & ~kVolumeKnownOptionalFeaturesMask) || volume.superblock.readonly_features ||
-                (volume.superblock.incompatible_features & ~kVolumeSupportedIncompatibleFeaturesMask))
-                descriptor.read_support = VolumeReadSupport::FeaturesUnsupported;
-            else if (volume.superblock.fext_tree_oid || volume.superblock.fext_tree_type) descriptor.read_support = VolumeReadSupport::FileExtentTreeUnsupported;
-            container.volumes.push_back(std::move(descriptor));
-        }
-        if (!FinalizeContainer(container, error)) return fail();
-        staged.containers_.push_back(std::move(container));
-        staged.readonly_view_ = std::move(view);
-        if (!source.CheckAvailable(error)) return false;
-        out = std::move(staged);
-        return true;
-    }
-    catch (const std::bad_alloc&) { (void)budget->Refuse("ApfsReadBudgetAllocationFailed"); }
-    catch (const std::length_error&) { (void)budget->Refuse("ApfsReadBudgetAllocationFailed"); }
-    (void)source.CheckAvailable(error); return false;
-}
-
 bool ApfsContainerCatalog::TryLoadDevice(
     const rw::BlockDevice& device,
     ApfsContainerCatalog& out_catalog,

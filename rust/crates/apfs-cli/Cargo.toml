@@ -1,0 +1,29 @@
+[package]
+name = "apfs-cli"
+description = "APFS Access command-line program: a thin client of the running app plus read-only image commands"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "apfs-cli"
+path = "src/main.rs"
+
+[dependencies]
+apfs-backend = { path = "../apfs-backend" }
+apfs-ipc = { path = "../apfs-ipc" }
+apfs-json = { path = "../apfs-json" }
+apfs-model = { path = "../apfs-model" }
+apfs-win = { path = "../apfs-win" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

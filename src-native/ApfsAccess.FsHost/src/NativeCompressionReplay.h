@@ -411,7 +411,19 @@ private:
             }, digest) && digest == *proof.preserved_attributes_sha256;
     }
 
+    // Each attempt is a complete byte-for-byte proof. A batch published by a build before 2.0
+    // carries that build's record layout, so it is proven against that layout as well.
     static bool VerifyMetadata(const Trees& before, const Trees& after,
+        const rw::NativeApfsVolumeProjection& original, const rw::NativeApfsVolumeProjection& published,
+        const rw::CompressionRewrite& proof, const Tx::AcceptedTransaction& batch, std::uint64_t allocated,
+        const std::set<std::uint64_t>& retired)
+    {
+        if (VerifyMetadataLayout(before, after, original, published, proof, batch, allocated, retired)) return true;
+        rw::LegacyRecordLayoutScope legacy_records;
+        return VerifyMetadataLayout(before, after, original, published, proof, batch, allocated, retired);
+    }
+
+    static bool VerifyMetadataLayout(const Trees& before, const Trees& after,
         const rw::NativeApfsVolumeProjection& original, const rw::NativeApfsVolumeProjection& published,
         const rw::CompressionRewrite& proof, const Tx::AcceptedTransaction& batch, std::uint64_t allocated,
         const std::set<std::uint64_t>& retired)
@@ -478,7 +490,23 @@ private:
                 reinterpret_cast<const std::byte*>(bytes.data() + bytes.size()));
             value.push_back(std::byte{0});
             expected.extended_fields.push_back({4, 0, std::move(value)});
+            rw::ApplyAppleXfieldFlags(expected.extended_fields.back());
         }
+        else rw::ApplyAppleXfieldFlags(*name);
+        const auto has_attribute = [&](const char* wanted) {
+            for (const auto& record : after.filesystem)
+            {
+                const auto key = catalog::ReadU64LE(record.key, 0).value_or(0);
+                if ((key & 0x0fffffffffffffffULL) != proof.object || (key >> 60) != 4) continue;
+                rw::AppleXattrRecord attribute;
+                std::string attribute_error;
+                if (rw::ApfsExtendedRecordCodec::DecodeXattr(record, attribute, attribute_error) &&
+                    attribute.name_utf8 == wanted) return true;
+            }
+            return false;
+        };
+        rw::ApplyAppleInodeAttributeFlags(expected, has_attribute("com.apple.ResourceFork"),
+            has_attribute("com.apple.system.Security"));
         // Use the native projection for data-stream length/allocation decoding;
         // retain every other byte of the codec's typed extended field. No raw
         // inode byte offsets or competing inode/decmpfs parsers live here.
@@ -503,6 +531,7 @@ private:
             expected.extended_fields.push_back({8, 0, std::vector<std::byte>(40)});
             original_stream = &expected.extended_fields.back();
         }
+        rw::ApplyAppleXfieldFlags(*original_stream);
         if (new_stream->flags != original_stream->flags ||
             !std::equal(new_stream->data.begin() + 16, new_stream->data.end(), original_stream->data.begin() + 16) ||
             UniqueInode(published, proof.object)->logical_size != proof.size ||

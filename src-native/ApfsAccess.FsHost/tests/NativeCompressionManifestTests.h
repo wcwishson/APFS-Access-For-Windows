@@ -83,12 +83,8 @@ struct NativeCompressionManifest266Fixture
             !SortAppleBtreeRecords(volume.extentref_records, AppleBtreeKeyOrder::PhysicalExtent, error) ||
             !WriteFileBytes(fixture.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) ||
             !fixture.Initialize(true)) return false;
-        auto& c = *fixture.context;
-        c.args.write_require_canonical_commit = true;
         sibling.args = ManifestSessionArgs(fixture.image.path, 102,
             Utf8ToWide(fixture.coordinator->ContainerUuidHex()), L"private-beta-266", true);
-        sibling.args.write_require_canonical_commit = true;
-        sibling.args.allow_legacy_scaffold_for_fixtures = false;
         std::wstring mount_error;
         return Require(MountManifestSession(*fixture.coordinator, sibling.args, sibling, mount_error),
             "manifest compression: prepare real second-volume session");

@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <functional>
 #include <optional>
@@ -17,9 +19,6 @@
 
 namespace apfsaccess::rw
 {
-class FusionJournalContinuation;
-class FusionOriginalCapture;
-class FusionCertifiedPredecessor;
 class TransactionManager
 {
 public:
@@ -41,15 +40,11 @@ public:
         SetAllocationSize = 13,
         RestoreDirectoryFromSymbolicLink = 14,
         RewriteCompressedContent = 15,
-        CloneFile = 16,
+        // 16, 21, 22 and 23 are retired; see WriteAheadLog::OperationKind.
         RenameVolume = 17,
         CreateSnapshot = 18,
         DeleteSnapshot = 19,
-        RepairVolumeFileCount = 24,
         SetVolumeQuotaReserve = 20,
-        HardLink = 21,
-        NativeSparse = 22,
-        CloneRange = 23,
     };
 
     struct MutationIntent
@@ -78,6 +73,16 @@ public:
         std::uint64_t cleanup_sequence = 0;
     };
 
+    // Written to the journal just before a save's last step, the switch of the drive to checkpoint
+    // `checkpoint_xid`. If the drive shows exactly that checkpoint after a power cut, every accepted
+    // change up to `accepted_sequence` is on it.
+    struct PublicationNote
+    {
+        std::uint64_t accepted_sequence = 0;
+        std::uint64_t checkpoint_xid = 0;
+        std::array<std::uint8_t, WriteAheadLog::PayloadHashSize> superblock_sha256{};
+    };
+
     struct AcceptedTransaction
     {
         std::uint64_t transaction_id = 0;
@@ -87,14 +92,6 @@ public:
     };
 
     enum class RetainedHistoryCoverage { NoAcceptedHistory, RetainedComplete, Unavailable };
-    struct RetainedAcceptedHistory
-    {
-        RetainedHistoryCoverage coverage = RetainedHistoryCoverage::Unavailable;
-        DurabilityWatermarks watermarks;
-        std::uint64_t writer_lease_generation = 0;
-        std::vector<AcceptedTransaction> cleaned;
-        std::vector<AcceptedTransaction> pending;
-    };
 
     enum class State
     {
@@ -105,6 +102,7 @@ public:
     };
 
     explicit TransactionManager(std::wstring safety_level);
+    bool RemoveCompactionLeftovers() const { return journal_.RemoveCompactionLeftovers(); }
 
     [[nodiscard]] const std::wstring& ConfiguredVolumeIdentity() const noexcept { return volume_identity_; }
     [[nodiscard]] State CurrentState() const noexcept;
@@ -112,18 +110,20 @@ public:
     [[nodiscard]] bool Accept(std::uint64_t preimage_checkpoint_xid = 0);
     [[nodiscard]] bool AcceptForDeferredCommit(
         std::uint64_t* accepted_sequence = nullptr,
-        std::uint64_t preimage_checkpoint_xid = 0);
+        std::uint64_t preimage_checkpoint_xid = 0,
+        bool hold = false);
+    void SetPayloadFlush(std::function<bool()> flush_payload) { journal_.SetPayloadFlush(std::move(flush_payload)); }
+    // Writes the records held back for a shared payload flush. A killed program no longer loses them.
+    [[nodiscard]] bool WriteHeldAcceptances();
     [[nodiscard]] bool WaitForDeferredAcceptanceDurability(
         std::uint64_t accepted_sequence);
     [[nodiscard]] bool FlushDeferredAcceptanceDurabilityNow(
         std::uint64_t accepted_sequence);
-    // Caller holds the journal gate. Unlike the process-local deferred fast
-    // path, also flushes a validated original WAL reopened after interruption.
-    [[nodiscard]] bool FlushAcceptedEvidenceDurability(std::uint64_t accepted_sequence);
+    // How long the oldest accepted change has waited for the disk; zero when none does.
+    [[nodiscard]] std::chrono::milliseconds OldestUnflushedAcceptanceAge() const;
     // Caller holds the journal gate. Flush the validated retained original even
     // when a readable Cleaned marker has already retired all accepted boundaries.
     // Never creates/reseeds evidence; a failed flush poisons this owner.
-    [[nodiscard]] bool FlushRetainedOriginalEvidenceDurability();
     void MarkDeferredAcceptanceDurabilityFailure() noexcept;
     [[nodiscard]] bool CanAddInlinePayload(std::size_t payload_bytes) const noexcept;
     [[nodiscard]] bool CanAcceptWithoutPayloadSpoolFlush() const noexcept;
@@ -135,8 +135,6 @@ public:
     [[nodiscard]] bool FlushPreparedRecords();
     [[nodiscard]] bool MarkApfsDurableThrough(std::uint64_t accepted_sequence);
     [[nodiscard]] bool MarkCleanedThrough(std::uint64_t durable_sequence);
-    // Fresh command owner only: existing strict lease before any canonical collector runs.
-    [[nodiscard]] bool OpenExistingRepairJournal(std::wstring path, std::wstring identity, std::string& error);
     [[nodiscard]] bool OwnsJournalForMaintenance(const std::wstring& path, const std::wstring& identity) const
     { return journal_path_ == path && volume_identity_ == identity && journal_.HasExclusiveWriterLease(); }
     // Caller holds the session journal gate. These observations cannot repair
@@ -144,7 +142,7 @@ public:
     [[nodiscard]] std::uint64_t ObservedJournalWriterLeaseGeneration() const
     { return journal_.ExclusiveWriterLeaseGeneration(); }
     [[nodiscard]] std::uint64_t ObservedJournalAppendLeaseGeneration() const
-    { return journal_.ValidatedAppendLeaseGeneration(true); }
+    { return journal_.ValidatedAppendLeaseGeneration(); }
     // Owner-enrolled canonical journal identity ("apfs-vol:<container>:<oid>"),
     // recorded by the session owner from catalog-resolved owner-known values.
     // The configured volume identity (recovery/legacy form) is never disturbed:
@@ -164,58 +162,14 @@ public:
     // the commit path opens append handles as before. Refuses while another
     // live owner holds the identity.
     bool AcquireJournalOwnership(std::string& error);
-    // Fresh owner only. Acquires ownership and seeds from the original bounded
-    // evidence without entering the legacy startup repair or creation path.
-    bool OpenStartupJournal(std::wstring path, std::wstring identity, std::string& error);
-    // Caller pins every ancestor through authority admission. Empty CREATE_NEW
-    // materialization only, for an idle startup owner with no journal debt.
-    [[nodiscard]] bool MaterializeAbsentStartupJournal(std::string& error);
-    [[nodiscard]] bool MaterializeAbsentProtectedStartupJournal(
-        const std::function<bool()>& census_current, std::string& error);
-    // Existing native WAL shapes for the explicit backup consumer. Capacity only;
-    // role, source, typed staging and publication authority remain with that owner.
-    [[nodiscard]] bool ProtectedBackupMutationCapacityAvailable(
-        const MutationIntent&, std::string& error);
-    [[nodiscard]] bool SnapshotEvidenceCapacityAvailable(const MutationIntent&, std::string& error) const;
-    [[nodiscard]] bool NativeSparseEvidenceCapacityAvailable(const MutationIntent&, std::string& error) const;
-    [[nodiscard]] bool NativeCloneRangeEvidenceCapacityAvailable(const MutationIntent&, std::string& error) const;
-    // Read-only quota check for an idle protected owner and bounded inline
-    // preparation. Includes acceptance/durability/cleanup reserve; grants no
-    // mutation or recovery authority and materializes no absent journal.
-    [[nodiscard]] bool ProtectedAcceptanceCapacityAvailable(
-        std::span<const MutationIntent> mutations, std::string& error) const;
-    // Caller holds the session journal gate through Begin/payload append/Accept.
-    // Sizes one actual typed record plus seven markers without payload I/O.
-    // External payloads supply the genuine next sequence and generation; this
-    // is a capacity observation, not a reservation or recovery authority.
-    [[nodiscard]] bool ProtectedMutationCapacityAvailable(
-        const MutationIntent& mutation, std::string& error);
     // Read-only seeding permits a caller to retain its file fence until ownership is acquired.
     void SetJournalPath(std::wstring journal_path, bool acquire_writer_lease = true);
+    // Configured at mount; read without the caller's tx lock for pressure checks.
+    [[nodiscard]] const std::wstring& JournalPath() const noexcept { return journal_path_; }
+    [[nodiscard]] std::uint64_t JournalMaxBytes() const noexcept { return journal_max_bytes_; }
+    // How much of the journal holds work that is not on the drive yet.
+    [[nodiscard]] std::uint64_t UnsavedJournalBytes();
     void SetVolumeIdentity(std::wstring volume_identity);
-    // Fresh owner only. The caller supplies trusted source/stream identity and
-    // an approved external key directory. Protection and routing cannot change
-    // during this owner's lifetime, including after failed recovery admission.
-    [[nodiscard]] bool OpenProtectedJournal(std::wstring path, std::wstring identity,
-        WriteAheadLog::ProtectedPersistence protection, std::string& error);
-    // Fresh protected startup owner. Preserve exact original evidence without
-    // repair or absent-file creation, while retaining the authenticated lease.
-    [[nodiscard]] bool OpenProtectedStartupJournal(std::wstring path, std::wstring identity,
-        WriteAheadLog::ProtectedPersistence protection, std::string& error);
-    [[nodiscard]] std::optional<std::array<std::byte, 32>> ProtectedSourceBinding() const noexcept
-    { return journal_protection_ ? std::optional{journal_protection_->source_binding} : std::nullopt; }
-    [[nodiscard]] std::optional<std::array<std::byte, 32>> ProtectedJournalIdentity() const noexcept
-    { return journal_protection_ ? std::optional{journal_protection_->journal_identity} : std::nullopt; }
-    // Caller holds the session journal gate for both methods. Capture is a local
-    // authenticated fence, not freshness against rollback. Reconciliation accepts
-    // no caller refs/floors: complete original history supplies every physical ref
-    // and watermark. Retain the expected head outside the rollback domain when
-    // required. Idle protected owner only; no compaction/incomplete-history repair.
-    [[nodiscard]] bool CaptureProtectedOriginalHistoryHead(
-        WriteAheadLog::ProtectedHistoryHead& head, std::string& error);
-    [[nodiscard]] PayloadSpool::ProtectedMaintenanceResult ReconcileProtectedPayloadSpool(
-        PayloadSpool& spool, const WriteAheadLog::ProtectedHistoryHead& expected_original_head,
-        std::string& error);
     [[nodiscard]] bool JournalMatchesVolumeIdentity(const std::wstring& identity) const noexcept
     { return !journal_path_.empty() && volume_identity_ == identity; }
     void SetJournalMaxBytesForTest(std::uint64_t max_bytes);
@@ -230,17 +184,21 @@ public:
     {
         return 64;
     }
-    [[nodiscard]] static constexpr std::size_t MaxCachedCheckpointPinBoundaries() noexcept { return 4096; }
+    // Consecutive boundaries that pin the same checkpoints share one cached run, so an
+    // ordinary burst of accepted changes on one checkpoint uses a single run.
+    [[nodiscard]] static constexpr std::size_t MaxCachedCheckpointPinRuns() noexcept { return 4096; }
     [[nodiscard]] static constexpr std::size_t MaxCachedCheckpointPinEntries() noexcept { return 65536; }
     [[nodiscard]] std::uint64_t NextMutationSequence() const noexcept;
     [[nodiscard]] std::uint64_t LastCommittedSequence() const noexcept;
     [[nodiscard]] DurabilityWatermarks Watermarks() const noexcept;
+    // Covers all work accepted so far. Failing to write it costs nothing but the shortcut after a power cut.
+    bool NotePublication(std::uint64_t checkpoint_xid,
+        const std::array<std::uint8_t, WriteAheadLog::PayloadHashSize>& superblock_sha256);
+    // Notes above the durable watermark, oldest first.
+    [[nodiscard]] const std::vector<PublicationNote>& PublicationNotes() const noexcept { return publication_notes_; }
     [[nodiscard]] bool HasUnappliedAcceptedWork() const noexcept;
     [[nodiscard]] bool RecoveryStateValid() const noexcept;
     [[nodiscard]] bool CanClearRecoveryState() const;
-    // Caller holds the journal gate. No replay, reseed, repair or lease acquisition.
-    // Zero means that this owner cannot prove its current journal fully cleaned.
-    [[nodiscard]] std::uint64_t ValidatedCleanJournalGeneration() const;
     [[nodiscard]] bool LoadUnappliedAcceptedTransactions(
         std::vector<AcceptedTransaction>& transactions,
         std::string* failure_reason = nullptr);
@@ -248,11 +206,6 @@ public:
         std::vector<AcceptedTransaction>& transactions,
         std::string* failure_reason = nullptr,
         WalReadLimits limits = {});
-    // Caller holds the journal gate. Startup owner only; retains the same lease,
-    // reads original evidence without repair/reseed, and never advances fences.
-    // Unavailable means history was pruned, not that pending debt is absent.
-    [[nodiscard]] bool LoadRetainedAcceptedHistory(
-        RetainedAcceptedHistory& history, std::string& error, WalReadLimits limits = {});
     [[nodiscard]] bool LoadRequiredCheckpointXidsSinceCleanup(
         std::vector<std::uint64_t>& checkpoint_xids,
         std::string* failure_reason = nullptr);
@@ -266,7 +219,6 @@ public:
     [[nodiscard]] std::uint64_t DurableJournalAppendMicroseconds() const noexcept;
     [[nodiscard]] std::uint64_t DurableJournalAppendMaxMicroseconds() const noexcept;
     [[nodiscard]] std::uint64_t DeferredWalGroupFlushCount() const noexcept;
-    [[nodiscard]] std::uint64_t DeferredWalGroupFlushMicroseconds() const noexcept;
     [[nodiscard]] std::uint64_t JournalAppendHandleOpenCount() const;
     [[nodiscard]] std::uint64_t JournalAppendHandleFlushCount() const;
     [[nodiscard]] std::uint64_t FinalizationCoverageCacheHitCount() const noexcept;
@@ -281,43 +233,9 @@ public:
     void NotifyStage(const std::string& stage);
 
 private:
-    [[nodiscard]] bool OpenProtectedJournalImpl(std::wstring path, std::wstring identity,
-        WriteAheadLog::ProtectedPersistence protection, bool preserve_evidence, std::string& error);
-    friend class ProtectedJournalContinuation;
-    friend class EncryptedPublicationJournal;
-    [[nodiscard]] bool ReadAuthorizationDispositionHistory(WriteAheadLog::ProtectedHistoryHead&,
-        std::vector<WriteAheadLog::Record>&, std::string& error);
-    // Private staging only: authenticates a typed prepared suffix but leaves
-    // recovery invalid until its real durable abort closes the original WAL.
-    [[nodiscard]] bool SeedAuthorizationPreparedPrefix(
-        const std::vector<WriteAheadLog::Record>&, std::uint64_t writer_generation);
-    [[nodiscard]] bool AppendAuthorizationAbort(const WriteAheadLog::ProtectedHistoryHead&,
-        const WriteAheadLog::Record&, std::string& error);
-#ifdef APFSACCESS_PROTECTED_CONTINUATION_TESTING
-    friend struct ProtectedContinuationTestAccess;
-#endif
-    struct ContinuationSeed
-    {
-        std::uint64_t last_sequence = 0, next_transaction_id = 0;
-        DurabilityWatermarks watermarks;
-    };
-    std::optional<ContinuationSeed> continuation_seed_;
-#ifdef APFSACCESS_PROTECTED_TM_SPOOL_TESTING
-    friend struct ProtectedSpoolBridgeTestAccess;
-#endif
-    [[nodiscard]] bool ProtectedSpoolOwnerValid() const;
-    [[nodiscard]] bool ReadProtectedOriginalHistory(
-        WriteAheadLog::ProtectedHistoryHead& head, std::vector<WriteAheadLog::Record>& records,
-        std::string& error);
     bool CollectAcceptedTransactions(const std::vector<WriteAheadLog::Record>& records,
         bool include_checkpointed_transactions, std::vector<AcceptedTransaction>& transactions,
         std::string* failure_reason);
-    [[nodiscard]] bool CollectRetainedAcceptedTransactions(
-        const std::vector<WriteAheadLog::Record>& records,
-        RetainedAcceptedHistory& history, std::string& error) const;
-    friend class FusionJournalContinuation;
-    [[nodiscard]] bool CaptureFusionOriginalForContinuation(FusionOriginalCapture&, std::string&);
-    [[nodiscard]] bool CompactFusionOriginalForContinuation(const FusionCertifiedPredecessor&, std::string&);
     enum class FinalizationCoverageTrust
     {
         Unknown,
@@ -328,7 +246,8 @@ private:
     [[nodiscard]] bool PersistTransactionBatchLocked(
         const wchar_t* outcome,
         bool durable_flush = true,
-        std::uint64_t preimage_checkpoint_xid = 0);
+        std::uint64_t preimage_checkpoint_xid = 0,
+        bool hold = false);
     [[nodiscard]] bool AppendWatermarkLocked(
         WriteAheadLog::RecordState state,
         std::uint64_t target_sequence);
@@ -375,15 +294,15 @@ private:
     std::wstring journal_path_;
     std::wstring volume_identity_;
     std::wstring canonical_journal_identity_;
-    std::optional<WriteAheadLog::ProtectedPersistence> journal_protection_;
-    bool preserve_startup_evidence_ = false;
     WriteAheadLog journal_;
     std::uint64_t journal_max_bytes_ = 64ull * 1024ull * 1024ull;
+    std::uint64_t journal_saved_bytes_ = 0;
     std::uint64_t next_transaction_id_ = 1;
     std::uint64_t next_sequence_ = 1;
     std::uint64_t last_committed_sequence_ = 0;
     std::uint64_t highest_checkpointed_marker_sequence_ = 0;
     DurabilityWatermarks watermarks_{};
+    std::vector<PublicationNote> publication_notes_;
     bool recovery_state_valid_ = true;
     std::uint64_t current_transaction_id_ = 0;
     std::uint64_t durable_journal_append_count_ = 0;
@@ -394,9 +313,14 @@ private:
     std::mutex deferred_wal_append_mutex_;
     std::uint64_t deferred_wal_pending_sequence_ = 0;
     std::uint64_t deferred_wal_durable_sequence_ = 0;
+    std::chrono::steady_clock::time_point deferred_wal_oldest_unflushed_{};
     std::uint64_t deferred_wal_group_flush_count_ = 0;
     std::uint64_t deferred_wal_group_flush_microseconds_ = 0;
     bool deferred_wal_flush_in_progress_ = false;
+    // Durability waiters inside EnsureDeferredAcceptanceDurability, and how many
+    // more flushes keep the group-commit window after waiters last overlapped.
+    std::uint32_t deferred_wal_waiters_ = 0;
+    std::uint32_t deferred_wal_window_credit_ = 0;
     bool deferred_wal_flush_failed_ = false;
     std::unordered_set<std::uint64_t> accepted_boundaries_;
     std::unordered_set<std::uint64_t> accepted_boundaries_requiring_payload_spool_flush_;
@@ -416,7 +340,13 @@ private:
     bool buffered_prepared_records_have_incomplete_inline_payload_ = false;
     std::unordered_map<std::uint64_t, AcceptedSequenceProof> accepted_transaction_sequences_;
     // Only unresolved boundary XIDs, never mutation or inline payload copies.
-    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> accepted_checkpoint_pins_;
+    struct CheckpointPinRun
+    {
+        std::vector<std::uint64_t> sequences; // Accepted boundaries, ascending.
+        std::vector<std::uint64_t> pins;      // Sorted and unique.
+    };
+    std::deque<CheckpointPinRun> accepted_checkpoint_pins_;
+    std::size_t cached_checkpoint_pin_boundaries_ = 0;
     std::size_t cached_checkpoint_pin_entries_ = 0;
     std::uint64_t checkpoint_pin_census_writer_generation_ = 0;
     bool checkpoint_pin_census_trusted_ = false;

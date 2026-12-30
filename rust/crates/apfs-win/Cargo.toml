@@ -1,0 +1,52 @@
+[package]
+name = "apfs-win"
+description = "APFS Access Win32 layer: guarded host launch, tool runner, drive enumeration"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Child process used by the real-launch tests (job assignment, handle list,
+# environment block, exit codes, ownership release). Plain std, no deps.
+[[bin]]
+name = "apfs-win-test-child"
+path = "tests/support/test_child.rs"
+test = false
+doc = false
+bench = false
+
+[features]
+# Lets the integration tests look inside a guardian.
+test-support = []
+
+[dev-dependencies]
+apfs-win = { path = ".", features = ["test-support"] }
+
+[dependencies]
+serde.workspace = true
+sha2 = "0.11"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Pipes",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_Com",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -23,8 +23,6 @@ constexpr std::size_t kSecurityHeaderBytes = 44;
 constexpr std::size_t kSecurityAceBytes = 24;
 
 // XNU kern_credential.c compatibility GUIDs and kauth_wellknown_guid codes.
-constexpr unsigned char kUserPrefix[] = {0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc, 0xbb, 0xbb, 0xaa, 0xaa};
-constexpr unsigned char kGroupPrefix[] = {0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef};
 
 // Owned decoded metadata is wiped on failure and after move-publication. This
 // covers live bytes; allocator/library scratch and caller-owned outputs remain
@@ -47,12 +45,6 @@ template<class T> struct DecodedCleanup
     T& value;
     ~DecodedCleanup() { WipeDecoded(value); }
 };
-
-bool UnsupportedNumericIdentity(std::uint32_t id)
-{
-    // -1 is the POSIX unchanged-ID sentinel; kauth.h reserves -101 as *_NONE.
-    return id == UINT32_MAX || id == UINT32_MAX - 100;
-}
 
 struct AceBitMapping { std::uint32_t apple; std::uint32_t windows; };
 constexpr AceBitMapping kAceRights[] = {
@@ -263,103 +255,6 @@ bool DecodeTerminatedName(
     return true;
 }
 } // namespace
-
-bool ApfsExtendedRecordCodec::DecodeSecurityPrincipal(
-    const std::array<std::byte, 16>& guid, AppleSecurityPrincipal& out_principal,
-    std::string& out_error)
-{
-    out_error.clear();
-    const auto matches = [&](const auto& prefix) {
-        return std::equal(std::begin(prefix), std::end(prefix), guid.begin(),
-            [](unsigned char a, std::byte b) { return a == std::to_integer<unsigned char>(b); });
-    };
-    AppleSecurityPrincipal decoded;
-    const auto id = ReadSecurityU32(guid, 12);
-    if (matches(kGroupPrefix))
-    {
-        switch (id)
-        {
-        case 0x0c: decoded.kind = ApplePrincipalKind::Everybody; break;
-        case 0xfffffffe: decoded.kind = ApplePrincipalKind::Nobody; break;
-        case 0x0a: decoded.kind = ApplePrincipalKind::Owner; break;
-        case 0x10: decoded.kind = ApplePrincipalKind::Group; break;
-        default: decoded = {ApplePrincipalKind::Gid, id}; break;
-        }
-    }
-    else if (matches(kUserPrefix)) decoded = {ApplePrincipalKind::Uid, id};
-    else return Fail(out_error, "AppleSecurityPrincipalUnsupported");
-    if ((decoded.kind == ApplePrincipalKind::Uid || decoded.kind == ApplePrincipalKind::Gid) &&
-        UnsupportedNumericIdentity(id))
-        return Fail(out_error, "AppleSecurityPrincipalUnsupported");
-    out_principal = decoded;
-    return true;
-}
-
-bool ApfsExtendedRecordCodec::EncodeSecurityPrincipal(
-    const AppleSecurityPrincipal& principal, std::array<std::byte, 16>& out_guid,
-    std::string& out_error)
-{
-    out_error.clear();
-    auto id = principal.id;
-    const bool numeric = principal.kind == ApplePrincipalKind::Uid || principal.kind == ApplePrincipalKind::Gid;
-    if ((numeric && UnsupportedNumericIdentity(id)) || (!numeric && id != 0))
-        return Fail(out_error, "AppleSecurityPrincipalUnsupported");
-    switch (principal.kind)
-    {
-    case ApplePrincipalKind::Uid: break;
-    case ApplePrincipalKind::Gid:
-        if (id == 0x0a || id == 0x0c || id == 0x10 || id == 0xfffffffe)
-            return Fail(out_error, "AppleSecurityPrincipalUnsupported");
-        break;
-    case ApplePrincipalKind::Owner: id = 0x0a; break;
-    case ApplePrincipalKind::Group: id = 0x10; break;
-    case ApplePrincipalKind::Everybody: id = 0x0c; break;
-    case ApplePrincipalKind::Nobody: id = 0xfffffffe; break;
-    default: return Fail(out_error, "AppleSecurityPrincipalUnsupported");
-    }
-    std::array<std::byte, 16> encoded{};
-    const auto* prefix = principal.kind == ApplePrincipalKind::Uid ? kUserPrefix : kGroupPrefix;
-    for (unsigned i = 0; i < 12; ++i) encoded[i] = static_cast<std::byte>(prefix[i]);
-    for (unsigned i = 0; i < 4; ++i) encoded[12 + i] = static_cast<std::byte>((id >> (24 - 8 * i)) & 0xff);
-    out_guid = encoded;
-    return true;
-}
-
-bool ApfsExtendedRecordCodec::ProjectSecurityAce(
-    const AppleSecurityAce& ace, ProjectedSecurityAce& out_ace, std::string& out_error)
-{
-    out_error.clear();
-    ProjectedSecurityAce projected;
-    const auto kind = ace.flags & 0xf;
-    if (kind != 1 && kind != 2) return Fail(out_error, "AppleSecurityAceKindUnsupported");
-    projected.kind = kind == 1 ? ProjectedAceKind::Allow : ProjectedAceKind::Deny;
-    std::uint32_t flags = 0;
-    if (!MapAceBits(ace.flags & ~0xfu, kAceFlags, true, flags))
-        return Fail(out_error, "AppleSecurityAceFlagsUnsupported");
-    projected.ace_flags = static_cast<std::uint8_t>(flags);
-    if (!MapAceBits(ace.rights, kAceRights, true, projected.access_mask))
-        return Fail(out_error, "AppleSecurityAceRightsUnsupported");
-    if (!DecodeSecurityPrincipal(ace.applicable, projected.principal, out_error)) return false;
-    out_ace = projected;
-    return true;
-}
-
-bool ApfsExtendedRecordCodec::UnprojectSecurityAce(
-    const ProjectedSecurityAce& ace, AppleSecurityAce& out_ace, std::string& out_error)
-{
-    out_error.clear();
-    AppleSecurityAce native;
-    if (ace.kind != ProjectedAceKind::Allow && ace.kind != ProjectedAceKind::Deny)
-        return Fail(out_error, "AppleSecurityAceKindUnsupported");
-    if (!MapAceBits(ace.ace_flags, kAceFlags, false, native.flags))
-        return Fail(out_error, "AppleSecurityAceFlagsUnsupported");
-    native.flags |= ace.kind == ProjectedAceKind::Allow ? 1u : 2u;
-    if (!MapAceBits(ace.access_mask, kAceRights, false, native.rights))
-        return Fail(out_error, "AppleSecurityAceRightsUnsupported");
-    if (!EncodeSecurityPrincipal(ace.principal, native.applicable, out_error)) return false;
-    out_ace = native;
-    return true;
-}
 
 bool ApfsExtendedRecordCodec::DecodeSecurity(
     std::span<const std::byte> bytes, AppleSecurityRecord& out_security,

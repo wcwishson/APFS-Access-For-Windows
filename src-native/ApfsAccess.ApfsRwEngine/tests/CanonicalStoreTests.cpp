@@ -1,7 +1,5 @@
 #include "ApfsObjectMapStore.h"
 #include "ApfsSpacemanStore.h"
-#include "ApfsVolumeTreeStore.h"
-#include "BtreeMutationCodec.h"
 
 #include <array>
 #include <cstddef>
@@ -155,41 +153,6 @@ bool Require(bool condition, const std::string& message)
     return true;
 }
 
-bool TestObjectMapCheckpointParserRoundTrip()
-{
-    apfsaccess::rw::ApfsObjectMapStore store;
-    std::vector<apfsaccess::rw::ApfsObjectMapEntry> entries =
-    {
-        { 101, 4096, 4096, 11 },
-        { 102, 8192, 8192, 11 },
-    };
-
-    auto block = BuildObjectMapCheckpointV3Block(entries, 11);
-    std::vector<apfsaccess::rw::ApfsObjectMapEntry> parsed;
-    std::uint64_t xid = 0;
-    return Require(store.TryParseCheckpointV3(block, parsed, xid), "ObjectMap parser should accept valid block") &&
-           Require(xid == 11, "ObjectMap parser should preserve checkpoint xid") &&
-           Require(parsed.size() == entries.size(), "ObjectMap parser should preserve entry count");
-}
-
-bool TestObjectMapCheckpointParserRejectsChecksumMismatch()
-{
-    apfsaccess::rw::ApfsObjectMapStore store;
-    std::vector<apfsaccess::rw::ApfsObjectMapEntry> entries =
-    {
-        { 201, 12288, 4096, 21 },
-    };
-    auto block = BuildObjectMapCheckpointV3Block(entries, 21);
-    if (block.size() > kCheckpointHeaderBytes)
-    {
-        block[kCheckpointHeaderBytes] ^= std::byte{0x7f};
-    }
-
-    std::vector<apfsaccess::rw::ApfsObjectMapEntry> parsed;
-    std::uint64_t xid = 0;
-    return Require(!store.TryParseCheckpointV3(block, parsed, xid), "ObjectMap parser should reject checksum mismatch");
-}
-
 bool TestObjectMapValidatorRejectsAliasedPhysicalAddress()
 {
     apfsaccess::rw::ApfsObjectMapStore store;
@@ -233,208 +196,14 @@ bool TestSpacemanValidatorRejectsAllocationFreeOverlap()
         "Spaceman validator should reject allocation/free overlap");
 }
 
-bool TestSpacemanCheckpointParserRoundTrip()
-{
-    apfsaccess::rw::ApfsSpacemanStore store;
-    std::vector<apfsaccess::rw::ApfsExtent> allocations =
-    {
-        { 24576, 4096 },
-        { 28672, 4096 },
-    };
-    std::vector<apfsaccess::rw::ApfsExtent> free_extents =
-    {
-        { 32768, 4096 },
-    };
-
-    auto block = BuildSpacemanCheckpointV3Block(allocations, free_extents, 55);
-    std::vector<apfsaccess::rw::ApfsExtent> parsed_allocations;
-    std::vector<apfsaccess::rw::ApfsExtent> parsed_free_extents;
-    std::uint64_t xid = 0;
-
-    return Require(
-               store.TryParseCheckpointV3(block, parsed_allocations, parsed_free_extents, xid),
-               "Spaceman parser should accept valid block") &&
-           Require(xid == 55, "Spaceman parser should preserve checkpoint xid") &&
-           Require(parsed_allocations.size() == allocations.size(), "Spaceman parser should preserve allocation count") &&
-           Require(parsed_free_extents.size() == free_extents.size(), "Spaceman parser should preserve free-extent count");
-}
-
-bool TestSpacemanCheckpointParserRejectsChecksumMismatch()
-{
-    apfsaccess::rw::ApfsSpacemanStore store;
-    std::vector<apfsaccess::rw::ApfsExtent> allocations =
-    {
-        { 36864, 4096 },
-    };
-    auto block = BuildSpacemanCheckpointV3Block(allocations, {}, 77);
-    if (block.size() > kCheckpointHeaderBytes)
-    {
-        block[kCheckpointHeaderBytes] ^= std::byte{0x55};
-    }
-
-    std::vector<apfsaccess::rw::ApfsExtent> parsed_allocations;
-    std::vector<apfsaccess::rw::ApfsExtent> parsed_free_extents;
-    std::uint64_t xid = 0;
-    return Require(
-        !store.TryParseCheckpointV3(block, parsed_allocations, parsed_free_extents, xid),
-        "Spaceman parser should reject checksum mismatch");
-}
-
-bool TestVolumeTreeProjectionRoundTrip()
-{
-    apfsaccess::rw::ApfsVolumeTreeStore store;
-
-    std::vector<apfsaccess::rw::BtreeRecord> records;
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeInodeRecord(
-        /*object_id=*/10,
-        /*parent_object_id=*/1,
-        L"docs",
-        /*is_directory=*/true,
-        /*logical_size=*/0,
-        /*data_physical_address=*/0,
-        /*timestamp_utc=*/0,
-        /*xid=*/91));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeInodeRecord(
-        /*object_id=*/11,
-        /*parent_object_id=*/10,
-        L"note.txt",
-        /*is_directory=*/false,
-        /*logical_size=*/1024,
-        /*data_physical_address=*/4096,
-        /*timestamp_utc=*/0,
-        /*xid=*/91));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeDirectoryRecord(
-        /*parent_object_id=*/1,
-        L"docs",
-        /*child_object_id=*/10,
-        /*xid=*/91));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeDirectoryRecord(
-        /*parent_object_id=*/10,
-        L"note.txt",
-        /*child_object_id=*/11,
-        /*xid=*/91));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeExtentRecord(
-        /*object_id=*/11,
-        /*logical_offset=*/0,
-        /*physical_address=*/4096,
-        /*extent_bytes=*/1024,
-        /*xid=*/91));
-
-    apfsaccess::rw::ApfsVolumeTreeProjection projection{};
-    std::wstring error;
-    return Require(
-               store.TryProjectFromBtreeRecords(records, projection, error),
-               "VolumeTree projection should accept coherent inode/directory/extent records") &&
-           Require(error.empty(), "VolumeTree projection should not emit an error on coherent records") &&
-           Require(projection.inode_record_count == 2, "VolumeTree projection should report inode count") &&
-           Require(projection.directory_entry_record_count == 2, "VolumeTree projection should report directory-entry count") &&
-           Require(projection.extent_record_count == 1, "VolumeTree projection should report extent count");
-}
-
-bool TestVolumeTreeProjectionRejectsDirectoryChildMismatch()
-{
-    apfsaccess::rw::ApfsVolumeTreeStore store;
-
-    std::vector<apfsaccess::rw::BtreeRecord> records;
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeInodeRecord(
-        /*object_id=*/20,
-        /*parent_object_id=*/1,
-        L"data.bin",
-        /*is_directory=*/false,
-        /*logical_size=*/2048,
-        /*data_physical_address=*/8192,
-        /*timestamp_utc=*/0,
-        /*xid=*/101));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeDirectoryRecord(
-        /*parent_object_id=*/1,
-        L"mismatch.bin",
-        /*child_object_id=*/20,
-        /*xid=*/101));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeExtentRecord(
-        /*object_id=*/20,
-        /*logical_offset=*/0,
-        /*physical_address=*/8192,
-        /*extent_bytes=*/2048,
-        /*xid=*/101));
-
-    apfsaccess::rw::ApfsVolumeTreeProjection projection{};
-    std::wstring error;
-    const auto ok = store.TryProjectFromBtreeRecords(records, projection, error);
-    return Require(!ok, "VolumeTree projection should reject directory/child inode mismatch") &&
-           Require(error == L"BtreeDirectoryChildMismatch", "VolumeTree mismatch should report BtreeDirectoryChildMismatch");
-}
-
-bool TestVolumeTreeProjectionRejectsExtentInodeMismatch()
-{
-    apfsaccess::rw::ApfsVolumeTreeStore store;
-
-    std::vector<apfsaccess::rw::BtreeRecord> records;
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeInodeRecord(
-        /*object_id=*/30,
-        /*parent_object_id=*/1,
-        L"payload.bin",
-        /*is_directory=*/false,
-        /*logical_size=*/1024,
-        /*data_physical_address=*/12288,
-        /*timestamp_utc=*/0,
-        /*xid=*/111));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeDirectoryRecord(
-        /*parent_object_id=*/1,
-        L"payload.bin",
-        /*child_object_id=*/30,
-        /*xid=*/111));
-    records.push_back(apfsaccess::rw::BtreeMutationCodec::EncodeExtentRecord(
-        /*object_id=*/30,
-        /*logical_offset=*/0,
-        /*physical_address=*/16384,
-        /*extent_bytes=*/1024,
-        /*xid=*/111));
-
-    apfsaccess::rw::ApfsVolumeTreeProjection projection{};
-    std::wstring error;
-    const auto ok = store.TryProjectFromBtreeRecords(records, projection, error);
-    return Require(!ok, "VolumeTree projection should reject extent/inode physical mismatch") &&
-           Require(error == L"BtreeExtentInodeMismatch", "VolumeTree extent mismatch should report BtreeExtentInodeMismatch");
-}
-
-bool TestVolumeTreeNativeEmptyReservation()
-{
-    using namespace apfsaccess::rw;
-    const std::vector<BtreeRecord> records{
-        BtreeMutationCodec::EncodeInodeRecord(30, 1, L"reserved", false, 0, 12288, 0, 111),
-        BtreeMutationCodec::EncodeDirectoryRecord(1, L"reserved", 30, 111),
-        BtreeMutationCodec::EncodeExtentRecord(30, 0, 12288, 32768, 111)};
-    ApfsVolumeTreeStore store;
-    ApfsVolumeTreeProjection projection;
-    std::wstring error;
-    bool ok = Require(!store.TryProjectFromBtreeRecords(records, projection, error),
-        "Legacy projection still rejects extents for an empty file without native allocation authority");
-    ok &= Require(store.TryProjectFromBtreeRecords(records, projection, error, {{30, 32768}}) &&
-        projection.inode_record_count == 1 && projection.extent_record_count == 1,
-        "Native allocation provides the separate bound for reserved extents");
-    ok &= Require(!store.TryProjectFromBtreeRecords(records, projection, error, {{30, 65536}}),
-        "Native reservation cannot exceed its backing extent coverage");
-    ok &= Require(!store.TryProjectFromBtreeRecords(records, projection, error, {{31, 32768}}),
-        "Native allocation cannot refer to a missing inode");
-    return ok;
-}
-
 } // namespace
 
 int main()
 {
     bool ok = true;
-    ok &= TestObjectMapCheckpointParserRoundTrip();
-    ok &= TestObjectMapCheckpointParserRejectsChecksumMismatch();
     ok &= TestObjectMapValidatorRejectsAliasedPhysicalAddress();
     ok &= TestSpacemanValidatorRejectsOverlap();
     ok &= TestSpacemanValidatorRejectsAllocationFreeOverlap();
-    ok &= TestSpacemanCheckpointParserRoundTrip();
-    ok &= TestSpacemanCheckpointParserRejectsChecksumMismatch();
-    ok &= TestVolumeTreeProjectionRoundTrip();
-    ok &= TestVolumeTreeProjectionRejectsDirectoryChildMismatch();
-    ok &= TestVolumeTreeProjectionRejectsExtentInodeMismatch();
-    ok &= TestVolumeTreeNativeEmptyReservation();
 
     if (!ok)
     {

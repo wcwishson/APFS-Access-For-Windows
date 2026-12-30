@@ -426,8 +426,8 @@ bool TestSnapshotAcceptedWorkerPublish(std::uint64_t volume, bool atime_only)
         if (!Require(result.committed && !result.commit_recovery_required && hooks == 1 && f.verifications == 1 &&
                 f.publications == 1 && f.owner->CheckpointXid() == source + 1 && f.store->PendingMutationCount() == 0,
                 "accepted worker: one original acceptance and one verified successor") || !SnapshotWorkerDebt(f, wal, source)) return false;
-        if (!Require(plans == (exclusive && atime_only ? 1u : 2u) && retained == (exclusive && atime_only ? 1u : 0u),
-                "accepted worker: one plan only for exclusive snapshot atime; ordinary metadata uses two")) return false;
+        if (!Require(plans == (exclusive ? 1u : 2u) && retained == (exclusive ? 1u : 0u),
+                "accepted worker: metadata alone is planned once when nobody else can write")) return false;
         std::vector<std::byte> image, after;
         if (!Require(f.owner->Device().Read(0, 512 * 4096, image), "accepted worker: full held-image read")) return false;
         unsigned sibling_hooks = 0;
@@ -496,7 +496,7 @@ bool TestSnapshotAcceptedWorkerPeerDebt(std::uint64_t volume, bool unapplied)
     if (!Require(f.owner->UpdateRequiredCheckpointXids(peer, {unapplied ? source : source - 1}, f.error, unapplied),
             "accepted worker peer: independent unresolved census owner")) return false;
     const auto wal = ReadFileBytes(f.root / "accepted.wal");
-    const auto delta = CheckpointDeltaCodec::Encode(f.store->DebugBuildPendingCheckpointDelta());
+    const auto delta = f.store->CapturePendingState();
     const auto before = f.store->DebugAppleTransactionPlanningCount();
     std::vector<std::byte> image, after;
     if (!f.owner->Device().Read(0, 512 * 4096, image)) return false;
@@ -505,7 +505,7 @@ bool TestSnapshotAcceptedWorkerPeerDebt(std::uint64_t volume, bool unapplied)
     if (!Require(!result.committed && hooks == 0 && f.publications == 0 && !result.commit_recovery_required &&
             result.commit_stage == (unapplied ? "awaiting-accepted-recovery" : "awaiting-checkpoint-cleanup") &&
             f.store->DebugAppleTransactionPlanningCount() == before && f.owner->CheckpointXid() == source &&
-            CheckpointDeltaCodec::Encode(f.store->DebugBuildPendingCheckpointDelta()) == delta &&
+            f.store->CapturePendingState() == delta &&
             f.owner->Device().Read(0, image.size(), after) && after == image,
             "accepted worker peer: debt refuses before hooks/proof and preserves exact overlay") || !SnapshotWorkerDebt(f, wal, source)) return false;
     if (!Require(f.owner->UpdateRequiredCheckpointXids(peer, {}, f.error), "accepted worker peer: explicit peer cleanup refresh")) return false;
@@ -764,7 +764,7 @@ bool TestImmediateSnapshotAtimeRefusal(std::uint64_t volume, unsigned boundary)
                 !f.journal.HasUnappliedAcceptedWork() && f.store->PendingMutationCount() == 0 &&
                 result.error.find("ApplePreparedPlanSourceChanged") != std::string::npos,
             "immediate refusal: changed retained source refuses before new WAL acceptance");
-    const auto expected = boundary == 3 || boundary == 4 ? "ApplePreparedPlanOwnerChanged" :
+    const auto expected = boundary == 3 ? "ApplePreparedPlanOwnerChanged" : boundary == 4 ? "ApplePreparedPlanStagingChanged" :
         boundary == 5 ? "AppleCheckpointGuardChanged" : "ApplePreparedPlanSourceChanged";
     return Require(result.commit_recovery_required && result.error.find(expected) != std::string::npos,
             "immediate refusal: exact owner/source/publisher guard failure retains recovery authority") &&
@@ -818,10 +818,10 @@ bool TestImmediateSnapshotIneligibleBatch(std::uint64_t volume, bool payload)
     const auto result = f.owner->Commit(volume, requests, f.Accept(source), {}, {}, false, {}, {}, {}, true);
     std::vector<std::byte> actual;
     const auto expected = deferred_tests::Write(L"\\retained-payload", 0, 4097, payload ? 71 : 37).deferred_payload;
-    return Require(result.committed && !result.commit_recovery_required && retained == 0 &&
-            f.store->DebugAppleTransactionPlanningCount() - before == 2 && f.AcceptedWalMatches() &&
+    return Require(result.committed && !result.commit_recovery_required && retained == (payload ? 0u : 1u) &&
+            f.store->DebugAppleTransactionPlanningCount() - before == (payload ? 2u : 1u) && f.AcceptedWalMatches() &&
             f.store->ReadCommittedFileRange(L"\\retained-payload", 0, 4097, actual) && actual == expected,
-            "immediate exclusion: atime plus other metadata or payload keeps real-content replanning") &&
+            "immediate exclusion: a change of contents is planned again with the real contents") &&
         CleanupSnapshotWorker(f);
 }
 

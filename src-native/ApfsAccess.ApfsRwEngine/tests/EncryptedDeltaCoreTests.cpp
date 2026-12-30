@@ -48,12 +48,10 @@ void Data()
     }
     Check(reads == 2 && buffer.bytes.Size() == 4096, "BoundedReadAndLockedPlaintext");
     std::vector<r::AppleEncryptedFileExtentRecord> bound;
-    const std::array<std::uint64_t, 2> physical{2000000, 2000007}, units{(1ULL << 51) + 2000000, (1ULL << 51) + 2000007};
-    Check(d::BindData(plan, physical, units, 1, bound, error) && bound.size() == 3, "BindNoncontiguous");
+    const std::array<std::uint64_t, 2> physical{2000000, 2000007};
+    Check(d::BindData(plan, physical, 1, bound, error) && bound.size() == 3, "BindNoncontiguous");
     auto reused = physical; reused[0] = 1001;
-    Check(!d::BindData(plan, reused, units, 1, bound, error) && bound.empty(), "RejectOldPhysicalReuse");
-    auto reused_units = units; reused_units[0] = original.extent.crypto_id + 1;
-    Check(!d::BindData(plan, physical, reused_units, 1, bound, error), "RejectOldTweakReuse");
+    Check(!d::BindData(plan, reused, 1, bound, error) && bound.empty(), "RejectOldPhysicalReuse");
     request = {}; request.kind = c::EncryptedMutationKind::Resize; request.size = old_size - 4095;
     Check(d::PlanData(std::span(&original, 1), 21, old_size, request, 64, plan, error) && plan.changed.size() == 1, "LargeShrinkTailOnly");
     Check(d::RenderBlock(plan, request, plan.changed.front(), buffer.bytes, read, error), "ShrinkRender");
@@ -87,10 +85,7 @@ void Data()
     request = {}; request.offset = 8191; request.data = patch;
     Check(!d::PlanData(split, 21, 16384, request, 64, plan, error) &&
         error == "EncryptedDeltaOriginalExtentOverlap", "OriginalPhysicalOverlapRefused");
-    split[1].extent.physical_block += 1; split[1].extent.crypto_id -= 1;
-    Check(!d::PlanData(split, 21, 16384, request, 64, plan, error) &&
-        error == "EncryptedDeltaOriginalExtentOverlap", "OriginalTweakOverlapRefused");
-    split[1].extent.crypto_id += 1;
+    split[1].extent.physical_block += 1;
     Check(d::PlanData(split, 21, 16384, request, 64, plan, error) && plan.preserved.size() == 2,
         "InteriorPatchPreservesPrefixAndSuffix");
     Check(plan.preserved[1].extent.logical_address == 12288 && plan.preserved[1].extent.length_bytes == 4096 &&

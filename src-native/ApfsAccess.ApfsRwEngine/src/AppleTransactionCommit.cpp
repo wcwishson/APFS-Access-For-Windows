@@ -1,7 +1,7 @@
 #include "AppleTransactionCommit.h"
 #include "AppleCapacityPreviewInternal.h"
 #include "AppleVolumeTransaction.h"
-#include "AppleReadOnlyRetention.h"
+#include "AppleTransactionCommit.h"
 #include "AppleReadOnlyRecordGraph.h"
 #include "ApfsReadOnlyMetadataAdmission.h"
 
@@ -9,8 +9,6 @@
 #include "ApfsExtendedRecordCodec.h"
 #include "ApfsSharedSpace.h"
 #include "SnapshotPlanningSource.h"
-#include "ProfileRetentionContinuity.h"
-#include "ApfsFusionStore.h"
 
 #include <algorithm>
 #include <limits>
@@ -54,6 +52,13 @@ bool Fail(std::string& out_error, const char* error)
 {
     out_error = error;
     return false;
+}
+
+// Damaged records must not make planning endless. Many files or many pieces are not damage: the limits follow the size of the drive.
+std::shared_ptr<catalog::ApfsReadBudget> PlanningBudget(const catalog::AppleCheckpointView& checkpoint)
+{
+    const auto steps = (std::min)(checkpoint.container.superblock.block_count / 65536, std::uint64_t(255)) + 1;
+    return std::make_shared<catalog::ApfsReadBudget>(65536 * steps, (256ull << 20) * steps, 1000000 * steps, (256ull << 20) * steps);
 }
 
 bool MaterializeRecovery(const catalog::RandomAccessSource& source,
@@ -228,46 +233,34 @@ bool AddEphemeral(
 bool ValidateMainWriteCoverage(const AppleSpacemanAllocationPlan& allocation,
     const std::vector<AppleCheckpointPhysicalWrite>& writes,
     std::uint32_t block_size, std::string& out_error,
-    std::span<const std::uint64_t> capacity_payload = {})
+    std::span<const std::uint64_t> capacity_payload, std::span<const AppleCheckpointFileData> file_data)
 {
-    std::unordered_set<std::uint64_t> allocated;
-    for (const auto block : allocation.allocated_main_blocks)
-    {
-        if (block == 0 || !allocated.insert(block).second)
-        {
-            return Fail(out_error, "AppleTransactionMainAllocationInvalid");
-        }
-    }
-    std::unordered_set<std::uint64_t> covered;
-    for (const auto block : capacity_payload)
-        if (allocated.find(block) == allocated.end() || !covered.insert(block).second)
-            return Fail(out_error, "AppleTransactionMainWriteInvalid");
+    // Sorted lists, not hash tables: a large copy has a million blocks here, and this runs for every plan.
+    auto allocated = allocation.allocated_main_blocks;
+    if (!std::is_sorted(allocated.begin(), allocated.end())) std::sort(allocated.begin(), allocated.end());
+    if ((!allocated.empty() && allocated.front() == 0) ||
+        std::adjacent_find(allocated.begin(), allocated.end()) != allocated.end())
+        return Fail(out_error, "AppleTransactionMainAllocationInvalid");
+    std::vector<std::uint64_t> covered;
+    covered.reserve(allocated.size());
+    const auto cover = [&](std::uint64_t first, std::uint64_t blocks) {
+        if (first == 0 || blocks > allocated.size() - covered.size() ||
+            first > std::numeric_limits<std::uint64_t>::max() - blocks) return false;
+        for (std::uint64_t at = 0; at < blocks; ++at) covered.push_back(first + at);
+        return true;
+    };
+    bool valid = std::all_of(capacity_payload.begin(), capacity_payload.end(), [&](std::uint64_t block) { return cover(block, 1); });
+    for (const auto& data : file_data)
+        valid = valid && data.bytes != 0 && cover(data.physical_block, (data.bytes - 1) / block_size + 1);
     for (const auto& write : writes)
-    {
-        if (write.physical_block == 0 || write.bytes.empty() ||
-            write.bytes.size() % block_size != 0)
-        {
-            return Fail(out_error, "AppleTransactionMainWriteInvalid");
-        }
-        const auto blocks = write.bytes.size() / block_size;
-        if (write.physical_block >
-            std::numeric_limits<std::uint64_t>::max() - blocks)
-        {
-            return Fail(out_error, "AppleTransactionMainWriteInvalid");
-        }
-        for (std::size_t ordinal = 0; ordinal < blocks; ++ordinal)
-        {
-            const auto block = write.physical_block + ordinal;
-            if (allocated.find(block) == allocated.end() ||
-                !covered.insert(block).second)
-            {
-                return Fail(out_error, "AppleTransactionMainWriteInvalid");
-            }
-        }
-    }
-    return covered.size() == allocated.size()
-        ? true
-        : Fail(out_error, "AppleTransactionMainWriteIncomplete");
+        valid = valid && !write.bytes.empty() && write.bytes.size() % block_size == 0 &&
+            cover(write.physical_block, write.bytes.size() / block_size);
+    if (!valid) return Fail(out_error, "AppleTransactionMainWriteInvalid");
+    if (!std::is_sorted(covered.begin(), covered.end())) std::sort(covered.begin(), covered.end());
+    if (std::adjacent_find(covered.begin(), covered.end()) != covered.end() ||
+        !std::includes(allocated.begin(), allocated.end(), covered.begin(), covered.end()))
+        return Fail(out_error, "AppleTransactionMainWriteInvalid");
+    return covered.size() == allocated.size() ? true : Fail(out_error, "AppleTransactionMainWriteIncomplete");
 }
 
 bool ReadCheckpointTree(const catalog::RandomAccessSource& source,
@@ -400,14 +393,20 @@ bool CollectRecoveryMetadata(const catalog::RandomAccessSource& source,
                               std::vector<catalog::BtreeRecord>& records) {
         return ReadCheckpointTree(source, checkpoint, root, map_oid, records, blocks, out_error);
     };
+    // What only snapshots own is not listed: no save releases it.
     const auto read_map = [&](const catalog::AppleOmapView& map) {
-        if (map.snapshot_tree_oid != 0)
-            return Fail(out_error, "AppleCheckpointRetentionSnapshotsUnsupported");
         if (!ChargeRecoveryAppend(source, blocks, 1, out_error)) return false;
         blocks.push_back(map.object.physical_block);
         std::vector<catalog::BtreeRecord> records;
-        return read_tree(map.tree, 0, records);
+        if (!read_tree(map.tree, 0, records)) return false;
+        if (!map.snapshot_tree_oid) return true;
+        auto times = map.tree;
+        times.object_id = times.physical_block = map.snapshot_tree_oid;
+        times.subtype = 0x13; // list of snapshots
+        return read_tree(times, 0, records);
     };
+    if (checkpoint.container_object_map.snapshot_tree_oid)
+        return Fail(out_error, "AppleCheckpointRetentionSnapshotsUnsupported");
     if (!read_map(checkpoint.container_object_map)) return false;
     for (const auto& volume : checkpoint.volumes)
     {
@@ -417,8 +416,7 @@ bool CollectRecoveryMetadata(const catalog::RandomAccessSource& source,
         std::vector<std::byte> superblock;
         if (!ReadBlock(source, volume.superblock_object.physical_block, nxsb.block_size, superblock))
             return Fail(out_error, "AppleCheckpointRetentionUnavailable");
-        if (catalog::ReadU64LE(superblock, 0xD8).value_or(1) != 0)
-            return Fail(out_error, "AppleCheckpointRetentionSnapshotsUnsupported");
+        const bool has_snapshots = catalog::ReadU64LE(superblock, 0xD8).value_or(0) != 0;
         std::vector<catalog::BtreeRecord> records;
         if (!read_tree(volume.root_tree, volume.object_map.object.object_id, records)) return false;
         for (const auto& record : records)
@@ -430,8 +428,14 @@ bool CollectRecoveryMetadata(const catalog::RandomAccessSource& source,
         if (volume.extentref_tree.has_value() &&
             !read_tree(*volume.extentref_tree, volume.object_map.object.object_id, extent_records)) return false;
         std::vector<ApplePhysicalExtentRecord> payload;
-        if (!ChargeRecoveryPayloadGraph(source, records, extent_records, out_error) ||
-            !ValidateApplePayloadExtentGraph(records, extent_records, nxsb.block_size,
+        if (!ChargeRecoveryPayloadGraph(source, records, extent_records, out_error)) return false;
+        if (has_snapshots) for (const auto& record : extent_records)
+        {
+            ApplePhysicalExtentRecord extent;
+            if (!DecodeApplePhysicalExtentRecord(record, extent, out_error)) return false;
+            if (extent.kind == kApplePhysicalExtentKindNew) payload.push_back(extent);
+        }
+        else if (!ValidateApplePayloadExtentGraph(records, extent_records, nxsb.block_size,
                 nxsb.block_count, payload, out_error)) return false;
         if (!ChargeRecoveryAppend(source, retained_payload, payload.size(), out_error)) return false;
         retained_payload.insert(retained_payload.end(), payload.begin(), payload.end());
@@ -440,7 +444,7 @@ bool CollectRecoveryMetadata(const catalog::RandomAccessSource& source,
             if (!optional->has_value()) continue;
             records.clear();
             if (!read_tree(**optional, volume.object_map.object.object_id, records)) return false;
-            if (!records.empty())
+            if (!records.empty() && !(has_snapshots && optional == &volume.snapshot_metadata_tree))
                 return Fail(out_error, "AppleCheckpointRetentionPayloadHistoryUnproven");
         }
     }
@@ -464,16 +468,14 @@ bool CollectRecoveryMetadata(const catalog::RandomAccessSource& source,
 }
 
 bool PayloadExtentStillOwned(const catalog::AppleSpacemanView& spaceman,
-    const ApplePhysicalExtentRecord& extent, std::uint64_t retained_xid, std::uint64_t tier_base = 0)
+    const ApplePhysicalExtentRecord& extent, std::uint64_t retained_xid)
 {
-    const unsigned device = tier_base && extent.physical_block >= tier_base ? 1u : 0u;
-    const auto base = device ? tier_base : 0;
-    const auto end = extent.physical_block - base + extent.block_count;
-    auto cursor = extent.physical_block - base;
+    const auto end = extent.physical_block + extent.block_count;
+    auto cursor = extent.physical_block;
     while (cursor < end)
     {
         const auto found = std::find_if(spaceman.chunks.begin(), spaceman.chunks.end(),
-            [cursor, device](const auto& chunk) { return chunk.device_index == device && cursor >= chunk.start_block &&
+            [cursor](const auto& chunk) { return cursor >= chunk.start_block &&
                 cursor - chunk.start_block < chunk.block_count; });
         if (found == spaceman.chunks.end()) return false;
         const auto chunk_end = (std::min)(end, found->start_block + found->block_count);
@@ -496,17 +498,16 @@ bool PayloadExtentStillOwned(const catalog::AppleSpacemanView& spaceman,
         }
         cursor = chunk_end;
     }
-    const auto& queue = spaceman.free_queues[device ? 2 : 1];
+    const auto& queue = spaceman.free_queues[1];
     return std::none_of(queue.entries.begin(), queue.entries.end(),
-        [&](const auto& entry) { return entry.xid <= retained_xid && entry.physical_block < end + base &&
+        [&](const auto& entry) { return entry.xid <= retained_xid && entry.physical_block < end &&
             extent.physical_block < entry.physical_block + entry.block_count; });
 }
 
 bool RecoveryPayloadQueueContinuous(const catalog::AppleCheckpointView& before,
-    const catalog::AppleCheckpointView& after, const ApplePhysicalExtentRecord& extent, bool fusion = false)
+    const catalog::AppleCheckpointView& after, const ApplePhysicalExtentRecord& extent)
 {
-    const auto queue = fusion && extent.physical_block >= catalog::kFusionTier2ByteAddress / before.container.superblock.block_size ? 2u : 1u;
-    for (const auto& entry : before.spaceman.free_queues[queue].entries)
+    for (const auto& entry : before.spaceman.free_queues[1].entries)
     {
         auto cursor = (std::max)(extent.physical_block, entry.physical_block);
         const auto end = (std::min)(extent.physical_block + extent.block_count,
@@ -514,7 +515,7 @@ bool RecoveryPayloadQueueContinuous(const catalog::AppleCheckpointView& before,
         while (cursor < end)
         {
             auto covered = cursor;
-            for (const auto& next : after.spaceman.free_queues[queue].entries)
+            for (const auto& next : after.spaceman.free_queues[1].entries)
                 if (next.xid == entry.xid && next.physical_block <= cursor &&
                     cursor - next.physical_block < next.block_count)
                     covered = (std::max)(covered, next.physical_block + next.block_count);
@@ -526,7 +527,7 @@ bool RecoveryPayloadQueueContinuous(const catalog::AppleCheckpointView& before,
 }
 
 bool RecoveryBlockStillOwned(const catalog::AppleCheckpointView& current,
-    std::uint64_t block, std::uint64_t retained_xid, bool fusion = false)
+    std::uint64_t block, std::uint64_t retained_xid)
 {
     const auto bit_set = [](const std::vector<std::byte>& bitmap, std::uint64_t bit) {
         return bit / 8 < bitmap.size() &&
@@ -534,9 +535,6 @@ bool RecoveryBlockStillOwned(const catalog::AppleCheckpointView& current,
     };
     const auto& spaceman = current.spaceman;
     const auto& pool = spaceman.internal_pool;
-    const auto tier = fusion ? catalog::kFusionTier2ByteAddress / current.container.superblock.block_size : 0;
-    const unsigned device = tier && block >= tier ? 1u : 0u;
-    const auto local = block - (device ? tier : 0);
     const bool internal = block >= pool.base_block && block - pool.base_block < pool.block_count;
     if (internal)
     {
@@ -549,14 +547,14 @@ bool RecoveryBlockStillOwned(const catalog::AppleCheckpointView& current,
     else
     {
         const auto chunk = std::find_if(spaceman.chunks.begin(), spaceman.chunks.end(),
-            [local, device](const auto& candidate) { return candidate.device_index == device &&
-                local >= candidate.start_block && local - candidate.start_block < candidate.block_count; });
+            [block](const auto& candidate) { return block >= candidate.start_block &&
+                block - candidate.start_block < candidate.block_count; });
         if (chunk == spaceman.chunks.end() ||
-            !bit_set(chunk->allocation_bitmap, local - chunk->start_block)) return false;
+            !bit_set(chunk->allocation_bitmap, block - chunk->start_block)) return false;
     }
     // Even an allocated block is unavailable if this publication's floor
     // would reclaim its existing deferred-free entry.
-    const auto& queue = spaceman.free_queues[internal ? 0 : device ? 2 : 1];
+    const auto& queue = spaceman.free_queues[internal ? 0 : 1];
     return std::none_of(queue.entries.begin(), queue.entries.end(),
         [block, retained_xid](const auto& entry) {
             return block >= entry.physical_block && block - entry.physical_block < entry.block_count &&
@@ -565,12 +563,11 @@ bool RecoveryBlockStillOwned(const catalog::AppleCheckpointView& current,
 }
 
 const catalog::AppleSpacemanFreeQueueEntry* RecoveryQueueEntry(
-    const catalog::AppleCheckpointView& checkpoint, std::uint64_t block, bool fusion = false)
+    const catalog::AppleCheckpointView& checkpoint, std::uint64_t block)
 {
     const auto& pool = checkpoint.spaceman.internal_pool;
     const bool internal = block >= pool.base_block && block - pool.base_block < pool.block_count;
-    const bool tier = fusion && block >= catalog::kFusionTier2ByteAddress / checkpoint.container.superblock.block_size;
-    const auto& entries = checkpoint.spaceman.free_queues[internal ? 0 : tier ? 2 : 1].entries;
+    const auto& entries = checkpoint.spaceman.free_queues[internal ? 0 : 1].entries;
     const auto entry = std::find_if(entries.begin(), entries.end(), [block](const auto& value) {
         return block >= value.physical_block && block - value.physical_block < value.block_count;
     });
@@ -580,7 +577,7 @@ const catalog::AppleSpacemanFreeQueueEntry* RecoveryQueueEntry(
 bool VerifyRecoveryContinuity(const catalog::RandomAccessSource& source,
     const AppleRecoveryCheckpointView& pin,
     const std::vector<AppleRecoveryCheckpointView>& history,
-    const catalog::AppleCheckpointView& current, std::string& out_error, bool fusion = false)
+    const catalog::AppleCheckpointView& current, std::string& out_error)
 {
     const auto xid = pin.checkpoint.container.superblock.xid;
     const auto* previous = &pin.checkpoint;
@@ -604,21 +601,20 @@ bool VerifyRecoveryContinuity(const catalog::RandomAccessSource& source,
         }
         for (const auto block : pin.metadata_blocks)
         {
-            if (!RecoveryBlockStillOwned(*next, block, xid, fusion))
+            if (!RecoveryBlockStillOwned(*next, block, xid))
                 return Fail(out_error, "AppleCheckpointRetentionReclaimed");
             // Reclamation followed by allocation can leave the final bit set.
             // A queued block must remain queued at the same retirement XID.
-            const auto* before = RecoveryQueueEntry(*previous, block, fusion);
-            const auto* after = RecoveryQueueEntry(*next, block, fusion);
+            const auto* before = RecoveryQueueEntry(*previous, block);
+            const auto* after = RecoveryQueueEntry(*next, block);
             if (before && (!after || after->xid != before->xid))
                 return Fail(out_error, "AppleCheckpointRetentionContinuityUnavailable");
         }
         for (const auto& extent : pin.payload_extents)
         {
-            if (!PayloadExtentStillOwned(next->spaceman, extent, xid,
-                fusion ? catalog::kFusionTier2ByteAddress / next->container.superblock.block_size : 0))
+            if (!PayloadExtentStillOwned(next->spaceman, extent, xid))
                 return Fail(out_error, "AppleCheckpointRetentionReclaimed");
-            if (!RecoveryPayloadQueueContinuous(*previous, *next, extent, fusion))
+            if (!RecoveryPayloadQueueContinuous(*previous, *next, extent))
                 return Fail(out_error, "AppleCheckpointRetentionContinuityUnavailable");
         }
         const auto& bitmaps = pin.checkpoint.spaceman.internal_pool.active_bitmaps;
@@ -642,23 +638,6 @@ bool VerifyRecoveryContinuity(const catalog::RandomAccessSource& source,
 
 } // namespace
 
-bool VerifyProfileRecoveryContinuity(const catalog::RandomAccessSource& source,
-    const AppleRecoveryCheckpointView& pin, const std::vector<AppleRecoveryCheckpointView>& history,
-    const catalog::AppleCheckpointView& current, bool fusion, std::string& error)
-{
-    const auto& checkpoint = pin.checkpoint;
-    const auto xid = checkpoint.container.superblock.xid;
-    if (!MaterializeRecovery(source,pin.metadata_blocks.size()+pin.payload_extents.size(),0,error)) return false;
-    for (const auto block : pin.metadata_blocks)
-        if (!RecoveryBlockStillOwned(checkpoint,block,xid,fusion)) return Fail(error,"AppleCheckpointRetentionReclaimed");
-    for (const auto& e : pin.payload_extents)
-        if (!PayloadExtentStillOwned(checkpoint.spaceman,e,xid,
-                fusion ? catalog::kFusionTier2ByteAddress/checkpoint.container.superblock.block_size : 0) ||
-            (!fusion && !PayloadExtentAvoidsMetadata(checkpoint,pin.metadata_blocks,e)))
-            return Fail(error,"AppleCheckpointRetentionPayloadOverlapOrReclaimed");
-    return VerifyRecoveryContinuity(source, pin, history, current, error, fusion);
-}
-
 static bool LoadAppleSnapshotRetentionImpl(const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint,
     AppleSnapshotRetentionView& out_retention, std::string& out_error, bool authoritative,
@@ -671,8 +650,7 @@ static bool LoadAppleSnapshotRetentionImpl(const catalog::RandomAccessSource& so
     if (out_catalogs) out_catalogs->reset();
     out_error.clear();
     if (!source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20,
-            1000000, 256ull << 20);
+        auto budget = PlanningBudget(checkpoint);
         catalog::BudgetedRandomAccessSource bounded(source, budget);
         return LoadAppleSnapshotRetentionImpl(bounded, checkpoint, out_retention, out_error, authoritative, out_catalogs, admission);
     }
@@ -870,13 +848,6 @@ bool LoadAppleSnapshotRetention(const catalog::RandomAccessSource& source,
     return LoadAppleSnapshotRetentionImpl(source,checkpoint,out_retention,out_error,true);
 }
 
-bool LoadAppleReadOnlySnapshotRetention(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, AppleSnapshotRetentionView& out_retention, std::string& out_error)
-{
-    return LoadAppleSnapshotRetentionImpl(source, checkpoint, out_retention, out_error, true, nullptr,
-        RetentionAdmission::ReadOnlyInactiveTreeDefaults);
-}
-
 bool LoadSnapshotPlanningRetentionCatalogs(const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint, AppleSnapshotRetentionView& retention,
     std::shared_ptr<const std::vector<SnapshotRetentionCatalog>>& catalogs, std::string& error) try
@@ -890,7 +861,6 @@ bool LoadSnapshotPlanningRetentionCatalogs(const catalog::RandomAccessSource& so
 }
 catch (const std::bad_alloc&) { retention = {}; catalogs.reset(); return RecoveryAllocationFailed(source, error); }
 catch (const std::length_error&) { retention = {}; catalogs.reset(); return RecoveryAllocationFailed(source, error); }
-
 
 bool ValidateAppleCheckpointPayloadOwnership(
     const catalog::RandomAccessSource& source,
@@ -1077,7 +1047,7 @@ static bool LoadSnapshotCheckpointOwnersByAdmission(const catalog::RandomAccessS
 {
     metadata.clear();payload.clear();
     if(!source.ReadBudget()) {
-        auto budget=std::make_shared<catalog::ApfsReadBudget>(65536,256ull<<20,1000000,256ull<<20);
+        auto budget=PlanningBudget(checkpoint);
         catalog::BudgetedRandomAccessSource bounded(source,budget);
         return LoadSnapshotCheckpointOwnersByAdmission(bounded,checkpoint,metadata,payload,error,admission);
     }
@@ -1094,21 +1064,12 @@ bool LoadAppleSnapshotCheckpointOwners(const catalog::RandomAccessSource& source
     return LoadSnapshotCheckpointOwnersByAdmission(source, checkpoint, metadata, payload, error, RetentionAdmission::Strict);
 }
 
-bool LoadAppleReadOnlySnapshotCheckpointOwners(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, std::vector<std::uint64_t>& metadata,
-    std::vector<ApplePhysicalExtentRecord>& payload, std::string& error)
-{
-    error.clear();
-    return LoadSnapshotCheckpointOwnersByAdmission(source, checkpoint, metadata, payload, error,
-        RetentionAdmission::ReadOnlyInactiveTreeDefaults);
-}
-
 static bool LoadSnapshotRecoveryByAdmission(const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint, const std::vector<std::uint64_t>& required_checkpoint_xids,
     std::vector<AppleRecoveryCheckpointView>& out_checkpoints, std::string& out_error, RetentionAdmission admission) try
 {
     if(!source.ReadBudget()){
-        auto budget=std::make_shared<catalog::ApfsReadBudget>(65536,256ull<<20,1000000,256ull<<20);
+        auto budget=PlanningBudget(checkpoint);
         catalog::BudgetedRandomAccessSource bounded(source,budget);
         return LoadSnapshotRecoveryByAdmission(bounded,checkpoint,required_checkpoint_xids,out_checkpoints,out_error,admission);
     }
@@ -1146,14 +1107,6 @@ bool LoadAppleSnapshotRecoveryCheckpoints(const catalog::RandomAccessSource& sou
         RetentionAdmission::Strict);
 }
 
-bool LoadAppleReadOnlySnapshotRecoveryCheckpoints(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const std::vector<std::uint64_t>& required_checkpoint_xids,
-    std::vector<AppleRecoveryCheckpointView>& out_checkpoints, std::string& out_error)
-{
-    return LoadSnapshotRecoveryByAdmission(source, checkpoint, required_checkpoint_xids, out_checkpoints, out_error,
-        RetentionAdmission::ReadOnlyInactiveTreeDefaults);
-}
-
 namespace {
 using RetirementRanges = std::vector<AppleSpacemanReleaseRequest>;
 struct RetirementGraph {
@@ -1175,11 +1128,6 @@ bool ValidateRetirementOwnership(const catalog::RandomAccessSource& source,
 }
 
 struct SnapshotPlanningSource::State {
-    std::shared_ptr<const catalog::SoftwareVolumeRetainedOwners> transition_owners;
-    const catalog::ImmutableEncryptedReadSource* transition_source = nullptr;
-    std::uint64_t transition_revision = 0;
-    std::array<std::byte, 32> transition_original_jid{};
-    std::vector<catalog::SoftwareVolumeOwnedRange> transition_exclusions;
     std::map<std::pair<std::uint64_t, std::size_t>, std::vector<std::byte>> dependencies;
     std::vector<std::byte> verification_scratch;
     std::size_t verification_scratch_reserved = 0;
@@ -1290,19 +1238,6 @@ class SnapshotPlanningEvidenceAccess {
             ? true : observation.VerifyUnchanged(error);
     }
 public:
-    static const SnapshotPlanningSource::State* Transition(const catalog::RandomAccessSource& source, std::string& error) {
-        const auto* base = &source;
-        while (const auto* overlay = dynamic_cast<const SnapshotPublicationSource*>(base)) base = &overlay->Base();
-        const auto* observation = dynamic_cast<const SnapshotPlanningSource*>(base);
-        if (!observation || !observation->state_ || !observation->state_->transition_owners) return nullptr;
-        const auto* state = Operation(source, error);
-        if (!state || !state->transition_owners) return nullptr;
-        if (!state->transition_source || state->transition_source->Revision() != state->transition_revision ||
-            state->transition_source->SourceIdentity() != state->transition_owners->SourceIdentity()) {
-            Fail(error, "AppleSoftwareTransitionSourceChanged"); return nullptr;
-        }
-        return state;
-    }
     // Only the ordinary commit wrapper may defer redundant full sweeps. Reads
     // still capture/compare bytes, and its final uncached sweep is mandatory.
     class CommitScope {
@@ -1349,8 +1284,6 @@ public:
         return &state;
     }
 };
-
-#include "SoftwareTransitionRetention.inc"
 
 static bool EnsureSnapshotCurrentOwners(const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint, std::string& error, RetentionAdmission admission) {
@@ -1532,8 +1465,6 @@ bool ValidateRetirementDescriptorPayload(const catalog::RandomAccessSource& sour
 bool BuildRetirementGraph(const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint, RetirementGraph& graph, std::string& error, RetentionAdmission admission) {
     const auto& nx = checkpoint.container.superblock;
-    const auto* transition = SnapshotPlanningEvidenceAccess::Transition(source, error);
-    if (!error.empty()) return false;
     if (!LoadAppleSnapshotRetentionImpl(source, checkpoint, graph.logical, error, false, &graph.catalogs, admission)) return false;
     using IntervalMap = std::map<std::uint64_t, std::uint64_t>;
     std::map<std::uint64_t, IntervalMap> owner_intervals;
@@ -1633,16 +1564,10 @@ bool BuildRetirementGraph(const catalog::RandomAccessSource& source,
             if (!object(block, live ? owner : block, live ? catalog::kObjectTypeFs :
                     catalog::kObjectPhysical | catalog::kObjectTypeFs, 0, nx.xid, location, bytes)) return false;
             const auto apsb = catalog::ParseApsb(bytes);
-            const bool transition_inactive_tree = transition && live && apsb &&
-                checkpoint.volumes.size() == 1 && owner == transition->transition_owners->VolumeObjectId() &&
-                apsb->uuid_hex == transition->transition_owners->VolumeUuid() && apsb->fs_flags == catalog::kFsFlagUnencrypted &&
-                catalog::ReadU64LE(bytes, 0xD8) == 0 && !volume.object_map.snapshot_tree_oid &&
-                apsb->snap_meta_tree_type == (catalog::kObjectPhysical | catalog::kObjectTypeBtree);
-            const bool ordinary_physical_candidate = !transition &&
-                admission == RetentionAdmission::Strict && apsb &&
+            const bool ordinary_physical_candidate = admission == RetentionAdmission::Strict && apsb &&
                 apsb->snap_meta_tree_type == (catalog::kObjectPhysical | catalog::kObjectTypeBtree);
             const bool snapshot_type_supported = apsb && (apsb->snap_meta_tree_type == catalog::kObjectTypeBtree ||
-                transition_inactive_tree || ordinary_physical_candidate ||
+                ordinary_physical_candidate ||
                 (admission == RetentionAdmission::ReadOnlyInactiveTreeDefaults &&
                     apsb->snap_meta_tree_type == (catalog::kObjectPhysical | catalog::kObjectTypeBtree)));
             if (!apsb || apsb->uuid_hex != volume.superblock.uuid_hex ||
@@ -1811,14 +1736,12 @@ bool BuildRetirementGraph(const catalog::RandomAccessSource& source,
             for (const auto& r : mappings)
                 if (std::find(walked.begin(), walked.end(), catalog::ReadU64LE(r.value, 8).value()) == walked.end())
                     return Fail(error, "AppleSnapshotRetirementOmapHistoryUnproven");
-            if ((admission == RetentionAdmission::ReadOnlyInactiveTreeDefaults || transition_inactive_tree ||
+            if ((admission == RetentionAdmission::ReadOnlyInactiveTreeDefaults ||
                     ordinary_physical_candidate) && apsb->snap_meta_tree_oid &&
                 apsb->snap_meta_tree_type == (catalog::kObjectPhysical | catalog::kObjectTypeBtree)) {
                 if (!object(apsb->snap_meta_tree_oid, apsb->snap_meta_tree_oid, apsb->snap_meta_tree_type,
                         catalog::kObjectTypeSnapMetaTree, apsb->xid, location, bytes) ||
                     !tree(location, apsb->xid, records)) return false;
-                if (transition_inactive_tree && !records.empty())
-                    return Fail(error, "AppleReadOnlyPhysicalSnapshotHistoryUnsupported");
                 for (const auto& record : records) if (!snapshot_record(record)) return false;
                 descriptor.snapshot_metadata_tree = location;
                 latest_snap_xid = location.xid;
@@ -2040,121 +1963,13 @@ static bool BorrowCompletedSnapshotRetention(const catalog::RandomAccessSource& 
     return true;
 }
 
-static bool ProveAppleSnapshotRetirementImpl(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleCheckpointPublicationPlan& publication,
-    std::uint64_t volume_oid, const std::vector<std::uint64_t>& required_checkpoint_xids,
-    AppleSnapshotRetirementProof& out_proof, std::string& error, bool retain_removed_metadata) try {
-    out_proof = {}; error.clear();
-    if (!source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20, 1000000, 256ull << 20);
-        catalog::BudgetedRandomAccessSource bounded(source, budget);
-        return ProveAppleSnapshotRetirementImpl(bounded, checkpoint, publication, volume_oid,
-            required_checkpoint_xids, out_proof, error, retain_removed_metadata);
-    }
-    RecoveryBudgetErrorScope scope{source, error};
-    const auto current = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
-    if (!current || current->container.superblock_bytes != checkpoint.container.superblock_bytes ||
-        current->container.superblock_physical_block != checkpoint.container.superblock_physical_block)
-        return Fail(error, "AppleSnapshotRetirementEndpointUnproven");
-    SnapshotPublicationSource staged(source, publication);
-    auto next = catalog::LoadAppleCheckpointView(staged, 0, staged.SizeBytes(), error);
-    if (!next || next->container.superblock.xid != checkpoint.container.superblock.next_xid ||
-        next->container.superblock.uuid_hex != checkpoint.container.superblock.uuid_hex || !volume_oid)
-        return Fail(error, "AppleSnapshotRetirementEndpointUnproven");
-    std::shared_ptr<const RetirementGraph> before_graph, after_graph;
-    if (!LoadRetirementGraph(source, *current, before_graph, error) ||
-        !LoadRetirementGraph(staged, *next, after_graph, error)) return false;
-    const auto& before = *before_graph;
-    const auto& after = *after_graph;
-    if (!before.owners.count(volume_oid) || before.owners.size() != after.owners.size())
-        return Fail(error, "AppleSnapshotRetirementPeerChanged");
-    AppleSnapshotRetirementProof proof;
-    for (const auto& [owner, ranges] : before.owners) {
-        if (owner) {
-            const auto volume = std::find_if(current->volumes.begin(), current->volumes.end(),
-                [&](const auto& v) { return v.superblock.object_id == owner; });
-            // Exact deltas cannot repair an understated source charge. Larger
-            // historical surplus remains charged; only a proved deficit refuses.
-            if (volume == current->volumes.end() ||
-                volume->superblock.space.allocated_block_count < RetirementCount(ranges))
-                return Fail(error, "AppleSnapshotRetirementSourceChargeUnproven");
-        }
-        if (!ChargeRecoveryAppend(source, proof.source_owned_blocks, ranges.size(), error)) return false;
-        proof.source_owned_blocks.insert(proof.source_owned_blocks.end(), ranges.begin(), ranges.end());
-        const auto found = after.owners.find(owner);
-        if (found == after.owners.end()) return Fail(error, "AppleSnapshotRetirementPeerChanged");
-        auto removed = RetirementDifference(ranges, found->second);
-        auto added = RetirementDifference(found->second, ranges);
-        if (owner != 0 && owner != volume_oid && (!removed.empty() || !added.empty()))
-            return Fail(error, "AppleSnapshotRetirementPeerChanged");
-        if (retain_removed_metadata) {
-            RetirementRanges metadata;
-            if (!ChargeRecoveryAppend(source, metadata, before.metadata.size(), error)) return false;
-            for (const auto block : before.metadata) metadata.push_back({block, 1});
-            NormalizeRetirementRanges(metadata);
-            removed = RetirementDifference(removed, metadata);
-        }
-        if (!ChargeRecoveryAppend(source, proof.releases, removed.size(), error)) return false;
-        proof.releases.insert(proof.releases.end(), removed.begin(), removed.end());
-        if (owner == volume_oid) {
-            proof.allocated_volume_blocks = RetirementCount(added);
-            proof.retired_volume_blocks = RetirementCount(removed);
-            proof.retired_volume_payload_blocks = proof.retired_volume_blocks;
-            for (const auto r : removed) {
-                auto it = std::lower_bound(before.metadata.begin(), before.metadata.end(), r.physical_block);
-                while (it != before.metadata.end() && *it < r.physical_block + r.block_count) {
-                    --proof.retired_volume_payload_blocks; ++it;
-                }
-            }
-        }
-    }
-    NormalizeRetirementRanges(proof.releases);
-    NormalizeRetirementRanges(proof.source_owned_blocks);
-    std::vector<AppleRecoveryCheckpointView> pins;
-    if (!LoadAppleSnapshotRecoveryCheckpoints(source, checkpoint, required_checkpoint_xids, pins, error)) return false;
-    for (const auto r : proof.releases) for (const auto& pin : pins) {
-        const auto end = r.physical_block + r.block_count;
-        for (const auto block : pin.metadata_blocks)
-            if (block >= r.physical_block && block < end) return Fail(error, "AppleSnapshotDeleteRecoveryOwner");
-        for (const auto& p : pin.payload_extents)
-            if (p.physical_block < end && r.physical_block < p.physical_block + p.block_count)
-                return Fail(error, "AppleSnapshotDeleteRecoveryOwner");
-    }
-    if (!ChargeRecoveryAppend(source, proof.source_metadata_blocks, before.metadata.size(), error)) return false;
-    proof.source_metadata_blocks = before.metadata;
-    for (const auto& pin : pins) {
-        if (!ChargeRecoveryAppend(source, proof.source_metadata_blocks, pin.metadata_blocks.size(), error) ||
-            !ChargeRecoveryAppend(source, proof.source_owned_blocks,
-                pin.metadata_blocks.size() + pin.payload_extents.size(), error)) return false;
-        proof.source_metadata_blocks.insert(proof.source_metadata_blocks.end(),
-            pin.metadata_blocks.begin(), pin.metadata_blocks.end());
-        for (const auto block : pin.metadata_blocks) proof.source_owned_blocks.push_back({block, 1});
-        for (const auto& p : pin.payload_extents) proof.source_owned_blocks.push_back({p.physical_block, p.block_count});
-    }
-    std::sort(proof.source_metadata_blocks.begin(), proof.source_metadata_blocks.end());
-    proof.source_metadata_blocks.erase(std::unique(proof.source_metadata_blocks.begin(), proof.source_metadata_blocks.end()),
-        proof.source_metadata_blocks.end());
-    NormalizeRetirementRanges(proof.source_owned_blocks);
-    out_proof = std::move(proof); return true;
-}
-catch (const std::bad_alloc&) {out_proof = {}; return RecoveryAllocationFailed(source, error);}
-catch (const std::length_error&) {out_proof = {}; return RecoveryAllocationFailed(source, error);}
-
-bool ProveAppleSnapshotRetirement(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleCheckpointPublicationPlan& publication,
-    std::uint64_t volume_oid, const std::vector<std::uint64_t>& required_checkpoint_xids,
-    AppleSnapshotRetirementProof& out_proof, std::string& error) {
-    return ProveAppleSnapshotRetirementImpl(source, checkpoint, publication, volume_oid,
-        required_checkpoint_xids, out_proof, error, false);
-}
-
-static bool FindAppleVolumeReplayBoundaryImpl(
+bool FindAppleVolumeReplayBoundary(
     const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint,
     std::uint64_t volume_object_id,
     std::uint64_t accepted_preimage_xid,
     AppleVolumeReplayBoundary& out_boundary,
-    std::string& out_error, bool snapshot_profile) try
+    std::string& out_error) try
 {
     out_boundary = {};
     out_error.clear();
@@ -2207,8 +2022,7 @@ static bool FindAppleVolumeReplayBoundaryImpl(
         return Fail(out_error, "AppleVolumeReplayEndpointMismatch");
     std::vector<AppleRecoveryCheckpointView> history;
     if (!MaterializeRecovery(source, 1, sizeof(std::uint64_t), out_error)) return false;
-    if (!(snapshot_profile ? LoadAppleSnapshotRecoveryCheckpoints(source,*current,{accepted_preimage_xid},history,out_error)
-        : LoadAppleRecoveryCheckpoints(source,*current,{accepted_preimage_xid},history,out_error)))return false;
+    if (!LoadAppleRecoveryCheckpoints(source, *current, {accepted_preimage_xid}, history, out_error)) return false;
     std::sort(history.begin(), history.end(), [](const auto& left, const auto& right) {
         return left.checkpoint.container.superblock.xid < right.checkpoint.container.superblock.xid;
     });
@@ -2256,309 +2070,14 @@ catch (const std::length_error&)
     return RecoveryAllocationFailed(source, out_error);
 }
 
-static bool PlanAppleTransactionCommitImpl(
-    const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint,
-    const AppleTransactionCommitRequest& request,
-    AppleTransactionCommitPlan& out_plan,
-    std::string& out_error, bool preserve_snapshots,
-    const AppleSnapshotInventoryChange* inventory_change = nullptr,
-    bool retirement_candidate = false, bool endpoint_bound = false,
-    std::span<const std::uint64_t> capacity_payload = {}, bool capacity_only = false) try
+bool PlanCheckpointEphemeralObjects(const catalog::RandomAccessSource& source,
+    const catalog::AppleCheckpointView& checkpoint, const catalog::AppleSpacemanView& updated_spaceman,
+    const std::vector<AppleSpacemanPlannedWrite>& writes, const std::vector<AppleCheckpointEphemeralObject>& additional,
+    std::uint64_t transaction_xid, AppleCheckpointPublicationRequest& publication, std::string& out_error)
 {
-    out_plan = {};
-    out_error.clear();
-    if (preserve_snapshots && !source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20, 1000000, 256ull << 20);
-        catalog::BudgetedRandomAccessSource bounded(source, budget);
-        return PlanAppleTransactionCommitImpl(bounded, checkpoint, request, out_plan, out_error,
-            preserve_snapshots, inventory_change, retirement_candidate, endpoint_bound);
-    }
-    if (preserve_snapshots && !endpoint_bound) {
-        const auto current = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), out_error);
-        if (!current || current->container.superblock_bytes != checkpoint.container.superblock_bytes ||
-            current->container.superblock_physical_block != checkpoint.container.superblock_physical_block)
-            return Fail(out_error, "AppleSnapshotRetirementEndpointUnproven");
-        return PlanAppleTransactionCommitImpl(source, *current, request, out_plan, out_error,
-            preserve_snapshots, inventory_change, retirement_candidate, true);
-    }
-    RecoveryBudgetErrorScope budget_error{source, out_error};
-    if (!MaterializeRecovery(source, 0, 0, out_error)) return false;
     const auto& nxsb = checkpoint.container.superblock;
-    const auto& allocation = request.allocation_plan;
-    const bool retirement = request.snapshot_retirement_volume_oid != 0;
-    if (capacity_only && (preserve_snapshots || retirement || inventory_change || retirement_candidate))
-        return Fail(out_error, "AppleCapacityPreviewProfileUnsupported");
-    if (retirement && !preserve_snapshots)
-        return Fail(out_error, "AppleSnapshotRetirementTypedComposerRequired");
-    if (allocation.expected_checkpoint_xid != nxsb.xid ||
-        allocation.transaction_xid != nxsb.next_xid ||
-        allocation.updated_spaceman.object.object_id !=
-            checkpoint.spaceman.object.object_id ||
-        allocation.updated_spaceman.object.type !=
-            checkpoint.spaceman.object.type ||
-        allocation.updated_spaceman.object.subtype !=
-            checkpoint.spaceman.object.subtype ||
-        allocation.updated_spaceman.object.xid != allocation.transaction_xid ||
-        request.next_object_id < nxsb.next_oid)
-    {
-        return Fail(out_error, "AppleTransactionAllocationIdentityInvalid");
-    }
-    if (!ValidateMainWriteCoverage(allocation,
-            request.allocated_main_writes, nxsb.block_size, out_error, capacity_payload))
-    {
-        return false;
-    }
-
-    AppleSnapshotRetentionView snapshot_retention;
-    std::shared_ptr<const std::vector<SnapshotRetentionCatalog>> snapshot_catalogs;
-    if (!LoadSnapshotPlanningRetentionCatalogs(source, checkpoint, snapshot_retention, snapshot_catalogs, out_error)) return false;
-    AppleSnapshotDeleteReferencePlan deletion;
-    if (inventory_change) {
-        if (inventory_change->created.has_value() == inventory_change->removed.has_value())
-            return Fail(out_error, "AppleSnapshotInventoryOperationInvalid");
-        if (inventory_change->created && (inventory_change->created->snapshot_xid != nxsb.next_xid ||
-            inventory_change->created->scope.checkpoint_xid != nxsb.next_xid ||
-            inventory_change->created->scope.container_uuid_hex != nxsb.uuid_hex))
-            return Fail(out_error, "AppleSnapshotInventoryCreateIdentityInvalid");
-        if (inventory_change->removed && !PlanAppleSnapshotDeleteReferences(source, checkpoint,
-            *inventory_change->removed, deletion, out_error)) return false;
-    }
-    const auto deletion_payload = [&](std::uint64_t block, std::uint64_t count) {
-        if (!count || block >= nxsb.block_count || count > nxsb.block_count - block) return false;
-        return std::any_of(deletion.unreferenced_payload.begin(), deletion.unreferenced_payload.end(),
-            [&](const auto& r) {return r.physical_block <= block && block - r.physical_block <= r.block_count &&
-                count <= r.block_count - (block - r.physical_block);});
-    };
-    const auto protects = [&](std::uint64_t block, std::uint64_t count) {
-        if (!count || block >= nxsb.block_count || count > nxsb.block_count - block) return true;
-        const auto end = block + count;
-        const auto meta = std::lower_bound(snapshot_retention.metadata_blocks.begin(),
-            snapshot_retention.metadata_blocks.end(), block);
-        if (meta != snapshot_retention.metadata_blocks.end() && *meta < end) return true;
-        return std::any_of(snapshot_retention.payload_extents.begin(), snapshot_retention.payload_extents.end(),
-            [&](const auto& extent) { return extent.physical_block < end &&
-                block < extent.physical_block + extent.block_count; });
-    };
-    if (!snapshot_retention.identities.empty()) {
-        // The explicit preserving entry point proves exact snapshot identity,
-        // all before/after allocation bytes and the new live reference layer.
-        // The original compositor keeps its previous admission boundary.
-        if (!preserve_snapshots && request.container_object_map_oid != 0 &&
-            request.container_object_map_oid != checkpoint.container_object_map.object.object_id)
-            return Fail(out_error, "AppleTransactionSnapshotRootReplacementUnsupported");
-        for (const auto& release : allocation.deferred_frees)
-            if (protects(release.physical_block, release.block_count) &&
-                !deletion_payload(release.physical_block, release.block_count) && !retirement)
-                return Fail(out_error, "AppleTransactionSnapshotBlockReleased");
-        for (const auto block : allocation.allocated_main_blocks)
-            if (protects(block, 1)) return Fail(out_error, "AppleTransactionSnapshotBlockReused");
-        for (const auto block : snapshot_retention.metadata_blocks)
-            if (!PayloadExtentStillOwned(allocation.updated_spaceman,
-                ApplePhysicalExtentRecord{block, 1, kApplePhysicalExtentKindNew, 1, 1},
-                retirement ? nxsb.xid : allocation.transaction_xid))
-                return Fail(out_error, "AppleTransactionSnapshotOwnershipLost");
-        for (const auto& extent : snapshot_retention.payload_extents)
-            if (!PayloadExtentStillOwned(allocation.updated_spaceman, extent,
-                    retirement ? nxsb.xid : allocation.transaction_xid) &&
-                !inventory_change)
-                return Fail(out_error, "AppleTransactionSnapshotOwnershipLost");
-    }
-    std::vector<AppleRecoveryCheckpointView> retained;
-    const auto load_pins = preserve_snapshots ? LoadAppleSnapshotRecoveryCheckpoints : LoadAppleRecoveryCheckpoints;
-    if (!load_pins(source, checkpoint,
-            request.required_checkpoint_xids, retained, out_error))
-    {
-        return false;
-    }
-    if (inventory_change) {
-        // No generic release permission is exposed by this typed composer.
-        // Retained pin owners veto queuing even though the allocator would
-        // postpone reuse until their floor has advanced.
-        for (const auto& r : allocation.deferred_frees) {
-            if (r.queue_index != 1) continue; // canonical allocator's own metadata
-            if (!deletion_payload(r.physical_block, r.block_count) && !retirement)
-                return Fail(out_error, "AppleSnapshotInventoryReleaseNotProven");
-            const auto end = r.physical_block + r.block_count;
-            for (const auto& pin : retained) {
-                for (const auto b : pin.metadata_blocks)
-                    if (b >= r.physical_block && b < end) return Fail(out_error, "AppleSnapshotDeleteRecoveryOwner");
-                for (const auto& p : pin.payload_extents)
-                    if (p.physical_block < end && r.physical_block < p.physical_block + p.block_count)
-                        return Fail(out_error, "AppleSnapshotDeleteRecoveryOwner");
-            }
-        }
-        // Every old payload must remain physically allocated, including data
-        // queued by this transaction for the old checkpoint's recovery view.
-        for (const auto& p : snapshot_retention.payload_extents)
-            if (!PayloadExtentStillOwned(allocation.updated_spaceman, p, nxsb.xid))
-                return Fail(out_error, "AppleTransactionSnapshotOwnershipLost");
-    }
-    auto required_floor = nxsb.xid;
-    const auto prove_retirement = [&](AppleTransactionCommitPlan& plan, const auto& add_guard) {
-        if (!preserve_snapshots || retirement_candidate) return true;
-        // The volume is derived from actual APSB writes, not from the optional
-        // request to retire metadata. Retaining old metadata still needs proof.
-        std::uint64_t selected_oid = 0;
-        for (const auto& write : request.allocated_main_writes) {
-            if (write.bytes.size() != nxsb.block_size ||
-                catalog::ReadU32LE(write.bytes, 0x18) != catalog::kObjectTypeFs) continue;
-            const auto oid = catalog::ReadU64LE(write.bytes, 8).value_or(0);
-            if (std::none_of(checkpoint.volumes.begin(), checkpoint.volumes.end(),
-                    [&](const auto& v) { return v.superblock.object_id == oid; }) || selected_oid)
-                return Fail(out_error, "AppleSnapshotRetirementVolumeMissing");
-            selected_oid = oid;
-        }
-        if (!selected_oid || (retirement && selected_oid != request.snapshot_retirement_volume_oid))
-            return Fail(out_error, "AppleSnapshotRetirementVolumeMissing");
-        AppleSnapshotRetirementProof proof;
-        if (!ProveAppleSnapshotRetirementImpl(source, checkpoint, plan.publication,
-                selected_oid, request.required_checkpoint_xids, proof, out_error, !retirement)) return false;
-        RetirementRanges requested;
-        for (const auto& r : allocation.deferred_frees) if (r.queue_index == 1) {
-            if (!ChargeRecoveryAppend(source, requested, 1, out_error)) return false;
-            requested.push_back({r.physical_block, r.block_count});
-        }
-        NormalizeRetirementRanges(requested);
-        if (!RetirementDifference(requested, proof.releases).empty() ||
-            !RetirementDifference(proof.releases, requested).empty())
-            return Fail(out_error, "AppleSnapshotRetirementReleaseNotProven");
-        SnapshotPublicationSource staged(source, plan.publication);
-        const auto after = catalog::LoadAppleCheckpointView(staged, 0, staged.SizeBytes(), out_error);
-        if (!after) return false;
-        const auto floor = allocation.effective_oldest_required_checkpoint_xid;
-        if (!floor || floor > required_floor)
-            return Fail(out_error, "AppleTransactionRetentionProtectionMissing");
-        // The serialized queue is authoritative; the allocator's release
-        // summary alone cannot prove deferred lifetime or a retirement XID.
-        std::map<std::uint64_t, RetirementRanges> expected_queue, actual_queue;
-        const auto append_queue = [&](auto& queues, std::uint64_t xid, const auto& range) {
-            if (!MaterializeRecovery(source, 1, sizeof(AppleSpacemanReleaseRequest) + 64, out_error)) return false;
-            queues[xid].push_back({range.physical_block, range.block_count});
-            return true;
-        };
-        for (const auto& entry : checkpoint.spaceman.free_queues[1].entries)
-            if (entry.xid > floor && !append_queue(expected_queue, entry.xid, entry)) return false;
-        for (const auto r : proof.releases)
-            if (!append_queue(expected_queue, allocation.transaction_xid, r)) return false;
-        for (const auto& entry : after->spaceman.free_queues[1].entries)
-            if (!append_queue(actual_queue, entry.xid, entry)) return false;
-        if (expected_queue.size() != actual_queue.size())
-            return Fail(out_error, "AppleSnapshotRetirementSerializedQueueUnproven");
-        for (auto& [xid, ranges] : expected_queue) {
-            const auto found = actual_queue.find(xid);
-            if (found == actual_queue.end())
-                return Fail(out_error, "AppleSnapshotRetirementSerializedQueueUnproven");
-            NormalizeRetirementRanges(ranges);
-            NormalizeRetirementRanges(found->second);
-            if (!RetirementDifference(ranges, found->second).empty() ||
-                !RetirementDifference(found->second, ranges).empty())
-                return Fail(out_error, "AppleSnapshotRetirementSerializedQueueUnproven");
-        }
-        // Recheck every accepted history transition against actual staged
-        // bitmaps/queues, including the full hidden ownership of the preimage.
-        auto staged_pins = request.required_checkpoint_xids;
-        if (!ChargeRecoveryAppend(source, staged_pins, 1, out_error)) return false;
-        staged_pins.push_back(nxsb.xid);
-        std::vector<AppleRecoveryCheckpointView> staged_history;
-        if (!LoadAppleSnapshotRecoveryCheckpoints(staged, *after, staged_pins, staged_history, out_error)) return false;
-        for (const auto& old : checkpoint.volumes) {
-            const auto found = std::find_if(after->volumes.begin(), after->volumes.end(),
-                [&](const auto& v) { return v.superblock.object_id == old.superblock.object_id; });
-            std::vector<std::byte> a, b;
-            if (found == after->volumes.end() || !ReadBlock(source, old.superblock_object.physical_block, nxsb.block_size, a) ||
-                !ReadBlock(staged, found->superblock_object.physical_block, nxsb.block_size, b))
-                return Fail(out_error, "AppleSnapshotRetirementCounterUnproven");
-            const bool selected = old.superblock.object_id == selected_oid;
-            if (catalog::ReadU64LE(a, 0x48) != catalog::ReadU64LE(b, 0x48) ||
-                catalog::ReadU64LE(a, 0x50) != catalog::ReadU64LE(b, 0x50))
-                return Fail(out_error, "AppleSnapshotRetirementLimitsChanged");
-            const auto added = selected ? proof.allocated_volume_blocks : 0;
-            const auto removed = selected ? proof.retired_volume_blocks : 0;
-            for (const auto offset : {0x58u, 0xe0u, 0xe8u}) {
-                auto expected = catalog::ReadU64LE(a, offset).value();
-                const auto increase = offset == 0xe8 ? removed : added;
-                if (increase > UINT64_MAX - expected) return Fail(out_error, "AppleSnapshotRetirementCounterUnproven");
-                expected += increase;
-                if (offset == 0x58) {
-                    if (removed > expected) return Fail(out_error, "AppleSnapshotRetirementCounterUnproven");
-                    expected -= removed;
-                }
-                if (catalog::ReadU64LE(b, offset) != expected)
-                    return Fail(out_error, "AppleSnapshotRetirementCounterUnproven");
-            }
-        }
-        const auto own = std::find_if(after->volumes.begin(), after->volumes.end(),
-            [&](const auto& v) {return v.superblock.object_id == selected_oid;});
-        const auto previous = std::find_if(checkpoint.volumes.begin(), checkpoint.volumes.end(),
-            [&](const auto& v) {return v.superblock.object_id == selected_oid;});
-        if (own == after->volumes.end() || previous == checkpoint.volumes.end())
-            return Fail(out_error, "AppleSnapshotRetirementVolumeMissing");
-        const auto& limits = own->superblock.space;
-        const auto charge = limits.allocated_block_count;
-        const auto free = after->spaceman.devices[0].free_count;
-        if (limits.quota_block_count && charge > limits.quota_block_count && charge > previous->superblock.space.allocated_block_count)
-            return Fail(out_error, "AppleVolumeQuotaExceeded");
-        std::uint64_t siblings = 0;
-        for (const auto& peer : after->volumes) {
-            if (peer.superblock.object_id == selected_oid) continue;
-            const auto& counters = peer.superblock.space;
-            const auto unmet = counters.reserve_block_count > counters.allocated_block_count
-                ? counters.reserve_block_count - counters.allocated_block_count : 0;
-            if (unmet > UINT64_MAX - siblings) return Fail(out_error, "AppleVolumeSiblingReserveProtected");
-            siblings += unmet;
-        }
-        if (free < siblings)
-            return Fail(out_error, "AppleVolumeSiblingReserveProtected");
-        const auto reserve = limits.reserve_block_count > charge ? limits.reserve_block_count - charge : 0;
-        if (reserve > free - siblings)
-            return Fail(out_error, "AppleVolumeReserveCapacityProtected");
-        catalog::ApfsSharedSpaceProjection space;
-        if (!catalog::TryProjectAppleSharedSpace(*after, space, out_error)) return false;
-        for (const auto& write : plan.publication.before_superblock_writes) {
-            const auto count = write.bytes.size() / nxsb.block_size;
-            for (const auto r : proof.source_owned_blocks)
-                if (write.physical_block < r.physical_block + r.block_count &&
-                    r.physical_block < write.physical_block + count)
-                    return Fail(out_error, "AppleSnapshotRetirementSourceReused");
-        }
-        for (const auto block : proof.source_metadata_blocks)
-            if (!add_guard(block)) return Fail(out_error, "AppleTransactionGuardUnreadable");
-        return true;
-    };
-    for (const auto& old : retained)
-    {
-        required_floor = (std::min)(required_floor, old.checkpoint.container.superblock.xid);
-        for (const auto& bitmap : old.checkpoint.spaceman.internal_pool.active_bitmaps)
-        {
-            const auto& protected_indices =
-                allocation.effective_protected_internal_pool_bitmap_indices;
-            if (std::find(protected_indices.begin(), protected_indices.end(),
-                    bitmap.rotation_index) == protected_indices.end())
-            {
-                return Fail(out_error, "AppleTransactionRetentionProtectionMissing");
-            }
-        }
-    }
-    if (!retained.empty() &&
-        (allocation.effective_oldest_required_checkpoint_xid == 0 ||
-         allocation.effective_oldest_required_checkpoint_xid > required_floor))
-    {
-        return Fail(out_error, "AppleTransactionRetentionProtectionMissing");
-    }
-
-    AppleCheckpointPublicationRequest publication;
-    publication.expected_checkpoint_xid = nxsb.xid;
-    publication.transaction_xid = allocation.transaction_xid;
-    publication.next_object_id = request.next_object_id;
-    publication.container_object_map_oid = request.container_object_map_oid;
-    publication.required_checkpoint_xids = request.required_checkpoint_xids;
-    for (const auto& old : retained)
-        publication.required_checkpoint_xids.push_back(old.checkpoint.container.superblock.xid);
-    publication.allocator_owned_writes = request.allocated_main_writes;
-
     std::unordered_map<std::uint64_t, AppleCheckpointEphemeralObject> objects;
-    for (const auto& object : request.additional_ephemeral_objects)
+    for (const auto& object : additional)
     {
         if (!AddEphemeral(object, objects, out_error))
         {
@@ -2566,18 +2085,18 @@ static bool PlanAppleTransactionCommitImpl(
         }
     }
     AppleCheckpointEphemeralObject spaceman;
-    spaceman.object = allocation.updated_spaceman.object;
+    spaceman.object = updated_spaceman.object;
     spaceman.object.physical_block = 0;
     spaceman.object.size_bytes = static_cast<std::uint32_t>(
-        allocation.updated_spaceman.bytes.size());
-    spaceman.bytes = allocation.updated_spaceman.bytes;
+        updated_spaceman.bytes.size());
+    spaceman.bytes = updated_spaceman.bytes;
     if (!AddEphemeral(std::move(spaceman), objects, out_error))
     {
         return false;
     }
 
     std::unordered_set<std::uint64_t> rebuilt_queue_roots;
-    for (const auto& write : allocation.writes)
+    for (const auto& write : writes)
     {
         if (write.kind == AppleSpacemanWriteKind::FreeQueueTree)
         {
@@ -2608,7 +2127,7 @@ static bool PlanAppleTransactionCommitImpl(
                 {write.physical_block, write.bytes});
         }
     }
-    for (const auto& queue : allocation.updated_spaceman.free_queues)
+    for (const auto& queue : updated_spaceman.free_queues)
     {
         if (queue.tree_oid != 0 && objects.find(queue.tree_oid) != objects.end())
         {
@@ -2655,7 +2174,7 @@ static bool PlanAppleTransactionCommitImpl(
         AppleCheckpointEphemeralObject object;
         object.file_system_oid = mapping.file_system_oid;
         object.object.object_id = mapping.object_id;
-        object.object.xid = allocation.transaction_xid;
+        object.object.xid = transaction_xid;
         object.object.type = mapping.type;
         object.object.subtype = mapping.subtype;
         object.object.size_bytes = mapping.size_bytes;
@@ -2663,7 +2182,7 @@ static bool PlanAppleTransactionCommitImpl(
         {
             return Fail(out_error, "AppleTransactionEphemeralReadFailed");
         }
-        PutU64(object.bytes, 0x10, allocation.transaction_xid);
+        PutU64(object.bytes, 0x10, transaction_xid);
         if (!FinalizeAppleObjectChecksum(object.bytes, out_error) ||
             !AddEphemeral(std::move(object), objects, out_error))
         {
@@ -2686,6 +2205,91 @@ static bool PlanAppleTransactionCommitImpl(
                                                  const auto& right) {
             return left.object.object_id < right.object.object_id;
         });
+    return true;
+}
+
+static bool PlanAppleTransactionCommitImpl(
+    const catalog::RandomAccessSource& source,
+    const catalog::AppleCheckpointView& checkpoint,
+    const AppleTransactionCommitRequest& request,
+    AppleTransactionCommitPlan& out_plan,
+    std::string& out_error, std::span<const std::uint64_t> capacity_payload = {}, bool capacity_only = false) try
+{
+    out_plan = {};
+    out_error.clear();
+    RecoveryBudgetErrorScope budget_error{source, out_error};
+    if (!MaterializeRecovery(source, 0, 0, out_error)) return false;
+    const auto& nxsb = checkpoint.container.superblock;
+    const auto& allocation = request.allocation_plan;
+    if (allocation.expected_checkpoint_xid != nxsb.xid ||
+        allocation.transaction_xid != nxsb.next_xid ||
+        allocation.updated_spaceman.object.object_id !=
+            checkpoint.spaceman.object.object_id ||
+        allocation.updated_spaceman.object.type !=
+            checkpoint.spaceman.object.type ||
+        allocation.updated_spaceman.object.subtype !=
+            checkpoint.spaceman.object.subtype ||
+        allocation.updated_spaceman.object.xid != allocation.transaction_xid ||
+        request.next_object_id < nxsb.next_oid)
+    {
+        return Fail(out_error, "AppleTransactionAllocationIdentityInvalid");
+    }
+    if (!ValidateMainWriteCoverage(allocation,
+            request.allocated_main_writes, nxsb.block_size, out_error, capacity_payload, request.file_data))
+    {
+        return false;
+    }
+
+    AppleSnapshotRetentionView snapshot_retention;
+    std::shared_ptr<const std::vector<SnapshotRetentionCatalog>> snapshot_catalogs;
+    if (!request.keeps_snapshots) {
+        if (std::any_of(checkpoint.volumes.begin(), checkpoint.volumes.end(),
+                [](const auto& volume) { return volume.object_map.snapshot_tree_oid != 0; }))
+            return Fail(out_error, "AppleTransactionSnapshotsUnsupported");
+        if (!LoadSnapshotPlanningRetentionCatalogs(source, checkpoint, snapshot_retention, snapshot_catalogs, out_error)) return false;
+    }
+    std::vector<AppleRecoveryCheckpointView> retained;
+    if (!LoadAppleRecoveryCheckpoints(source, checkpoint,
+            request.required_checkpoint_xids, retained, out_error))
+    {
+        return false;
+    }
+    auto required_floor = nxsb.xid;
+    for (const auto& old : retained)
+    {
+        required_floor = (std::min)(required_floor, old.checkpoint.container.superblock.xid);
+        for (const auto& bitmap : old.checkpoint.spaceman.internal_pool.active_bitmaps)
+        {
+            const auto& protected_indices =
+                allocation.effective_protected_internal_pool_bitmap_indices;
+            if (std::find(protected_indices.begin(), protected_indices.end(),
+                    bitmap.rotation_index) == protected_indices.end())
+            {
+                return Fail(out_error, "AppleTransactionRetentionProtectionMissing");
+            }
+        }
+    }
+    if (!retained.empty() &&
+        (allocation.effective_oldest_required_checkpoint_xid == 0 ||
+         allocation.effective_oldest_required_checkpoint_xid > required_floor))
+    {
+        return Fail(out_error, "AppleTransactionRetentionProtectionMissing");
+    }
+
+    AppleCheckpointPublicationRequest publication;
+    publication.expected_checkpoint_xid = nxsb.xid;
+    publication.transaction_xid = allocation.transaction_xid;
+    publication.next_object_id = request.next_object_id;
+    publication.container_object_map_oid = request.container_object_map_oid;
+    publication.required_checkpoint_xids = request.required_checkpoint_xids;
+    for (const auto& old : retained)
+        publication.required_checkpoint_xids.push_back(old.checkpoint.container.superblock.xid);
+    publication.allocator_owned_writes = request.allocated_main_writes;
+    publication.file_data = request.file_data;
+
+    if (!PlanCheckpointEphemeralObjects(source, checkpoint, allocation.updated_spaceman,
+            allocation.writes, request.additional_ephemeral_objects, allocation.transaction_xid, publication, out_error))
+        return false;
 
     AppleTransactionCommitPlan plan;
     if (!(capacity_only
@@ -2708,7 +2312,7 @@ static bool PlanAppleTransactionCommitImpl(
         return AddStableGuard(source, block, nxsb.block_size,
             plan.publication.guard_blocks, guard_index);
     };
-    if (!preserve_snapshots) {
+    if (!request.keeps_snapshots) {
         // The ordinary entry point also observes a complete current owner
         // closure, including untouched peers and hidden descriptor edges.
         // Reuse that proof; do not parse the payload graph a second time.
@@ -2718,157 +2322,17 @@ static bool PlanAppleTransactionCommitImpl(
         for (const auto block : owners->metadata)
             if (!add_guard(block)) return Fail(out_error, "AppleTransactionGuardUnreadable");
     }
-    // The old selected checkpoint may remain byte-identical after a commit.
-    // Bind the destination descriptor slot too: it changes only at the switch,
-    // so both pre-switch guard checks pass, while stale replay fails before I/O.
-    if (preserve_snapshots && !add_guard(plan.publication.superblock_write.physical_block))
-        return Fail(out_error, "AppleTransactionGuardUnreadable");
-    // The candidate is a non-executable input to the retirement owner walk.
-    // The final typed composer proves the inventory and live view below.
-    if (!retirement_candidate && (!snapshot_retention.identities.empty() || inventory_change)) {
-        for (const auto& write : plan.publication.before_superblock_writes)
-            if (protects(write.physical_block, write.bytes.size() / nxsb.block_size))
-                return Fail(out_error, "AppleTransactionSnapshotBlockReused");
-        for (const auto block : snapshot_retention.metadata_blocks)
-            if (!add_guard(block)) return Fail(out_error, "AppleTransactionGuardUnreadable");
-        SnapshotPublicationSource staged(source, plan.publication);
-        auto staged_checkpoint = catalog::LoadAppleCheckpointView(staged, 0, staged.SizeBytes(), out_error);
-        AppleSnapshotRetentionView staged_retention;
-        std::shared_ptr<const std::vector<SnapshotRetentionCatalog>> staged_catalogs;
-        if (!staged_checkpoint || staged_checkpoint->container.superblock.xid != allocation.transaction_xid ||
-            !LoadAppleSnapshotRetentionImpl(staged, *staged_checkpoint, staged_retention, out_error, true, &staged_catalogs)) {
-            if (out_error.empty()) out_error = "AppleTransactionSnapshotStagedOwnershipInvalid";
-            return false;
-        }
-        const auto expected_count = snapshot_retention.identities.size() +
-            (inventory_change && inventory_change->created ? 1 : 0) -
-            (inventory_change && inventory_change->removed ? 1 : 0);
-        if (staged_retention.identities.size() != expected_count)
-            return Fail(out_error, "AppleTransactionSnapshotInventoryChanged");
-        for (const auto& old_identity : snapshot_retention.identities) {
-            if (inventory_change && inventory_change->removed && old_identity == *inventory_change->removed) continue;
-            auto expected = old_identity;
-            expected.scope.checkpoint_xid = allocation.transaction_xid;
-            const auto found = std::find_if(staged_retention.identities.begin(), staged_retention.identities.end(),
-                [&](const auto& id){return id.snapshot_xid == expected.snapshot_xid && id.scope.volume_oid == expected.scope.volume_oid;});
-            if (found == staged_retention.identities.end()) return Fail(out_error, "AppleTransactionSnapshotInventoryChanged");
-            if (inventory_change && inventory_change->removed) {
-                expected.superblock_physical_block = found->superblock_physical_block;
-                expected.extentref_physical_block = found->extentref_physical_block;
-                const auto select = [](const auto& catalogs, const auto& identity,
-                    const SnapshotRetentionCatalog*& selected, std::size_t& index) {
-                    if (!catalogs) return false;
-                    for (const auto& catalog : *catalogs) {
-                        if (catalog.volume_oid != identity.scope.volume_oid ||
-                            catalog.records.inventory.size() != catalog.records.snapshots.size() ||
-                            catalog.records.inventory.size() != catalog.snapshot_payloads.size()) continue;
-                        for (std::size_t i = 0; i < catalog.records.inventory.size(); ++i)
-                            if (catalog.records.inventory[i].xid == identity.snapshot_xid) {
-                                selected = &catalog; index = i; return true;
-                            }
-                    }
-                    return false;
-                };
-                const SnapshotRetentionCatalog* before_catalog = nullptr;
-                const SnapshotRetentionCatalog* after_catalog = nullptr;
-                std::size_t before_index = 0, after_index = 0;
-                if (!select(snapshot_catalogs, old_identity, before_catalog, before_index) ||
-                    !select(staged_catalogs, *found, after_catalog, after_index))
-                    return Fail(out_error, "AppleSnapshotDeleteSurvivorViewMissing");
-                const auto equal = [](const auto& a, const auto& b) {
-                    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
-                        [](const auto& x, const auto& y){return x.key == y.key && x.value == y.value;});};
-                const auto& before_geometry = before_catalog->snapshot_payloads[before_index];
-                const auto& after_geometry = after_catalog->snapshot_payloads[after_index];
-                const bool equal_geometry = before_geometry.size() == after_geometry.size() &&
-                    std::equal(before_geometry.begin(), before_geometry.end(), after_geometry.begin(),
-                        [](const auto& a, const auto& b) {
-                            return a.physical_block == b.physical_block && a.block_count == b.block_count &&
-                                a.kind == b.kind && a.owning_object_id == b.owning_object_id &&
-                                a.reference_count == b.reference_count;
-                        });
-                if (!equal(before_catalog->records.snapshots[before_index].filesystem,
-                        after_catalog->records.snapshots[after_index].filesystem) || !equal_geometry)
-                    return Fail(out_error, "AppleSnapshotDeleteSurvivorViewChanged");
-                const auto& before_meta=before_catalog->records.inventory[before_index];
-                const auto& after_meta=after_catalog->records.inventory[after_index];
-                if (before_meta.create_time_ns!=after_meta.create_time_ns || before_meta.change_time_ns!=after_meta.change_time_ns ||
-                    before_meta.inum!=after_meta.inum || before_meta.flags!=after_meta.flags)
-                    return Fail(out_error, "AppleSnapshotDeleteSurvivorMetadataChanged");
-                std::vector<std::byte> a, b;
-                if (!ReadBlock(source, old_identity.superblock_physical_block, nxsb.block_size, a) ||
-                    !ReadBlock(staged, found->superblock_physical_block, nxsb.block_size, b)) return Fail(out_error, "AppleTransactionGuardUnreadable");
-                // Only checksum, physical OID, metadata XID and extent root
-                // change. Historical namespace, counters and OMAP are stable.
-                for (std::size_t j = 0; j < a.size(); ++j)
-                    if (!(j < 24 || (j >= 0x90 && j < 0x98)) && a[j] != b[j])
-                        return Fail(out_error, "AppleSnapshotDeleteSurvivorMetadataChanged");
-            }
-            if (!(expected == *found))
-                return Fail(out_error, "AppleTransactionSnapshotInventoryChanged");
-        }
-        if (inventory_change && inventory_change->created &&
-            std::find(staged_retention.identities.begin(), staged_retention.identities.end(),
-                *inventory_change->created) == staged_retention.identities.end())
-            return Fail(out_error, "AppleSnapshotCreateStagedIdentityMismatch");
-        if (inventory_change) {
-            const std::vector<SnapshotRetentionCatalog> empty_catalogs;
-            const auto& catalogs = staged_catalogs ? *staged_catalogs : empty_catalogs;
-            // Even final deletion (empty snapshot census) must prove exact
-            // live coverage and allocator ownership independently of staging.
-            for (const auto& volume : staged_checkpoint->volumes) {
-                const auto old = std::find_if(checkpoint.volumes.begin(), checkpoint.volumes.end(),
-                    [&](const auto& v){return v.superblock.object_id == volume.superblock.object_id;});
-                if (old == checkpoint.volumes.end() || old->root_tree.physical_block != volume.root_tree.physical_block ||
-                    old->superblock.root_oid != volume.superblock.root_oid)
-                    return Fail(out_error, "AppleSnapshotInventoryLiveViewChanged");
-                const auto found_catalog = std::find_if(catalogs.begin(), catalogs.end(),
-                    [&](const auto& c) { return c.volume_oid == volume.superblock.object_id; });
-                catalog::AppleSnapshotCatalogRecords empty_catalog;
-                if (found_catalog == catalogs.end()) {
-                    // Empty final deletion has no retention census. Establish
-                    // its canonical live coverage and allocator proof here.
-                    std::vector<ApplePhysicalExtentRecord> payload;
-                    if (!(HasPhysicalSnapshotMetadata(volume) ?
-                            catalog::LoadAppleReadOnlySnapshotCatalog(staged, *staged_checkpoint, volume.superblock.object_id,
-                                empty_catalog, out_error) :
-                            catalog::LoadAppleSnapshotCatalog(staged, *staged_checkpoint, volume.superblock.object_id,
-                                empty_catalog, out_error)) ||
-                        !ChargeRecoveryPayloadGraph(staged, empty_catalog.live.filesystem, empty_catalog.live.extentref, out_error) ||
-                        !ValidateApplePayloadExtentGraph(empty_catalog.live.filesystem, empty_catalog.live.extentref,
-                            nxsb.block_size, nxsb.block_count, payload, out_error) ||
-                        !ValidateAppleCheckpointPayloadOwnership(staged, *staged_checkpoint, payload, out_error)) return false;
-                }
-                const auto& owned = found_catalog == catalogs.end() ? empty_catalog : found_catalog->records;
-                const auto& fs = owned.live.filesystem;
-                const auto& visited = owned.metadata_blocks;
-                std::vector<catalog::BtreeRecord> old_fs; std::vector<std::uint64_t> old_visited;
-                if (!ReadCheckpointTree(source, checkpoint, old->root_tree, old->superblock.omap_oid, old_fs, old_visited, out_error)) return false;
-                const auto equal = [](const auto& a, const auto& b) {
-                    return a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin(),
-                        [](const auto& x,const auto& y){return x.key==y.key && x.value==y.value;});};
-                if (!equal(old_fs, fs)) return Fail(out_error, "AppleSnapshotInventoryLiveViewChanged");
-                for (const auto block : old_visited) if (!add_guard(block)) return Fail(out_error, "AppleTransactionGuardUnreadable");
-                if (inventory_change->created && inventory_change->created->scope.volume_oid == volume.superblock.object_id) {
-                    const auto created = std::find_if(owned.inventory.begin(), owned.inventory.end(),
-                        [&](const auto& s) { return s.xid == inventory_change->created->snapshot_xid; });
-                    if (created == owned.inventory.end() ||
-                        !equal(owned.snapshots[created-owned.inventory.begin()].filesystem, old_fs))
-                        return Fail(out_error, "AppleSnapshotCreateViewChanged");
-                }
-                for (const auto block : visited)
-                    if (std::find(allocation.allocated_main_blocks.begin(), allocation.allocated_main_blocks.end(), block) == allocation.allocated_main_blocks.end() && !add_guard(block))
-                        return Fail(out_error, "AppleTransactionGuardUnreadable");
-            }
-        }
-    }
-    if (!prove_retirement(plan, add_guard)) return false;
+    const auto fills = [&](std::uint64_t first, std::uint64_t end) {
+        return std::any_of(plan.publication.file_data.begin(), plan.publication.file_data.end(), [&](const auto& data) {
+            return data.physical_block < end && first <= data.physical_block + (data.bytes - 1) / nxsb.block_size;
+        });
+    };
     for (const auto& old : retained)
     {
         for (const auto& extent : old.payload_extents)
         {
             const auto end = extent.physical_block + extent.block_count;
-            if (std::any_of(plan.publication.before_superblock_writes.begin(),
+            if (fills(extent.physical_block, end) || std::any_of(plan.publication.before_superblock_writes.begin(),
                     plan.publication.before_superblock_writes.end(), [&](const auto& write) {
                         return write.physical_block < end && extent.physical_block <
                             write.physical_block + write.bytes.size() / nxsb.block_size;
@@ -2877,7 +2341,7 @@ static bool PlanAppleTransactionCommitImpl(
         }
         for (const auto block : old.metadata_blocks)
         {
-            if (std::any_of(plan.publication.before_superblock_writes.begin(),
+            if (fills(block, block + 1) || std::any_of(plan.publication.before_superblock_writes.begin(),
                     plan.publication.before_superblock_writes.end(),
                     [block](const auto& write) { return write.physical_block == block; }))
             {
@@ -2896,19 +2360,19 @@ static bool PlanAppleTransactionCommitImpl(
             return Fail(out_error, "AppleTransactionGuardUnreadable");
         }
     }
-    for (const auto& cib : checkpoint.spaceman.devices[0].cibs)
+    // Only the tables this change replaces: a big drive has thousands of others.
+    const auto& after = allocation.updated_spaceman;
+    for (std::size_t i = 0; i < checkpoint.spaceman.devices[0].cibs.size(); ++i)
     {
-        if (!add_guard(cib.object.physical_block))
-        {
+        const auto block = checkpoint.spaceman.devices[0].cibs[i].object.physical_block;
+        if (after.devices[0].cibs.at(i).object.physical_block != block && !add_guard(block))
             return Fail(out_error, "AppleTransactionGuardUnreadable");
-        }
     }
-    for (const auto& chunk : checkpoint.spaceman.chunks)
+    for (std::size_t i = 0; i < checkpoint.spaceman.chunks.size(); ++i)
     {
-        if (chunk.bitmap_block != 0 && !add_guard(chunk.bitmap_block))
-        {
+        const auto block = checkpoint.spaceman.chunks[i].bitmap_block;
+        if (block != 0 && after.chunks.at(i).bitmap_block != block && !add_guard(block))
             return Fail(out_error, "AppleTransactionGuardUnreadable");
-        }
     }
     for (const auto& bitmap :
          checkpoint.spaceman.internal_pool.active_bitmaps)
@@ -2939,7 +2403,7 @@ bool PlanAppleTransactionCommit(const catalog::RandomAccessSource& source,
     out_plan = {};
     out_error.clear();
     if (!source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20, 1000000, 256ull << 20);
+        auto budget = PlanningBudget(checkpoint);
         catalog::BudgetedRandomAccessSource bounded(source, budget);
         return PlanAppleTransactionCommit(bounded, checkpoint, request, out_plan, out_error);
     }
@@ -2956,7 +2420,7 @@ bool PlanAppleTransactionCommit(const catalog::RandomAccessSource& source,
     if (!VerifyAppleSpacemanOwnershipUnchanged(source, 0, source.SizeBytes(),
             checkpoint.container, checkpoint.spaceman, out_error)) return false;
     AppleTransactionCommitPlan candidate;
-    if (!PlanAppleTransactionCommitImpl(source, checkpoint, request, candidate, out_error, false) ||
+    if (!PlanAppleTransactionCommitImpl(source, checkpoint, request, candidate, out_error) ||
         !observation->VerifyUnchanged(out_error)) return false;
     out_plan = std::move(candidate);
     return true;
@@ -2972,7 +2436,7 @@ bool capacity_detail::PlanCommit(const catalog::RandomAccessSource& source,
     out_plan = {};
     out_error.clear();
     if (!source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20, 1000000, 256ull << 20);
+        auto budget = PlanningBudget(checkpoint);
         catalog::BudgetedRandomAccessSource bounded(source, budget);
         return PlanCommit(bounded, checkpoint, request, payload_blocks, out_plan, out_error);
     }
@@ -2987,7 +2451,7 @@ bool capacity_detail::PlanCommit(const catalog::RandomAccessSource& source,
             checkpoint.container, checkpoint.spaceman, out_error)) return false;
     AppleTransactionCommitPlan candidate;
     if (!PlanAppleTransactionCommitImpl(source, checkpoint, request, candidate, out_error,
-            false, nullptr, false, false, payload_blocks, true) ||
+            payload_blocks, true) ||
         !observation->VerifyUnchanged(out_error)) return false;
     if (!candidate.publication.superblock_write.bytes.empty())
         return Fail(out_error, "AppleCapacityPreviewExecutablePlan");
@@ -2997,51 +2461,4 @@ bool capacity_detail::PlanCommit(const catalog::RandomAccessSource& source,
 catch (const std::bad_alloc&) { out_plan = {}; return RecoveryAllocationFailed(source, out_error); }
 catch (const std::length_error&) { out_plan = {}; return RecoveryAllocationFailed(source, out_error); }
 
-bool PlanAppleSnapshotPreservingCommit(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    AppleTransactionCommitPlan& out_plan, std::string& out_error)
-{
-    return PlanAppleTransactionCommitImpl(source,checkpoint,request,out_plan,out_error,true);
-}
-
-bool PlanAppleSnapshotInventoryCommit(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    const AppleSnapshotInventoryChange& change, AppleTransactionCommitPlan& out_plan, std::string& out_error) try
-{
-    if (!source.ReadBudget()) {
-        auto budget=std::make_shared<catalog::ApfsReadBudget>(65536,256ull<<20,1000000,256ull<<20);
-        catalog::BudgetedRandomAccessSource bounded(source,budget);
-        return PlanAppleSnapshotInventoryCommit(bounded,checkpoint,request,change,out_plan,out_error);
-    }
-    return PlanAppleTransactionCommitImpl(source, checkpoint, request, out_plan, out_error, true, &change);
-}
-catch (const std::bad_alloc&) {out_plan={};return RecoveryAllocationFailed(source,out_error);}
-catch (const std::length_error&) {out_plan={};return RecoveryAllocationFailed(source,out_error);}
-
-bool PlanAppleSnapshotRetirementCandidate(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleTransactionCommitRequest& request,
-    const AppleSnapshotInventoryChange* change, AppleCheckpointPublicationPlan& out_publication,
-    std::string& out_error) try {
-    out_publication = {};
-    if (request.snapshot_retirement_volume_oid)
-        return Fail(out_error, "AppleSnapshotRetirementCandidateInvalid");
-    if (!source.ReadBudget()) {
-        auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ull << 20, 1000000, 256ull << 20);
-        catalog::BudgetedRandomAccessSource bounded(source, budget);
-        return PlanAppleSnapshotRetirementCandidate(bounded, checkpoint, request, change, out_publication, out_error);
-    }
-    AppleTransactionCommitPlan candidate;
-    if (!PlanAppleTransactionCommitImpl(source, checkpoint, request, candidate, out_error, true, change, true))
-        return false;
-    out_publication = std::move(candidate.publication);
-    return true;
-}
-catch (const std::bad_alloc&) {out_publication={};return RecoveryAllocationFailed(source,out_error);}
-catch (const std::length_error&) {out_publication={};return RecoveryAllocationFailed(source,out_error);}
-
 } // namespace apfsaccess::rw
-
-namespace apfsaccess::rw {
-bool FindAppleVolumeReplayBoundary(const catalog::RandomAccessSource&s,const catalog::AppleCheckpointView&c,std::uint64_t v,std::uint64_t x,AppleVolumeReplayBoundary&b,std::string&e){return FindAppleVolumeReplayBoundaryImpl(s,c,v,x,b,e,false);}
-bool FindAppleSnapshotVolumeReplayBoundary(const catalog::RandomAccessSource&s,const catalog::AppleCheckpointView&c,std::uint64_t v,std::uint64_t x,AppleVolumeReplayBoundary&b,std::string&e){return FindAppleVolumeReplayBoundaryImpl(s,c,v,x,b,e,true);}
-}

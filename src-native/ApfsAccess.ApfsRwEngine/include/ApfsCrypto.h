@@ -99,4 +99,8 @@ inline constexpr std::size_t kMaxXtsDataUnitBytes = 65536;
 [[nodiscard]] CryptoResult XtsTransform(std::span<const std::byte> combined_key,
     std::span<const std::byte> tweak_input, std::span<const std::byte> data_unit,
     XtsDirection direction) noexcept;
+// Consecutive 512-byte sectors, at most 65536 bytes, the way APFS encrypts metadata blocks and
+// file data: the tweak of a sector is its number.
+[[nodiscard]] CryptoResult XtsSectors(std::span<const std::byte> volume_key, std::uint64_t first_sector,
+    std::span<const std::byte> data, XtsDirection direction) noexcept;
 } // namespace apfsaccess::crypto

@@ -44,18 +44,17 @@ void RuntimeRepeatedReads()
 {
     ++groups;
     auto source = std::make_shared<RuntimeSource>();
-    source->inner->budget = std::make_shared<ApfsReadBudget>(100000,256ULL*1024*1024,1000000,256ULL*1024*1024);
+    source->inner->budget = std::make_shared<ApfsReadBudget>(6000,32ULL*1024*1024,1000000,256ULL*1024*1024);
     auto session = OpenRuntime(source);
     const auto expected = Expected(4096);
     std::vector<std::byte> bytes;
-    // 106,496 sector reads / 52 MiB actual ciphertext and plaintext. This
-    // exceeds production's 100,000 lifetime-read ceiling using canonical data.
+    // More reads and bytes than the whole budget of the session: each call has its own.
     for (unsigned i = 0; i < 6656; ++i)
     {
         CHECK(session->ReadFile(1000,0,8192,bytes) == E::None);
         CHECK(bytes.size() == 8192 && std::equal(bytes.begin(),bytes.end(),expected.begin()));
     }
-    CHECK(source->runtime_reads == 106496); CHECK(!source->inner->budget->Failed());
+    CHECK(source->runtime_reads == 6656); CHECK(!source->inner->budget->Failed());
     session->Close(); Released();
 }
 void RuntimeRepeatedMetadata()
@@ -78,18 +77,17 @@ void RuntimeRepeatedMetadata()
 void RuntimeLimitsAndRecovery()
 {
     ++groups;
-    for (unsigned kind = 0; kind < 4; ++kind)
+    for (unsigned kind = 1; kind < 4; ++kind)
     {
         auto source = std::make_shared<RuntimeSource>();
-        if (kind == 0) source->limits.reads = 1;
         if (kind == 1) source->limits.read_bytes = 512;
         if (kind == 2) source->limits.materialized_bytes = 2048;
         if (kind == 3) source->limits.materialized_bytes = 1000;
         auto session = OpenRuntime(source);
         std::vector<std::byte> bytes{std::byte{1}};
-        // Kind 2 fails after one read; kind 3 fails the initial reservation.
+        // Only kind 2 gets as far as reading.
         CHECK(session->ReadFile(1000,0,1024,bytes) == E::ResourceLimit); CHECK(bytes.empty());
-        CHECK(source->runtime_reads == (kind == 3 ? 0 : 1));
+        CHECK(source->runtime_reads == (kind == 2 ? 1 : 0));
         CHECK(!source->inner->budget->Failed());
         CHECK(session->ReadFile(1000,0,kind == 3 ? 0 : 1,bytes) == E::None);
         if (kind != 3) CHECK(bytes.size() == 1 && bytes[0] == Expected(4096)[0]);

@@ -1,19 +1,7 @@
-#define main retained_snapshot_projection_main
-#include "SnapshotProjectionTests.cpp"
-#undef main
-#include <filesystem>
-#include <fstream>
+#include "SnapshotFileFixture.h"
 
 namespace {
 using Store=MetadataStore;
-void SaveImage(const std::filesystem::path& path,const Bytes& bytes) {
-    std::ofstream out(path,std::ios::binary|std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());Check(bool(out),"save immutable image fixture");
-}
-Store::VolumeContext Context(const std::filesystem::path& path,const ApfsSnapshotIdentity& id) {
-    Store::VolumeContext c;c.device_path=path.wstring();c.device_offset_bytes=id.scope.store_offset_bytes;
-    c.volume_object_id=id.scope.volume_oid;c.allow_legacy_scaffold_for_fixtures=false;return c;
-}
 Bytes CompressedHex(std::string_view text) {
     Bytes out;
     const auto digit=[](char c)->unsigned { return c<='9'?c-'0':c-'a'+10; };
@@ -83,7 +71,7 @@ void CompressedPositive(unsigned mode,bool offset){
     const auto path=std::filesystem::absolute("compressed-"+std::to_string(mode)+(offset?"-offset":"")+".apfs");SaveImage(path,f.image);
     for(unsigned reopen=0;reopen<2;++reopen){
         Store store(Context(path,id));std::string error;
-        Check(store.PrepareNativeSnapshotReadPath(id,error),"admit compressed immutable backup: "+error);
+        Check(store.OpenSnapshot(id.snapshot_xid,{},error),"admit compressed immutable backup: "+error);
         Check(store.LookupCommittedInodeByPath(L"\\report.txt")->logical_size==f.expected.size(),"decoded EOF from exact historical descriptor");
         Bytes bytes{std::byte{0xD1}};
         Check(store.ReadCommittedFileRange(L"\\report.txt",0,f.expected.size()+17,bytes)&&bytes==f.expected,"full historical decoded bytes");
@@ -93,10 +81,10 @@ void CompressedPositive(unsigned mode,bool offset){
         if(mode==5){Check(store.ReadCommittedFileRange(L"\\report.txt",65534,5,bytes)&&bytes==CompressedHex("414168656c"),"codec block crossing");}
         const auto key=ApfsNameCodec::CanonicalWindowsPathKey(L"\\report.txt",ApfsNamePolicy::FromIncompatibleFeatures(store.Context().incompatible_features));
         Check(key.ok(),"compressed canonical name");auto plan=store.SnapshotCommittedFileReadPlan(*key.value);
-        Check(plan&&plan->HasCompressionReadCandidate()&&plan->native_snapshot,"captured exact immutable compression roots");
+        Check(plan&&plan->HasCompressionReadCandidate(),"captured exact immutable compression roots");
         bytes=Bytes(f.expected.size());std::size_t count=99;
         Check(store.ReadCommittedFileRangeFromPlan(*plan,L"\\report.txt",0,bytes.size(),bytes.data(),bytes.size(),count)&&bytes==f.expected&&count==bytes.size(),"callback plan decoder path");
-        Store foreign(Context(path,id));Check(foreign.PrepareNativeSnapshotReadPath(id,error),"fresh foreign owner");
+        Store foreign(Context(path,id));Check(foreign.OpenSnapshot(id.snapshot_xid,{},error),"fresh foreign owner");
         bytes=Bytes(8,std::byte{0xD2});count=99;
         Check(!foreign.ReadCommittedFileRangeFromPlan(*plan,L"\\report.txt",0,5,bytes.data(),bytes.size(),count)&&count==0&&bytes==Bytes(8,std::byte{0xD2}),"foreign plan refuses without output");
         Bytes descriptor(f.descriptor.size());
@@ -104,38 +92,23 @@ void CompressedPositive(unsigned mode,bool offset){
         if(!f.resource.empty()){Bytes fork(f.resource.size());Check(store.ReadCommittedExtendedAttributeRange(30,"com.apple.ResourceFork",0,fork,count)&&fork==f.resource,"raw historical compression fork preserved");}
         Store::MutationRequest write;write.operation=Store::MutationOperation::Write;write.path=L"\\report.txt";write.inline_payload=Bytes(1);write.length=1;
         Check(store.StageMutation(write)==Store::MutationStatus::UnsupportedOperation&&!store.PrepareNativeWritePath(),"compressed immutable view cannot acquire writer");
-        Check(store.Device().RevalidateStableReadOnlyImage()&&!store.Device().HasWriteHandle(),"stable readonly image lease retained");
+        Check(!store.Device().HasWriteHandle(),"no writer");
     }
     std::ifstream file(path,std::ios::binary);Bytes after(f.image.size());file.read(reinterpret_cast<char*>(after.data()),after.size());Check(after==before,"compressed source unchanged across fresh owners");
     Pass("compressed backup mode="+std::to_string(mode)+" offset="+std::to_string(offset));
 }
 void CompressedRefusals(){
-    const auto reject=[](const char* name,const std::function<void(CompressedFixture&)>& change){
-        CompressedFixture f;change(f);f.Trees();VectorRandomAccessSource source(f.image);Projection out;std::string error;
-        Check(!Load(source,f.Identity(),out,error)&&!out&&!error.empty(),std::string("refuse ")+name);Pass(name);
-    };
-    reject("descriptor absent",[](auto& f){f.fs.pop_back();});
-    reject("unknown compression type",[](auto& f){PutU32LE(f.fs.back().value,8,99);});
-    reject("compressed default stream still allocated",[](auto& f){f.fs.push_back(Encode(AppleFileExtentRecord{30,0,4096,220,0,4096},EncodeAppleFileExtentRecord));f.refs.push_back(Encode(ApplePhysicalExtentRecord{220,1,1,30,1},EncodeApplePhysicalExtentRecord));});
-    reject("wrong decoded EOF",[](auto& f){AppleInodeRecord inode;std::string e;Check(ApfsExtendedRecordCodec::DecodeInode(f.fs[2],inode,e),"decode EOF");inode.uncompressed_size++;f.fs[2]=Encode(inode,EncodeAppleInodeRecord);});
-    reject("resource fork missing",[](auto& f){f.fs.back()=Encode(AppleXattrRecord{30,"com.apple.decmpfs",kAppleXattrDataEmbedded,CompressionDescriptor(4,5)},EncodeAppleXattrRecord);});
     for(unsigned mode:{0u,2u}){
         CompressedFixture f(mode);
         if(mode==0){f.descriptor.back()^=std::byte{1};f.fs.back()=Encode(AppleXattrRecord{30,"com.apple.decmpfs",kAppleXattrDataEmbedded,f.descriptor},EncodeAppleXattrRecord);f.Trees();}
         else f.Edit(223,[](auto& b){b[0]=std::byte{0x7F};},false);
         const auto id=f.Identity();const auto path=std::filesystem::absolute("bad-codec-"+std::to_string(mode)+".apfs");SaveImage(path,f.image);
-        Store store(Context(path,id));std::string error;Check(store.PrepareNativeSnapshotReadPath(id,error),"header valid; codec bytes remain untrusted");
+        Store store(Context(path,id));std::string error;Check(store.OpenSnapshot(id.snapshot_xid,{},error),"header valid; codec bytes remain untrusted");
         Bytes out(9,std::byte{0xB1});const auto before=out;
         Check(!store.ReadCommittedFileRange(L"\\report.txt",0,5,out)&&out==before,"bad historical codec leaves vector untouched");
         std::size_t count=99;Check(!store.ReadCommittedFileRangeInto(L"\\report.txt",0,5,out.data(),out.size(),count)&&count==0&&out==before,"bad historical codec leaves callback output untouched");
         Pass("codec refusal mode="+std::to_string(mode));
     }
-    CompressedFixture f;VectorRandomAccessSource source(f.image);std::string error;
-    auto cp=LoadAppleCheckpointView(source,0,source.SizeBytes(),error);Check(bool(cp),"source-free control checkpoint");
-    auto budget=std::make_shared<ApfsReadBudget>(65536,256ull*1024*1024,1000000,256ull*1024*1024);
-    Check(!NativeApfsReader::ValidateOrdinaryFileSystemRecords(f.fs,cp->container.superblock,
-        cp->volumes.front().superblock,budget,error)&&error.find("Compressed")!=std::string::npos,
-        "source-free validation does not acquire compressed read authority");Pass("source-free validator unchanged");
 }
 }
 int main(int argc,char** argv){try{

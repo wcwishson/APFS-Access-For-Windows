@@ -61,16 +61,6 @@ struct PasswordRecordRewrapResult
     [[nodiscard]] explicit operator bool() const noexcept
         { return error == UnlockError::None && !kek_der.empty(); }
 };
-// Low-level record transform, NOT source identity or publication authority.
-// Reuses the authenticated parser and verifies both old and new unwrap chains.
-// Preserves opaque DER fields, lengths, key class and KDF iteration encoding.
-// Fresh envelope/KDF salts; unchanged KEK and VEK. New password must be nonempty
-// and different. All credentials and unwrapped keys require locked owners.
-// One attempt and three KDF charges share the existing cumulative budget.
-[[nodiscard]] PasswordRecordRewrapResult RewrapPasswordKeyRecords(
-    std::span<const std::byte> vek_der, std::span<const std::byte> kek_der,
-    const crypto::SecureBytes& old_password, const crypto::SecureBytes& new_password,
-    PasswordUnlockBudget& budget) noexcept;
 
 // Exact-format exception to general XTS's unequal-halves rule. Decrypt only,
 // exactly one 4K..64K power-of-two APFS block, UUID used as both AES-128 keys,
@@ -118,6 +108,7 @@ struct PasswordKeybagMetadata
     // user_uuid stays empty: the caller selects one exact returned user.
     PasswordUnlockRequest selection;
     std::vector<KeybagUuid> users;
+    std::uint64_t container_block = 0, volume_block = 0; // Where the two key records are.
 };
 
 // Read-only, credential-free selection from a held immutable container-relative
@@ -127,13 +118,10 @@ struct PasswordKeybagMetadata
 [[nodiscard]] std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadata(
     const RandomAccessSource& source, std::uint64_t volume_oid,
     KeybagLength length, UnlockError& error);
-
-// Exact retained generation; returns only validated public range owners.
-// Original metadata result layout and ordinary inspector ABI stay unchanged.
-[[nodiscard]] std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadataAtCheckpoint(
-    const RandomAccessSource& source, std::uint64_t volume_oid, KeybagLength length,
-    std::uint64_t checkpoint_xid, UnlockError& error,
-    std::uint64_t& container_block, std::uint64_t& volume_block);
+// The same for a checkpoint that is already loaded.
+[[nodiscard]] std::optional<PasswordKeybagMetadata> InspectPasswordKeybagMetadata(
+    const RandomAccessSource& source, const struct ContainerCheckpointView& checkpoint, std::uint64_t volume_oid,
+    KeybagLength length, UnlockError& error);
 
 // Source is an immutable, container-relative snapshot (zero is NX block zero),
 // with a caller-supplied cumulative ReadBudget. Caller must prevent concurrent

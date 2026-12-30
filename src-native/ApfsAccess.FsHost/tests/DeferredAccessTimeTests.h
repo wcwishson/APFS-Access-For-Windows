@@ -23,11 +23,9 @@ struct DeferredAccessTimeFixture302
         auto& volume = fixture.volume;
         volume.device_path = fixture.image.path.wstring();
         volume.volume_object_id = 101;
-        volume.allow_legacy_scaffold_for_fixtures = false;
         c.args.device = volume.device_path; c.args.volume = L"Alpha";
         c.args.volume_object_id = 101; c.args.mount = L"E:";
         c.args.readwrite = true; c.args.readonly = false; c.args.write_backend = L"Native";
-        c.args.allow_legacy_scaffold_for_fixtures = false;
         c.args.write_max_dirty_transactions = 1;
         c.native_write_enabled = true;
         SeedRoot(c);
@@ -62,7 +60,7 @@ struct DeferredAccessTimeFixture302
             std::wstring mount_error;
             if (!Require(MountManifestSession(*fixture.coordinator, c.args, c, mount_error),
                     "atime manifest session prepares without mounting WinFsp") ||
-                !Require(fixture.coordinator->InitializeRequiredCheckpointCensus({{101, {}}, {102, {}}}, error),
+                !Require(InitializeCleanCensus(*fixture.coordinator, c, error),
                     "atime fixture volumes have a clean checkpoint census")) return false;
         }
         else
@@ -72,16 +70,8 @@ struct DeferredAccessTimeFixture302
             if (!c.metadata_store->PrepareNativeWritePath()) return false;
         }
         const auto* view = c.metadata_store->AuthoritativeAppleCheckpointView();
-        if (!Require(view && view->volumes.size() == (manifest ? 2u : 1u) &&
-                IsManifestSession(&c) == manifest,
-                "atime direct authority has one volume; manifest authority owns both")) return false;
-        if (!manifest)
-        {
-            std::uint64_t preimage = 0;
-            std::string error;
-            if (!Require(GetDirectApplePreimageLocked(*c.metadata_store, preimage, error) && preimage != 0,
-                    "atime direct checkpoint identity permits WAL acceptance")) return false;
-        }
+        if (!Require(view && !view->volumes.empty() && IsManifestSession(&c),
+                "the write route is ready")) return false;
         c.payload_spool_volume_identity = Tx::WideToUtf8(L"deferred-atime-302:" + volume.device_path);
         c.tx_manager = std::make_unique<Tx>(L"Conservative");
         c.tx_manager->SetVolumeIdentity(Utf8ToWide(c.payload_spool_volume_identity));
@@ -217,14 +207,14 @@ struct DeferredAccessTimeFixture302
         // An idle worker may be retrying the selected volume. Hold its callback
         // gate while bootstrap tries the complete peer set's publication gates.
         auto& c = *fixture.context;
-        std::lock_guard<std::mutex> mutation(c.mutation_callback_mutex);
+        std::lock_guard<std::mutex> mutation(c.mutation_gate->mutex);
         CompressionManifestRefusal279::OriginalSiblingRecoveryPeers recovery_peers(*this);
         const auto* owner = sibling.tx_manager.get();
         const auto identity = sibling.payload_spool_volume_identity;
         const auto journal = sibling.session_root / "accepted.wal";
         const auto marker = sibling.recovery_marker_file;
         const auto before = sibling.tx_manager->Watermarks();
-        if (!ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(sibling)) return false;
+        if (!RecoverForTest(sibling)) return false;
         const auto after = sibling.tx_manager->Watermarks();
         const auto census = fixture.coordinator->CheckpointCensusSnapshot();
         const auto peer = std::find_if(census.begin(), census.end(), [](const auto& entry) {
@@ -386,8 +376,8 @@ bool TestDeferredAccessTimeShutdown302(bool manifest)
     // Different WAL paths alone did not isolate the former fixed identity.
     if (!manifest)
     {
-        DeferredAccessTimeFixture302 neighbor(false);
-        if (!neighbor.Initialize(false)) return false;
+        DeferredAccessTimeFixture302 neighbor(true);
+        if (!neighbor.Initialize(true)) return false;
         if (!Require(owned.fixture.context->payload_spool_volume_identity !=
                 neighbor.fixture.context->payload_spool_volume_identity &&
                 owned.fixture.context->session_root != neighbor.fixture.context->session_root &&
@@ -503,8 +493,7 @@ void ReportDeferredAccessTimeWorkerFailure302(const char* test, bool manifest, M
         << (g_hydration_read_before_io_hook != nullptr)
         << (g_hydration_materialization_before_publish_hook != nullptr)
         << (g_lazy_payload_handle_published_hook != nullptr);
-    for (const auto* name : {L"APFSACCESS_DISABLE_CONTENT_WRITEBACK", L"APFSACCESS_DEFER_CLOSE_COMMITS",
-            L"APFSACCESS_DISABLE_MANIFEST_WRITE_BATCHING", L"APFSACCESS_PERF_COUNTERS"})
+    for (const auto* name : {L"APFSACCESS_PERF_COUNTERS"})
     {
         wchar_t value[128]{};
         const auto length = GetEnvironmentVariableW(name, value, static_cast<DWORD>(std::size(value)));
@@ -565,10 +554,11 @@ bool TestDeferredAccessTimeOverdue311(bool manifest)
         c.deferred_access_time_first = std::chrono::steady_clock::now() - kDeferredAccessTimeMaximumDelay;
         c.deferred_access_time_deadline = std::chrono::steady_clock::now() + kDeferredAccessTimeIdleDelay;
     }
-    if (!owned.ReadCleanup(L"\\read18", latest)) return false;
+    if (!owned.ReadCleanup(L"\\read19", latest)) return false;
     return Require(c.deferred_access_times.empty() && !c.deferred_access_time_overflow,
             "continuous foreground reads drain overdue atime without waiting for the worker's retry") &&
-        owned.CheckFresh({{L"\\read18", latest}});
+        Require(DrainNativeMutationsByPolicy(&c, L"Flush") == STATUS_SUCCESS, "the read times save") &&
+        owned.CheckFresh({{L"\\read18", previous}, {L"\\read19", latest}});
 }
 
 bool TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(bool manifest)
@@ -603,7 +593,8 @@ bool TestDeferredAccessTimeOverdueDefersWhileWriteHandleOpen(bool manifest)
     if (!Require(!HasOpenWriteHandles(&c) &&
             DrainDeferredAccessTimesIfNeeded(&c, nullptr, false) == STATUS_SUCCESS &&
             c.deferred_access_times.empty(),
-            "overdue atime guard: drains overdue atime once write handles close")) return false;
+            "overdue atime guard: drains overdue atime once write handles close") ||
+        !Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "the read times save")) return false;
     return owned.CheckFresh({{L"\\read17", time}, {L"\\alias", time}});
 }
 
@@ -619,8 +610,6 @@ bool TestDeferredAccessTimeEarlierCommitRefusal568(bool retryable)
     {
         owned.sibling.args = ManifestSessionArgs(owned.fixture.image.path, 102,
             Utf8ToWide(owned.fixture.coordinator->ContainerUuidHex()), L"private-atime-sibling-568", true);
-        owned.sibling.args.write_require_canonical_commit = true;
-        owned.sibling.args.allow_legacy_scaffold_for_fixtures = false;
         std::wstring error;
         if (!MountManifestSession(*owned.fixture.coordinator, owned.sibling.args, owned.sibling, error) ||
             !CompressionManifestRefusal279::SeedAcceptedSibling(owned)) return false;
@@ -663,7 +652,7 @@ bool TestDeferredAccessTimeEarlierCommitRefusal568(bool retryable)
     const auto attempts = c.deferred_commit_worker_claim_attempt_count.load();
     bool preserved = false;
     {
-        std::lock_guard<std::mutex> mutation(c.mutation_callback_mutex);
+        std::lock_guard<std::mutex> mutation(c.mutation_gate->mutex);
         preserved = c.deferred_access_times.size() == 1 &&
             image == ReadFileBytes(owned.fixture.image.path) &&
             wal == ReadFileBytes(c.session_root / "accepted.wal");
@@ -737,8 +726,6 @@ bool TestDeferredAccessTimePressure311()
     auto& c = *owned.fixture.context;
     owned.sibling.args = ManifestSessionArgs(owned.fixture.image.path, 102,
         Utf8ToWide(owned.fixture.coordinator->ContainerUuidHex()), L"private-atime-sibling-311", true);
-    owned.sibling.args.write_require_canonical_commit = true;
-    owned.sibling.args.allow_legacy_scaffold_for_fixtures = false;
     std::wstring error;
     if (!MountManifestSession(*owned.fixture.coordinator, owned.sibling.args, owned.sibling, error)) return false;
     const auto sibling_root = owned.sibling.metadata_store->LookupCommittedInodeByPath(L"\\");
@@ -781,9 +768,13 @@ bool TestDeferredAccessTimePressure311()
         if (!Require(DrainDeferredAccessTimeBatch(&c) == STATUS_SUCCESS && c.deferred_access_times.empty() &&
                 c.deferred_access_time_overflow && c.deferred_access_time_requested,
                 "successful first batch preserves scheduling and age for the remaining timestamps")) return false;
+        // A neighbour volume can only accept work once this one's is saved.
+        if (!Require(CommitNativeMutationsBestEffort(&c, L"Flush") == STATUS_SUCCESS &&
+                FinalizeMutationJournalBestEffort(&c, L"Flush"), "first batch is saved before the neighbour changes")) return false;
     }
     if (!CompressionManifestRefusal279::SeedAcceptedSibling(owned, L"\\accepted-sibling-second-314")) return false;
-    if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_DEVICE_BUSY && c.deferred_access_time_requested &&
+    const auto refused = CB_Flush(&fs, nullptr, nullptr);
+    if (!Require(refused == STATUS_DEVICE_BUSY && c.deferred_access_time_requested &&
             c.deferred_access_times.size() == 2, "new refusal between batches keeps both remaining times scheduled")) return false;
     if (!Require(owned.ReplaySibling(L"\\accepted-sibling-second-314"),
             "second sibling replay uses the generation after first timestamp batch")) return false;
@@ -812,8 +803,6 @@ bool TestDeferredAccessTimeIdleSiblingRetry582(bool stop_before_recovery)
     if (!owned.ReadCleanup(L"\\read17", time)) return false;
     owned.sibling.args = ManifestSessionArgs(owned.fixture.image.path, 102,
         Utf8ToWide(owned.fixture.coordinator->ContainerUuidHex()), L"private-atime-sibling-582", true);
-    owned.sibling.args.write_require_canonical_commit = true;
-    owned.sibling.args.allow_legacy_scaffold_for_fixtures = false;
     std::wstring error;
     if (!MountManifestSession(*owned.fixture.coordinator, owned.sibling.args, owned.sibling, error) ||
         !CompressionManifestRefusal279::SeedAcceptedSibling(owned)) return false;
@@ -846,14 +835,14 @@ bool TestDeferredAccessTimeIdleSiblingRetry582(bool stop_before_recovery)
     while (std::chrono::steady_clock::now() < deadline)
     {
         {
-            std::lock_guard<std::mutex> mutation(c.mutation_callback_mutex);
+            std::lock_guard<std::mutex> mutation(c.mutation_gate->mutex);
             observed = attempts.size() >= 3;
         }
         if (observed) break;
         Sleep(5);
     }
     {
-        std::lock_guard<std::mutex> mutation(c.mutation_callback_mutex);
+        std::lock_guard<std::mutex> mutation(c.mutation_gate->mutex);
         const auto after = owned.fixture.coordinator->DiagnosticsSnapshot(101);
         const auto marks = c.tx_manager->Watermarks();
         bool bounded = observed && attempts.size() <= 5;
@@ -956,8 +945,8 @@ bool TestDeferredAccessTimeIdleFullStatus582()
 bool TestDeferredAccessTimeIdleTerminal582()
 {
     if (!DeferredAccessTimeScratch302()) return false;
-    DeferredAccessTimeFixture302 owned(false);
-    if (!owned.Initialize(false)) return false;
+    DeferredAccessTimeFixture302 owned(true);
+    if (!owned.Initialize(true)) return false;
     auto& c = *owned.fixture.context;
     std::uint64_t time = 0;
     if (!owned.ReadCleanup(L"\\read17", time)) return false;

@@ -1,0 +1,10 @@
+[package]
+name = "apfs-json"
+description = "System.Text.Json-compatible JSON writing and strict reading for APFS Access wire and file formats"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

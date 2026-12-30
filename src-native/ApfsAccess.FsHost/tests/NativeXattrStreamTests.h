@@ -56,7 +56,7 @@ bool TestNativeXattrStreams188(bool manifest, bool interrupt = false, int reject
     const auto payload = [&](std::uint64_t id, std::uint64_t physical, std::vector<std::byte> bytes) {
         if (!add(EncodeAppleDataStreamIdRecord({id, 1}, encoded, error)) ||
             !add(EncodeAppleFileExtentRecord({id, 0, 4096, physical, 0, 4096}, encoded, error)) ||
-            !EncodeApplePhysicalExtentRecord({physical, 1, kApplePhysicalExtentKindNew, id, 1}, encoded, error)) return false;
+            !EncodeApplePhysicalExtentRecord({physical, 1, kApplePhysicalExtentKindNew, id == 777 ? 17 : id, 1}, encoded, error)) return false;
         volume.extentref_records.push_back(encoded); ++volume.additional_file_system_allocated_blocks;
         bytes.resize(4096); builder.authoritative_seeded_main_blocks.push_back({physical, bytes}); return true;
     };
@@ -248,12 +248,12 @@ bool TestNativeXattrStreams188(bool manifest, bool interrupt = false, int reject
                 accepted.size() == 1 && accepted.front().mutations.size() == 1 &&
                 accepted.front().mutations.front().object_id == 17 &&
                 accepted.front().mutations.front().secondary_path_utf8 == "com.apple.ResourceFork" &&
-                ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(r), "fresh canonical store recovers exact callback-accepted identity and attribute")) return false;
+                RecoverForTest(r), "fresh canonical store recovers exact callback-accepted identity and attribute")) return false;
         auto expected = external; expected[0] = replacement; std::vector<std::byte> bytes(expected.size()); std::size_t count = 0;
         const auto stable = ReadFileBytes(fixture.image.path);
         return Require(r.metadata_store->ReadCommittedExtendedAttributeRange(17, "com.apple.ResourceFork", 0, bytes, count) && bytes == expected &&
             count == expected.size() && r.tx_manager->Watermarks().apfs_durable_sequence == marks.accepted_sequence &&
-            ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(r) && stable == ReadFileBytes(fixture.image.path), "recovered bytes durable and second replay idempotent");
+            RecoverForTest(r) && stable == ReadFileBytes(fixture.image.path), "recovered bytes durable and second replay idempotent");
     }
     PVOID lower_hex = nullptr, protected_query = nullptr;
     if (!Require(NT_SUCCESS(open(ToLowerInvariant(NativeXattrStreamName("user.Binary")), lower_hex)) &&
@@ -290,6 +290,7 @@ bool TestNativeXattrStreams188(bool manifest, bool interrupt = false, int reject
     PVOID base = nullptr;
     if (!Require(NT_SUCCESS(open(L"", base)) && NT_SUCCESS(CB_Rename(&fs, base, const_cast<PWSTR>(L"\\file"),
             const_cast<PWSTR>(L"\\renamed"), FALSE)) && read(generic, expected), "base rename preserves retained xattr identity")) return false;
+    if (!Require(NT_SUCCESS(CB_Flush(&fs, nullptr, nullptr)), "everything saves")) return false;
     Store fresh(fixture.volume);
     std::vector<std::byte> actual(expected.size()); std::size_t count = 0; std::vector<std::byte> actual_content;
     if (!Require(fresh.PrepareNativeWritePath(), "fresh canonical reopen")) return false;
@@ -322,7 +323,7 @@ bool TestNativeXattrLargeForkRoundtrip()
 {
     using namespace apfsaccess::rw;
     using Store = MetadataStore;
-    DirectorySymlinkFixture fixture(false);
+    DirectorySymlinkFixture fixture(true);
     auto builder = TwoProjectableVolumeStore();
     builder.volumes.resize(1);
     // The 1 MiB fork plus per-chunk commit overhead needs room: the
@@ -348,7 +349,7 @@ bool TestNativeXattrLargeForkRoundtrip()
     if (!add(EncodeAppleDirectoryRecord(link, encoded, error))) return false;
     const std::vector<std::byte> finder(32, std::byte{0x46});
     if (!add(EncodeAppleXattrRecord({17, "com.apple.FinderInfo", kAppleXattrDataEmbedded, finder}, encoded, error))) return false;
-    if (!WriteFileBytes(fixture.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) || !fixture.Initialize(false)) return false;
+    if (!WriteFileBytes(fixture.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) || !fixture.Initialize(true)) return false;
     auto& c = *fixture.context; auto fs = BuildFileSystem(&c);
     FSP_FSCTL_FILE_INFO info{};
     std::vector<PVOID> handles;

@@ -62,7 +62,6 @@ void BaselineAdmission()
     Store::VolumeContext context; context.device_path = path.wstring(); context.volume_object_id = 101;
     context.container_uuid_hex = fixture.checkpoint.container.superblock.uuid_hex;
     context.volume_uuid_hex = fixture.checkpoint.volumes[0].superblock.uuid_hex;
-    context.allow_legacy_scaffold_for_fixtures = false;
     Store store(context); Check(store.PrepareNativeWritePath(), "baseline native reader opens");
     Check(store.StageMutation(Mutation(Proof(fixture, "Renamed"))) == Store::MutationStatus::Applied,
         "RED/GREEN: valid native volume rename stages instead of unsupported");
@@ -81,7 +80,6 @@ std::unique_ptr<Owner> OpenOwner(const std::filesystem::path& path, Tx* journal 
         ContainerVolumeSession session; session.volume_object_id = oid;
         session.container_uuid_hex = owner->ContainerUuidHex(); session.requested_write = true;
         session.use_canonical_transaction = true; session.recovery_identity = "unchanged-owner-" + std::to_string(oid);
-        session.metadata_context.allow_legacy_scaffold_for_fixtures = false;
         Check(owner->MountVolume(session, error), "mount native image session: " + error);
         VolumeCheckpointPins pins; pins.volume_object_id = oid;
         if (oid == 101 && journal)
@@ -331,14 +329,14 @@ void CodecAndSnapshot()
     const auto rename = Proof(fixture, "SnapshotRefused");
     AppleVolumeTransactionPlan planned; VectorRandomAccessSource source(fixture.image);
     Check(!PlanVolumeRenameCheckpoint(source, fixture.checkpoint, rename, {rename.checkpoint}, planned, error) &&
-        error == "VolumeRenameSnapshotsUnsupported", "rename profile explicitly preserves snapshot unsupported admission");
+        error == "SnapshotInventoryCountMismatch", "a volume whose snapshot count and list disagree is not renamed: " + error);
     SaveImage(path, fixture.image);
     const auto before = ReadImage(path);
     Check(before == fixture.image && planned.commit.publication.before_superblock_writes.empty(), "snapshot refusal produces no publishable plan");
 }
 void Capacity()
 {
-    auto spec = RenameSpec(); spec.authoritative_main_free_blocks = 5;
+    auto spec = RenameSpec(); spec.authoritative_main_free_blocks = 2;
     for (auto& volume : spec.volumes) volume.reserve_block_count = 0;
     Fixture fixture(spec); auto path = std::filesystem::absolute("capacity.apfs"); SaveImage(path, fixture.image);
     auto owner = OpenOwner(path); Tx journal(L"Strict"); Configure(journal, "capacity.wal"); std::string error;

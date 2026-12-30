@@ -22,17 +22,21 @@ enum class AppleCheckpointWriteKind
     CheckpointData,
     CheckpointMap,
     CheckpointSuperblock,
-    // Fusion tier-2 anchor mirror: same new NXSB with the tier role bit,
-    // published to the second member between the prepublication flush and
-    // the main switch. Never part of before_superblock_writes; the executor
-    // emits it at its own ordered stage only when present.
-    FusionTier2Anchor,
 };
 
 struct AppleCheckpointPhysicalWrite
 {
     std::uint64_t physical_block = 0;
     std::vector<std::byte> bytes;
+};
+
+// File data that stays where it waits until it is written, and is then copied piece by piece.
+// `bytes` may end inside the last block; the rest of that block becomes zero.
+struct AppleCheckpointFileData
+{
+    std::uint64_t physical_block = 0;
+    std::uint64_t bytes = 0;
+    std::function<bool(std::uint64_t at, std::span<std::byte> destination)> read;
 };
 
 struct AppleCheckpointEphemeralObject
@@ -53,6 +57,7 @@ struct AppleCheckpointPublicationRequest
     // Exact unresolved-recovery generations; each is reloaded from this store.
     std::vector<std::uint64_t> required_checkpoint_xids;
     std::vector<AppleCheckpointPhysicalWrite> allocator_owned_writes;
+    std::vector<AppleCheckpointFileData> file_data;
     // This is the complete ephemeral object set for the new checkpoint, not
     // merely the objects changed by this transaction.
     std::vector<AppleCheckpointEphemeralObject> ephemeral_objects;
@@ -66,13 +71,6 @@ struct AppleCheckpointPublicationRequest
 // and reserve the relocated blocks. This generic publisher checks staging,
 // bounds and protected-range exclusion. Both zero preserve nx_keylocker.
 struct AppleCheckpointKeylockerReplacement
-{
-    std::uint64_t start_block = 0, block_count = 0;
-};
-
-// Initial encryption must prove the absent source bag and reserve new blocks
-// before calling. Unlike replacement, this requires an empty current NX range.
-struct AppleCheckpointKeylockerInitialization
 {
     std::uint64_t start_block = 0, block_count = 0;
 };
@@ -98,13 +96,9 @@ struct AppleCheckpointPublicationPlan
     std::uint64_t transaction_xid = 0;
     std::uint64_t next_object_id = 0;
     std::vector<AppleCheckpointGuardBlock> guard_blocks;
+    std::vector<AppleCheckpointFileData> file_data;
     std::vector<AppleCheckpointPlannedWrite> before_superblock_writes;
     AppleCheckpointPlannedWrite superblock_write;
-    // Absent for single-store containers. When present, the executor writes
-    // and verifies it after the prepublication flush and flushes again
-    // before the main checkpoint switch, keeping tier-2 ahead by at most one
-    // generation that the bind layer tolerates by selecting the main anchor.
-    std::optional<AppleCheckpointPlannedWrite> fusion_tier2_anchor_write;
     catalog::ContainerCheckpointView published_checkpoint;
 };
 
@@ -124,14 +118,6 @@ bool PlanAppleCheckpointPublication(
     AppleCheckpointPublicationPlan& out_plan,
     std::string& out_error,
     const AppleCheckpointKeylockerReplacement& keylocker);
-
-bool PlanAppleCheckpointKeylockerInitialization(
-    const catalog::RandomAccessSource& source,
-    const catalog::ContainerCheckpointView& checkpoint,
-    const AppleCheckpointPublicationRequest& request,
-    AppleCheckpointPublicationPlan& out_plan,
-    std::string& out_error,
-    const AppleCheckpointKeylockerInitialization& keylocker);
 
 class AppleCheckpointWriteTarget
 {
@@ -178,6 +164,13 @@ public:
         }
         return true;
     }
+    // Whole neighbouring blocks.
+    virtual bool WriteRange(std::uint64_t physical_block, std::uint32_t block_size, std::span<const std::byte> bytes)
+    {
+        for (std::size_t at = 0; at < bytes.size(); at += block_size)
+            if (!WriteBlock(physical_block + at / block_size, bytes.subspan(at, block_size))) return false;
+        return true;
+    }
     virtual bool Flush() = 0;
 };
 
@@ -185,8 +178,8 @@ using AppleCheckpointStageHook =
     std::function<bool(std::string_view stage)>;
 
 // Rechecks the selected checkpoint, writes and verifies every non-publishing
-// block after the first flush, writes the new NXSB last, then rechecks the
-// complete publication after the final flush. Verification bypasses target caches.
+// block after the first flush, writes the new NXSB last, then rechecks all but
+// the files' data after the final flush. Verification bypasses target caches.
 bool ExecuteAppleCheckpointPublication(
     AppleCheckpointWriteTarget& target,
     const AppleCheckpointPublicationPlan& plan,

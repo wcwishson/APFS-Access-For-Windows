@@ -11,12 +11,10 @@ bool RunNativeCompressionReadTask5(bool malformed, bool resource_backed = false,
     // Check before DirectorySymlinkFixture constructs its temporary image.
     if (!Require(ToLowerInvariant(std::filesystem::temp_directory_path().root_name().wstring()) == L"d:",
             "Task5 requires runner TEMP/TMP on D: before fixture construction")) return false;
-    for (const bool manifest : {false, true})
+    for (const bool manifest : {true})
     {
         DirectorySymlinkFixture fixture(manifest);
         auto& c = *fixture.context;
-        c.args.write_require_canonical_commit = true;
-        c.args.allow_legacy_scaffold_for_fixtures = false;
         auto builder = TwoProjectableVolumeStore();
         if (!manifest) builder.volumes.resize(1);
         builder.authoritative_checkpoint = true;
@@ -80,11 +78,10 @@ bool RunNativeCompressionReadTask5(bool malformed, bool resource_backed = false,
             !Require(SortAppleBtreeRecords(records, AppleBtreeKeyOrder::FileSystemCaseSensitive, error) &&
                 WriteFileBytes(fixture.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) &&
                 fixture.Initialize(manifest), "Task5 strict direct/manifest image initializes")) return false;
-        auto& store = *c.metadata_store;
         auto fs = BuildFileSystem(&c);
+        auto& store = *c.metadata_store;
         auto node = FindNode(&c, L"\\compressed");
-        if (!Require(node && c.args.write_require_canonical_commit &&
-                !c.args.allow_legacy_scaffold_for_fixtures && !fixture.volume.allow_legacy_scaffold_for_fixtures &&
+        if (!Require(node &&
                 store.AuthoritativeAppleCheckpointView() && store.HasUnsupportedContentTransform(17),
                 "Task5 canonical authority retains the compressed mutation guard")) return false;
         const auto plan = store.SnapshotCommittedFileReadPlan(NodePathKey(&c, *node));
@@ -138,7 +135,7 @@ bool RunNativeCompressionReadTask5(bool malformed, bool resource_backed = false,
             const auto spool = c.payload_spool->SnapshotCounters();
             return std::vector<std::uint64_t>{store.CheckpointXid().value_or(0),
                 store.PendingMutationCount(), store.PendingAllocationCount(), store.PendingDeallocationCount(),
-                store.PendingBtreeRecordCount(), store.PendingObjectMapUpdateCount(),
+                store.PendingObjectMapUpdateCount(),
                 store.PendingPayloadDirtyByteEstimate(), c.tx_manager->PendingMutationCount(),
                 c.tx_manager->NextMutationSequence(), marks.accepted_sequence, marks.apfs_durable_sequence,
                 marks.cleanup_sequence, spool.spool_bytes, spool.dirty_range_count,

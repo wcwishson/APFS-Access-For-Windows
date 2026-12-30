@@ -390,7 +390,6 @@ bool TestNativeCompressionPreservedStreamAuthentication(std::uint64_t private_id
     }
     if (!Require(published,
         "publish compressed owner with a separately stored ordinary FinderInfo")) return false;
-    auto& c = *fixture.owned.fixture.context;
     F::Store fresh(fixture.owned.fixture.volume);
     if (!Require(fresh.PrepareNativeWritePath() && fixture.Verify(fresh) == Result::Verified,
         "unchanged external FinderInfo is authenticated against accepted preimage")) return false;

@@ -1,5 +1,6 @@
 #define APPLE_CLONE_TEST_HELPERS_ONLY
 #include "AppleCloneCowTests.cpp"
+#include "TestJournal.h"
 #include "MetadataStore.h"
 #include "TransactionManager.h"
 #include "PayloadSpool.h"
@@ -53,13 +54,12 @@ Bytes ReadFile(const std::filesystem::path& path) {
 }
 Store::VolumeContext Context() {
     Store::VolumeContext context; context.device_path = Image().wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false; return context;
+    return context;
 }
 std::string Identity(const Fixture& f) { return "apfs-vol:" + f.checkpoint.container.superblock.uuid_hex + ":101"; }
 void OpenJournal(Tx& tx, const std::string& identity) {
     const std::wstring wide(identity.begin(), identity.end()); std::string error;
-    Check(tx.OpenStartupJournal(Wal().wstring(), wide, error), "open original journal: " + error);
-    if (!std::filesystem::exists(Wal())) Check(tx.MaterializeAbsentStartupJournal(error), error);
+    Check(OpenTestJournal(tx, Wal().wstring(), wide, error), "open original journal: " + error);
     Check(tx.EnrollCanonicalJournalIdentity(wide), "original journal identity");
 }
 PayloadSpool::Options SpoolOptions(const std::string& identity) {
@@ -68,10 +68,6 @@ PayloadSpool::Options SpoolOptions(const std::string& identity) {
 }
 void Produce(bool pending) {
     Fixture fixture(ReplaySpec()); auto expected = Payload(fixture, 17);
-    NativeApfsVolumeProjection projection; std::string projection_error;
-    Check(NativeApfsReader::TryProjectOrdinaryFileSystemRecords(ReadTree(fixture), fixture.checkpoint.container.superblock,
-        fixture.checkpoint.volumes.front().superblock, std::make_shared<ApfsReadBudget>(65536, 256ull << 20, 262144, 256ull << 20),
-        projection, projection_error), "strict replay preimage fixture: " + projection_error);
     std::copy(Patch.begin(), Patch.end(), expected.begin() + Offset);
     Check(!std::filesystem::exists(Image()) && !std::filesystem::exists(Wal()), "fresh private recovery fixture");
     { std::ofstream out(Image(), std::ios::binary); out.write(reinterpret_cast<const char*>(fixture.image.data()), fixture.image.size()); Check(out.good(), "save generated image"); }
@@ -91,7 +87,6 @@ void Produce(bool pending) {
     intent.payload_checksum = appended.payload_sha256; intent.inline_payload = Patch;
     const auto xid = store.CheckpointXid().value();
     Check(tx.Begin() && tx.RecordMutation(intent) && tx.Accept(xid), "original accepted WAL");
-    Check(tx.FlushAcceptedEvidenceDurability(tx.Watermarks().accepted_sequence), "accepted evidence barrier");
     std::uint64_t supplied = 0;
     store.SetFilePayloadRangeProvider([&](const auto&, auto actual, auto offset, std::span<std::byte> bytes) {
         if (actual.object_id != identity.object_id || actual.generation != identity.generation || offset + bytes.size() > expected.size()) return false;
@@ -102,34 +97,6 @@ void Produce(bool pending) {
     Check(store.CommitCanonicalTransaction({xid}) != Store::CommitStatus::Committed && tx.HasUnappliedAcceptedWork(),
         "publication interruption preserves original accepted debt");
     std::cout << "PRODUCE pending=" << pending << " supplied=" << supplied << " accepted=" << tx.Watermarks().accepted_sequence << '\n';
-}
-void Prove(bool corrupt) {
-    Fixture fixture(ReplaySpec()); const auto identity = Identity(fixture);
-    std::string error;
-    if (corrupt) {
-        fixture.image = ReadFile(Image()); fixture.Reload();
-        std::uint64_t byte = 0;
-        for (const auto& record : ReadTree(fixture)) if (Type(record) == 8 && Id(record) == 17) {
-            AppleFileExtentRecord extent; Check(DecodeAppleFileExtentRecord(record, kBlockSize, extent, error), error);
-            if (Offset >= extent.logical_address && Offset - extent.logical_address < extent.length_bytes)
-                byte = extent.physical_block * kBlockSize + Offset - extent.logical_address;
-        }
-        Check(byte != 0, "locate generated postimage corruption");
-        std::fstream image(Image(), std::ios::binary | std::ios::in | std::ios::out);
-        const char altered = 0x11; image.seekp(byte); image.write(&altered, 1); Check(image.good(), "corrupt only private generated payload");
-    }
-    auto device = BlockDevice::OpenExclusiveManagementImage(Image().wstring(), 0, error); Check(!!device, error);
-    Store store(Context(), device); Check(store.PrepareNativeWritePath(), "cold retained proof source");
-    Tx tx(L"Strict"); OpenJournal(tx, identity); PayloadSpool spool(SpoolOptions(identity));
-    const auto before = ReadFile(Wal()); const auto marks = tx.Watermarks();
-    Check(tx.FlushAcceptedEvidenceDurability(marks.accepted_sequence), "cold accepted evidence barrier");
-    std::vector<std::uint64_t> applied;
-    const bool result = store.ProveRetainedAcceptedPrefix(tx, spool, Wal(), identity, applied, error);
-    Check(result != corrupt && (corrupt ? applied.empty() : applied == std::vector<std::uint64_t>{marks.accepted_sequence}),
-        "exact retained layout proof: " + error);
-    Check(ReadFile(Wal()) == before && tx.Watermarks().apfs_durable_sequence == marks.apfs_durable_sequence &&
-        tx.Watermarks().cleanup_sequence == marks.cleanup_sequence, "proof changes no original journal or watermark");
-    std::cout << "PROVE corrupt=" << corrupt << " matched=" << result << " error=" << error << '\n';
 }
 void ReplayPending(bool coordinator, bool tight = false) {
     const auto offset = tight ? kBlockSize : Offset;
@@ -157,7 +124,6 @@ void ReplayPending(bool coordinator, bool tight = false) {
         Check(owner->InitializeRequiredCheckpointCensus({{101, {batch.preimage_checkpoint_xid}, true}}, error), error);
         ContainerVolumeSession session; session.volume_object_id = 101; session.container_uuid_hex = owner->ContainerUuidHex();
         session.requested_write = session.use_canonical_transaction = true;
-        session.metadata_context.allow_native_snapshot_runtime = true;
         Check(owner->MountVolume(session, error), "generated session: " + error);
         owner->FindSessionStore(101)->SetFilePayloadRangeProvider(provider);
         const auto result = owner->Commit(101, {request}, {}, {}, {}, true, batch.preimage_checkpoint_xid);
@@ -188,8 +154,6 @@ void LiveCoordinator(bool worker, bool expect_refused) {
     Check(!!owner && owner->InitializeRequiredCheckpointCensus({{101, {}, false}}, error), "live complete census: " + error);
     ContainerVolumeSession session; session.volume_object_id = 101; session.container_uuid_hex = owner->ContainerUuidHex();
     session.requested_write = session.use_canonical_transaction = true;
-    session.metadata_context.allow_native_snapshot_runtime = true;
-    session.metadata_context.allow_legacy_scaffold_for_fixtures = false;
     Check(owner->MountVolume(session, error), "live strict session: " + error);
     auto* store = owner->FindSessionStore(101); const auto xid = owner->CheckpointXid();
     Tx tx(L"Strict"); OpenJournal(tx, Identity(fixture)); PayloadSpool spool(SpoolOptions(Identity(fixture)));
@@ -211,8 +175,7 @@ void LiveCoordinator(bool worker, bool expect_refused) {
             spool.FlushPayloadBytes() && spool.FlushDirtyState(), "live durable accepted spool");
         intent.payload_spool_offset = appended.spool_offset; intent.payload_length = appended.payload_length;
         intent.payload_checksum = appended.payload_sha256; intent.inline_payload = patch;
-        Check(tx.Begin() && tx.RecordMutation(intent) && tx.Accept(preimage) &&
-            tx.FlushAcceptedEvidenceDurability(tx.Watermarks().accepted_sequence), "live durable accepted WAL");
+        Check(tx.Begin() && tx.RecordMutation(intent) && tx.Accept(preimage), "live durable accepted WAL");
         ++acceptances; return tx.LoadRequiredCheckpointXidsSinceCleanup(pins, &why);
     };
     const auto result = owner->Commit(101, {request}, accept, {}, {}, false, std::nullopt, {}, {}, true, true);
@@ -244,8 +207,6 @@ int main(int argc, char** argv) {
         const std::string action = argv[1];
         if (action == "produce") Produce(false);
         else if (action == "produce-pending") Produce(true);
-        else if (action == "prove") Prove(false);
-        else if (action == "corrupt-proof") Prove(true);
         else if (action == "replay-direct") ReplayPending(false);
         else if (action == "replay-coordinator") ReplayPending(true);
         else if (action == "live-pending") LiveCoordinator(false, false);

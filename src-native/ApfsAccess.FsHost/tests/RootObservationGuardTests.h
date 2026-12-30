@@ -201,8 +201,15 @@ bool CheckRequest(MountContext& c, FSP_FILE_SYSTEM& fs, OriginalCalls& calls,
     const bool classified = IsCachedRootObservationRequest(c, fs, request.Get()) == eligible;
     const bool succeeded = Guarded(fs, request, [] { return true; });
     const auto delegated = eligible ? 0u : 1u;
-    return Require(classified && succeeded && calls.enters == enters + delegated &&
-        calls.leaves == leaves + delegated && calls.unmatched == 0, message);
+    const bool ok = classified && succeeded && calls.enters == enters + delegated &&
+        calls.leaves == leaves + delegated && calls.unmatched == 0;
+    if (!ok)
+        std::cerr << "[INFO] root guard check: classified=" << classified << " succeeded=" << succeeded
+                  << " enters+" << (calls.enters - enters) << " leaves+" << (calls.leaves - leaves)
+                  << " unmatched=" << calls.unmatched << " expected_delegations=" << delegated
+                  << " manifest=" << IsManifestSession(&c) << " strategy=" << fs.OpGuardStrategy
+                  << " encrypted=" << c.args.encrypted.enabled << '\n';
+    return Require(ok, message);
 }
 
 bool Classifications(MountContext& c, FSP_FILE_SYSTEM& fs, OriginalCalls& calls)
@@ -289,16 +296,21 @@ bool Classifications(MountContext& c, FSP_FILE_SYSTEM& fs, OriginalCalls& calls)
 bool ProfileDelegation(MountContext& c, FSP_FILE_SYSTEM& fs, OriginalCalls& calls)
 {
     bool ok = true;
+    int profile = 0;
     const auto check = [&] {
         Request root, volume;
         volume.Get().Kind = FspFsctlTransactQueryVolumeInformationKind;
-        ok &= CheckRequest(c, fs, calls, root, false, "root guard: excluded profile delegates root");
-        ok &= CheckRequest(c, fs, calls, volume, false, "root guard: excluded profile delegates volume query");
+        const bool root_ok = CheckRequest(c, fs, calls, root, false, "root guard: excluded profile delegates root");
+        const bool volume_ok = CheckRequest(c, fs, calls, volume, false, "root guard: excluded profile delegates volume query");
+        if (!root_ok || !volume_ok)
+            std::cerr << "[INFO] root guard: excluded profile case " << profile << " enters=" << calls.enters
+                      << " leaves=" << calls.leaves << " unmatched=" << calls.unmatched << '\n';
+        ok &= root_ok && volume_ok;
+        ++profile;
     };
     const auto args = c.args;
     ScopeExit restore{[&] { c.args = args; fs.OpGuardStrategy = FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE; }};
     c.args.encrypted.enabled = true; check(); c.args = args;
-    c.args.fusion.enabled = true; check(); c.args = args;
     c.args.snapshot_xid = 20; check(); c.args = args;
     c.args.snapshot_name = L"guard-snapshot"; check(); c.args = args;
     fs.OpGuardStrategy = FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_COARSE;

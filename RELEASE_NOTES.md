@@ -1,5 +1,87 @@
 # APFS Access Release Notes
 
+## APFS Access 2.0
+
+APFS Access 2.0 is the biggest update so far. It adds full drive management in the style of Disk Utility on a Mac, makes everyday File Explorer work much faster, brings drives back by themselves after sleep, and shrinks the whole app from about 200 MB to 5 MB.
+
+### Download
+
+Most users should download:
+
+- `APFS.Access.exe` (Single-file portable click-and-run application)
+
+Advanced users can also download:
+
+- `APFSAccess-2.0.0-win-x64-click-run.zip` (Unpackaged bundle with a start script and `README_RUN.txt`)
+- `APFSAccess-2.0.0-sha256.txt` (SHA-256 verification checksums)
+
+**Coming from 1.0.7 or earlier?** Let running copies finish and save open files, then download `APFS.Access.exe` and start it. It closes the old version, ejects its drives safely, takes its place and starts by itself. Your settings stay. The update button inside the old version cannot install 2.0, so this one time the download is by hand. From 2.0 on, one click on **`Relaunch to update`** does everything.
+
+---
+
+### What's New in 2.0
+
+1. **Manage Physical Drives Like Disk Utility on a Mac:**
+   - **`Resize`** makes the APFS part of a drive larger, up to the whole drive, or smaller. Your files stay.
+   - **`Erase`** sets up a whole drive as APFS. APFS Access shows what will be lost and asks you to type the drive's name first. The disk Windows runs from is locked.
+   - **`Add Volume`**, **`Delete Volume`**, **`Rename`** and **`Size Limit`** now work on real drives.
+   - **`Snapshots`** freezes a volume as it is now, so you can open it later and copy files back out.
+   - **`Check`** looks for damage without changing anything, and names the files that are affected.
+
+2. **Much Faster File Explorer Work:**
+   - Copying many small files no longer pauses on every file. In our test on a USB flash drive, 1.0.7 copied about one small file every four seconds, and 2.0 copies about 400 per second.
+   - Deleting, moving and renaming many files is much faster too. A folder with a thousand files is deleted in about a second.
+   - Saving documents is much quicker in programs that write a new file and swap the names, as Word does.
+   - The drive stays usable while a big file is being copied to it, and big copies need far less memory.
+
+3. **Drives Come Back by Themselves:**
+   - Your drives are there again after the PC was asleep, without a click.
+   - If a drive is unplugged by mistake, plug it in again and it comes back. A file that was still being copied has to be copied again.
+   - If the app is stopped in the middle of a copy, the drive opens again within seconds, and files that were already saved stay intact.
+
+4. **Cleaner Single-Window Dashboard:**
+   - Drives are on the left, storage use and volumes on the right, and all actions at the top.
+   - Every volume shows its status, drive letter and free space, with the button you need next: **`Open`**, **`Mount`** or **`Fix`**.
+
+5. **Encrypted APFS Drives:**
+   - Encrypted APFS drives now open with their password, for browsing and copying files out.
+   - Password-protected disk images open with the **`Disk images`** button.
+
+6. **Clearer Warnings:**
+   - **`Eject`**, **`Quit`** and everything else that disconnects a volume now name the program that still has files open, and ask before they go on.
+   - Buttons that delete something are red and always ask first.
+
+7. **Much Smaller App, Easier Setup:**
+   - The app was rebuilt from the ground up. The download is about 5 MB instead of about 200 MB.
+   - The Microsoft Visual C++ runtime no longer needs to be installed. Only the free WinFsp driver is needed.
+
+8. **One-Click Updates:**
+   - APFS Access looks for a new version once a week, or when you click **`Check for updates`**.
+   - When one is ready, **`Relaunch to update`** appears quietly at the bottom left. Click it when it suits you: the app ejects your drives safely, installs the new version, starts it, and brings your drives back.
+   - Starting a newly downloaded version while an older one is running now works too: it takes the old one's place, and you no longer have to quit the old one first.
+
+---
+
+### Current Limits
+
+- Drive management was tested on a USB flash drive. Internal drives and USB SSDs use the same steps but have not been tried yet, so back up first.
+- Encrypted drives are read-only for now. They were tested with an encrypted test volume on a USB drive, not yet with a drive that was encrypted on a Mac.
+- The tools for Apple Fusion drives and for browsing macOS system disks are no longer included.
+- Repairing damage found by **`Check`**, and setting a whole volume back to a snapshot, are not possible yet.
+
+---
+
+### Everyday Use
+
+- **Green** means the volume is mounted read/write and healthy.
+- **Yellow** means the volume is mounted read-only (safe for browsing and copying files out).
+- **Orange** means mounted with an attention notice.
+- **Blue** means file changes are still finishing.
+- **Red** means a problem needs attention. Click **`Fix`** or **`Rescan`**.
+- Always click **`Eject`** before unplugging a drive so pending changes save cleanly.
+
+---
+
 ## APFS Access 1.0.7
 
 APFS Access 1.0.7 focuses on smooth day-to-day Windows File Explorer usability, clearer controls, much stronger drive recovery, and a refreshed look for the desktop dashboard and system tray.

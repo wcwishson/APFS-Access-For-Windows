@@ -72,7 +72,7 @@ inline bool Walk(const RandomAccessSource& source, std::vector<BtreeRecord>& rec
 
 inline bool TestApfsBudgetRejectsReadBeforeAllocation()
 {
-    CountingSource raw(std::vector<std::byte>{});
+    CountingSource raw(std::vector<std::byte>(2u << 20));
     auto budget = std::make_shared<ApfsReadBudget>(10, BlockSize, 10, Unlimited);
     BudgetedRandomAccessSource source(raw, budget);
     std::vector<BtreeRecord> records(1);

@@ -1,11 +1,9 @@
 #include "MetadataStore.h"
+#include "Sha256Digest.h"
 #include "ApfsCompression.h"
 #include "CompressionRewrite.h"
-#include "NativeClone.h"
 #include "VolumeMetadata.h"
-#include "SnapshotRuntime.h"
-#include "SnapshotRuntimeSource.h"
-#include "ApfsRepair.h"
+#include "VolumeMetadata.h"
 #include "TransactionManager.h"
 #include "PayloadSpool.h"
 #include "CompressionAttributeDigest.h"
@@ -17,22 +15,17 @@
 #include "ApfsObjectMapStore.h"
 #include "ApfsSpacemanStore.h"
 #include "ApfsTransactionWriter.h"
-#include "ApfsVolumeTreeStore.h"
 #include "AppleCheckpointPublisher.h"
 #include "AppleTransactionCommit.h"
 #include "AppleVolumeTransaction.h"
-#include "BackupImageWriterProfile.h"
-#include "BackupRetainedSource.h"
-#include "BackupMutationContract.h"
-#include "SoftwareTransitionMetadataScope.h"
 #include "ExtentAllocator.h"
-#include "MutationCompactor.h"
 #include "InodeMetadataPatch.h"
 #include "NativeApfsReader.h"
 #include "WriteAheadLog.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -56,20 +49,6 @@ namespace apfsaccess::rw
 {
 namespace
 {
-bool UsesNativeSnapshotHistory(const MetadataStore::VolumeContext& context,
-    const std::optional<catalog::AppleCheckpointView>& checkpoint) noexcept
-{
-    if (context.allow_native_snapshot_runtime) return true;
-    if (!context.shared_container_session || !checkpoint) return false;
-    const auto selected = std::find_if(checkpoint->volumes.begin(), checkpoint->volumes.end(),
-        [&](const auto& volume) { return volume.superblock.object_id == context.volume_object_id; });
-    if (selected == checkpoint->volumes.end() ||
-        (selected->superblock.role_raw != 0 && selected->superblock.role_raw != 0x0040)) return false;
-    // Preserving existing history does not enable snapshot control operations.
-    return std::any_of(checkpoint->volumes.begin(), checkpoint->volumes.end(),
-        [](const auto& volume) { return volume.object_map.snapshot_tree_oid != 0; });
-}
-
 constexpr std::uint64_t kApfsRootDirectoryObjectId = 2;
 constexpr std::size_t kCheckpointHeaderBytes = 32;
 constexpr std::size_t kCheckpointChecksumOffset = 28;
@@ -121,15 +100,6 @@ bool IsCanonicalContentTimeMutation(const MetadataStore::MutationRequest& reques
         DecodeInodeMetadataPatch(request.inline_payload, patch) && (patch.mask & ~content_times) == 0 &&
         request.offset == 0 && request.length == request.inline_payload.size() &&
         request.timestamp_utc == 0 && !request.replace_if_exists && request.secondary_path.empty();
-}
-
-bool IsLowerHexIdentity(std::string_view value)
-{
-    return value.size() == kCommitBlobIdentityHexBytes &&
-        std::all_of(value.begin(), value.end(), [](char ch)
-        {
-            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-        });
 }
 
 std::uint32_t UpdateFnv1a(std::uint32_t hash, const std::byte* bytes, std::size_t length)
@@ -250,17 +220,6 @@ void TraceMutationFailure(
                << std::endl;
 }
 
-bool IsCommitTraceEnabled()
-{
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(L"APFSACCESS_TRACE_COMMITS", value, static_cast<DWORD>(std::size(value)));
-        return chars > 0 && value[0] != L'\0' && value[0] != L'0';
-    }();
-    return enabled;
-}
-
 bool IsPerfCountersEnabled()
 {
     static const bool enabled = []()
@@ -285,27 +244,6 @@ bool IsPerfCountersEnabled()
     return enabled;
 }
 
-bool IsCheckpointDeltaShadowEnabled()
-{
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_CHECKPOINT_DELTA_SHADOW",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars > 0 && value[0] != L'\0' && value[0] != L'0';
-}
-
-bool IsStrictCommitVerificationEnabled()
-{
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(L"APFSACCESS_STRICT_COMMIT_VERIFY", value, static_cast<DWORD>(std::size(value)));
-        return chars > 0 && value[0] != L'\0' && value[0] != L'0';
-    }();
-    return enabled;
-}
-
 bool IsWorkingFreeExtentSanitizeCacheEnabled()
 {
     static const bool enabled = []()
@@ -320,67 +258,11 @@ bool IsWorkingFreeExtentSanitizeCacheEnabled()
     return enabled;
 }
 
-bool IsCheckpointSerializationBufferReuseEnabled()
-{
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_CHECKPOINT_SERIALIZATION_BUFFER_REUSE",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        return !(chars > 0 && value[0] != L'\0' && value[0] != L'0');
-    }();
-    return enabled;
-}
-
-bool IsCheckpointSlotAllocationIndexEnabled()
-{
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_CHECKPOINT_SLOT_INDEX",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        return !(chars > 0 && value[0] != L'\0' && value[0] != L'0');
-    }();
-    return enabled;
-}
-
-bool IsCheckpointBlockIndexCacheEnabled()
-{
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_CHECKPOINT_BLOCK_INDEX_CACHE",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        return !(chars > 0 && value[0] != L'\0' && value[0] != L'0');
-    }();
-    return enabled;
-}
-
 std::uint64_t ElapsedMicroseconds(std::chrono::steady_clock::time_point started)
 {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started).count());
-}
-
-
-void TracePendingCommitFailure(std::wstring_view reason, std::uint64_t object_id = 0)
-{
-    if (!IsCommitTraceEnabled() && !IsReadTraceEnabled())
-    {
-        return;
-    }
-
-    std::wcerr << L"[MetadataStore] ValidatePendingCommitState failed"
-               << L" reason=" << reason
-               << L" object=" << object_id
-               << std::endl;
 }
 
 bool PhysicalRangeContains(std::uint64_t container_start, std::uint64_t container_bytes, std::uint64_t physical_address, std::uint64_t required_bytes)
@@ -402,55 +284,6 @@ bool HasPhysicalObjectMapping(const MetadataStore::ObjectMapUpdate& update) noex
     return update.object_id != 0 &&
            update.physical_address != 0 &&
            update.logical_size != 0;
-}
-
-bool RangeOverlapsSorted(
-    const std::vector<MetadataStore::SpacemanAllocation>& sorted_extents,
-    const MetadataStore::SpacemanAllocation& extent) noexcept
-{
-    if (extent.physical_address == 0 ||
-        extent.bytes == 0 ||
-        extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-    {
-        return false;
-    }
-
-    const auto extent_end = extent.physical_address + extent.bytes;
-    const auto next = std::lower_bound(
-        sorted_extents.begin(),
-        sorted_extents.end(),
-        extent.physical_address,
-        [](const MetadataStore::SpacemanAllocation& candidate, std::uint64_t physical_address)
-        {
-            return candidate.physical_address < physical_address;
-        });
-    if (next != sorted_extents.end() &&
-        next->physical_address < extent_end)
-    {
-        return true;
-    }
-    if (next != sorted_extents.begin())
-    {
-        const auto& previous = *(next - 1);
-        if (previous.physical_address <= (std::numeric_limits<std::uint64_t>::max() - previous.bytes) &&
-            (previous.physical_address + previous.bytes) > extent.physical_address)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-std::string NarrowForCheckpointIdentity(std::wstring_view value)
-{
-    std::string out;
-    out.reserve(value.size());
-    for (const auto ch : value)
-    {
-        out.push_back(ch >= 0 && ch <= 0x7f ? static_cast<char>(ch) : '?');
-    }
-    return out;
 }
 
 bool HasLogicalExtentCoverage(
@@ -576,6 +409,19 @@ bool ConservativePhysicalRangeContains(
         required_bytes);
 }
 
+bool NormalizeSpacemanExtents(std::vector<MetadataStore::SpacemanAllocation>& extents);
+
+// The list is in address order and its pieces neither overlap nor touch.
+bool AllocationsCover(const std::vector<MetadataStore::SpacemanAllocation>& allocations,
+    std::uint64_t physical_address, std::uint64_t bytes)
+{
+    const auto after = std::upper_bound(allocations.begin(), allocations.end(), physical_address,
+        [](std::uint64_t address, const auto& allocation) { return address < allocation.physical_address; });
+    if (after == allocations.begin()) return false;
+    const auto& allocation = *std::prev(after);
+    return bytes <= allocation.bytes && physical_address - allocation.physical_address <= allocation.bytes - bytes;
+}
+
 bool AddConservativeAllocationFromReadExtents(
     const std::vector<MetadataStore::FileExtent>& extents,
     std::vector<MetadataStore::SpacemanAllocation>& allocations,
@@ -626,94 +472,7 @@ bool AddConservativeAllocationFromReadExtents(
         allocations.push_back({ aligned_start, aligned_bytes });
     }
 
-    std::sort(
-        allocations.begin(),
-        allocations.end(),
-        [](const MetadataStore::SpacemanAllocation& lhs, const MetadataStore::SpacemanAllocation& rhs)
-        {
-            if (lhs.physical_address == rhs.physical_address)
-            {
-                return lhs.bytes < rhs.bytes;
-            }
-            return lhs.physical_address < rhs.physical_address;
-        });
-
-    std::vector<MetadataStore::SpacemanAllocation> merged;
-    merged.reserve(allocations.size());
-    for (const auto& extent : allocations)
-    {
-        if (extent.physical_address == 0 || extent.bytes == 0)
-        {
-            continue;
-        }
-
-        if (merged.empty())
-        {
-            merged.push_back(extent);
-            continue;
-        }
-
-        auto& previous = merged.back();
-        if (previous.physical_address > (std::numeric_limits<std::uint64_t>::max() - previous.bytes))
-        {
-            return false;
-        }
-        const auto previous_end = previous.physical_address + previous.bytes;
-        const auto extent_end = extent.physical_address + extent.bytes;
-        if (extent.physical_address <= previous_end)
-        {
-            if (extent_end > previous_end)
-            {
-                previous.bytes = extent_end - previous.physical_address;
-            }
-            continue;
-        }
-
-        merged.push_back(extent);
-    }
-
-    allocations = std::move(merged);
-    return true;
-}
-
-bool NormalizeSpacemanExtents(std::vector<MetadataStore::SpacemanAllocation>& extents);
-
-bool SortNonOverlappingSpacemanExtents(std::vector<MetadataStore::SpacemanAllocation>& extents)
-{
-    std::sort(
-        extents.begin(),
-        extents.end(),
-        [](const MetadataStore::SpacemanAllocation& lhs, const MetadataStore::SpacemanAllocation& rhs)
-        {
-            if (lhs.physical_address == rhs.physical_address)
-            {
-                return lhs.bytes < rhs.bytes;
-            }
-            return lhs.physical_address < rhs.physical_address;
-        });
-
-    std::uint64_t previous_end = 0;
-    bool have_previous = false;
-    for (const auto& extent : extents)
-    {
-        if (extent.physical_address == 0 ||
-            extent.bytes == 0 ||
-            extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-        {
-            return false;
-        }
-
-        const auto extent_end = extent.physical_address + extent.bytes;
-        if (have_previous && extent.physical_address < previous_end)
-        {
-            return false;
-        }
-
-        previous_end = extent_end;
-        have_previous = true;
-    }
-
-    return true;
+    return NormalizeSpacemanExtents(allocations);
 }
 
 bool SpacemanExtentsAreSortedNonOverlapping(const std::vector<MetadataStore::SpacemanAllocation>& extents)
@@ -742,216 +501,28 @@ bool SpacemanExtentsAreSortedNonOverlapping(const std::vector<MetadataStore::Spa
     return true;
 }
 
-bool SubtractAllocationsFromFreeExtents(
-    std::vector<MetadataStore::SpacemanAllocation>& free_extents,
-    const std::vector<MetadataStore::SpacemanAllocation>& allocations)
+// Takes `removals` out of `extents`; both may overlap and come in any order.
+bool SubtractExtents(std::vector<MetadataStore::SpacemanAllocation>& extents,
+    std::vector<MetadataStore::SpacemanAllocation> removals)
 {
-    if (free_extents.empty() || allocations.empty())
+    if (!NormalizeSpacemanExtents(extents) || !NormalizeSpacemanExtents(removals)) return false;
+    std::vector<MetadataStore::SpacemanAllocation> left;
+    left.reserve(extents.size());
+    auto first = removals.begin();
+    for (const auto& extent : extents)
     {
-        return true;
+        auto cursor = extent.physical_address;
+        const auto end = cursor + extent.bytes;
+        while (first != removals.end() && first->physical_address + first->bytes <= cursor) ++first;
+        for (auto at = first; at != removals.end() && at->physical_address < end; ++at)
+        {
+            if (at->physical_address > cursor) left.push_back({cursor, at->physical_address - cursor});
+            cursor = at->physical_address + at->bytes;
+        }
+        if (cursor < end) left.push_back({cursor, end - cursor});
     }
-
-    std::vector<MetadataStore::SpacemanAllocation> sorted_allocations;
-    sorted_allocations.reserve(allocations.size());
-    for (const auto& allocation : allocations)
-    {
-        if (allocation.physical_address == 0 || allocation.bytes == 0)
-        {
-            continue;
-        }
-        if (allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-        {
-            return false;
-        }
-        sorted_allocations.push_back(allocation);
-    }
-
-    std::sort(
-        sorted_allocations.begin(),
-        sorted_allocations.end(),
-        [](const MetadataStore::SpacemanAllocation& lhs, const MetadataStore::SpacemanAllocation& rhs)
-        {
-            if (lhs.physical_address == rhs.physical_address)
-            {
-                return lhs.bytes < rhs.bytes;
-            }
-            return lhs.physical_address < rhs.physical_address;
-        });
-
-    std::vector<MetadataStore::SpacemanAllocation> adjusted;
-    adjusted.reserve(free_extents.size());
-    for (const auto& free_extent : free_extents)
-    {
-        if (free_extent.physical_address == 0 || free_extent.bytes == 0)
-        {
-            continue;
-        }
-        if (free_extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - free_extent.bytes))
-        {
-            return false;
-        }
-
-        const auto free_end = free_extent.physical_address + free_extent.bytes;
-        auto cursor = free_extent.physical_address;
-        for (const auto& allocation : sorted_allocations)
-        {
-            const auto allocation_end = allocation.physical_address + allocation.bytes;
-            if (allocation_end <= cursor)
-            {
-                continue;
-            }
-            if (allocation.physical_address >= free_end)
-            {
-                break;
-            }
-            if (allocation.physical_address > cursor)
-            {
-                adjusted.push_back({ cursor, allocation.physical_address - cursor });
-            }
-            cursor = std::max(cursor, std::min(allocation_end, free_end));
-            if (cursor >= free_end)
-            {
-                break;
-            }
-        }
-
-        if (cursor < free_end)
-        {
-            adjusted.push_back({ cursor, free_end - cursor });
-        }
-    }
-
-    std::sort(
-        adjusted.begin(),
-        adjusted.end(),
-        [](const MetadataStore::SpacemanAllocation& lhs, const MetadataStore::SpacemanAllocation& rhs)
-        {
-            if (lhs.physical_address == rhs.physical_address)
-            {
-                return lhs.bytes < rhs.bytes;
-            }
-            return lhs.physical_address < rhs.physical_address;
-        });
-
-    std::vector<MetadataStore::SpacemanAllocation> merged;
-    merged.reserve(adjusted.size());
-    for (const auto& extent : adjusted)
-    {
-        if (extent.physical_address == 0 || extent.bytes == 0)
-        {
-            continue;
-        }
-        if (extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-        {
-            return false;
-        }
-
-        if (merged.empty())
-        {
-            merged.push_back(extent);
-            continue;
-        }
-
-        auto& previous = merged.back();
-        if (previous.physical_address > (std::numeric_limits<std::uint64_t>::max() - previous.bytes))
-        {
-            return false;
-        }
-        const auto previous_end = previous.physical_address + previous.bytes;
-        const auto extent_end = extent.physical_address + extent.bytes;
-        if (extent.physical_address <= previous_end)
-        {
-            if (extent_end > previous_end)
-            {
-                previous.bytes = extent_end - previous.physical_address;
-            }
-            continue;
-        }
-
-        merged.push_back(extent);
-    }
-
-    free_extents = std::move(merged);
+    extents = std::move(left);
     return true;
-}
-
-bool SubtractExtentsFromAllocations(
-    std::vector<MetadataStore::SpacemanAllocation>& allocations,
-    const std::vector<MetadataStore::SpacemanAllocation>& removals)
-{
-    if (allocations.empty())
-    {
-        return true;
-    }
-    if (removals.empty())
-    {
-        return NormalizeSpacemanExtents(allocations);
-    }
-
-    std::vector<MetadataStore::SpacemanAllocation> sorted_removals;
-    sorted_removals.reserve(removals.size());
-    for (const auto& removal : removals)
-    {
-        if (removal.physical_address == 0 || removal.bytes == 0)
-        {
-            continue;
-        }
-        if (removal.physical_address > (std::numeric_limits<std::uint64_t>::max() - removal.bytes))
-        {
-            return false;
-        }
-        sorted_removals.push_back(removal);
-    }
-    if (!NormalizeSpacemanExtents(sorted_removals))
-    {
-        return false;
-    }
-
-    std::vector<MetadataStore::SpacemanAllocation> adjusted;
-    adjusted.reserve(allocations.size());
-    for (const auto& allocation : allocations)
-    {
-        if (allocation.physical_address == 0 || allocation.bytes == 0)
-        {
-            continue;
-        }
-        if (allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-        {
-            return false;
-        }
-
-        const auto allocation_end = allocation.physical_address + allocation.bytes;
-        auto cursor = allocation.physical_address;
-        for (const auto& removal : sorted_removals)
-        {
-            const auto removal_end = removal.physical_address + removal.bytes;
-            if (removal_end <= cursor)
-            {
-                continue;
-            }
-            if (removal.physical_address >= allocation_end)
-            {
-                break;
-            }
-            if (removal.physical_address > cursor)
-            {
-                adjusted.push_back({ cursor, removal.physical_address - cursor });
-            }
-            cursor = std::max(cursor, std::min(removal_end, allocation_end));
-            if (cursor >= allocation_end)
-            {
-                break;
-            }
-        }
-
-        if (cursor < allocation_end)
-        {
-            adjusted.push_back({ cursor, allocation_end - cursor });
-        }
-    }
-
-    allocations = std::move(adjusted);
-    return NormalizeSpacemanExtents(allocations);
 }
 
 bool NormalizeSpacemanExtents(std::vector<MetadataStore::SpacemanAllocation>& extents)
@@ -1016,32 +587,6 @@ bool NormalizeSpacemanExtents(std::vector<MetadataStore::SpacemanAllocation>& ex
     return true;
 }
 
-bool IsCanonicalSpacemanExtents(const std::vector<MetadataStore::SpacemanAllocation>& extents) noexcept
-{
-    std::uint64_t previous_end = 0;
-    bool have_previous = false;
-    for (const auto& extent : extents)
-    {
-        if (extent.physical_address == 0 ||
-            extent.bytes == 0 ||
-            extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-        {
-            return false;
-        }
-
-        const auto extent_end = extent.physical_address + extent.bytes;
-        if (have_previous && extent.physical_address <= previous_end)
-        {
-            return false;
-        }
-
-        previous_end = extent_end;
-        have_previous = true;
-    }
-
-    return true;
-}
-
 std::uint32_t ComputeCheckpointChecksum(const std::vector<std::byte>& block, std::size_t payload_bytes)
 {
     if (block.size() < kCheckpointHeaderBytes || payload_bytes > (block.size() - kCheckpointHeaderBytes))
@@ -1067,560 +612,6 @@ std::string BuildBtreeKeyBlob(const std::vector<std::byte>& key)
     return std::string(
         reinterpret_cast<const char*>(key.data()),
         reinterpret_cast<const char*>(key.data()) + static_cast<std::ptrdiff_t>(key.size()));
-}
-
-bool BtreeRecordKeyLess(const apfsaccess::rw::BtreeRecord& lhs, const apfsaccess::rw::BtreeRecord& rhs)
-{
-    return std::lexicographical_compare(
-        lhs.key.begin(),
-        lhs.key.end(),
-        rhs.key.begin(),
-        rhs.key.end(),
-        [](std::byte l, std::byte r)
-        {
-            return std::to_integer<unsigned char>(l) < std::to_integer<unsigned char>(r);
-        });
-}
-
-std::vector<apfsaccess::rw::BtreeRecord> CanonicalizeBtreeRecords(
-    const std::vector<apfsaccess::rw::BtreeRecord>& source)
-{
-    std::unordered_map<std::string, apfsaccess::rw::BtreeRecord> latest_by_key;
-    latest_by_key.reserve(source.size());
-    std::unordered_map<std::uint64_t, std::string> inode_key_by_object_id;
-    inode_key_by_object_id.reserve(source.size());
-
-    for (const auto& record : source)
-    {
-        if (record.key.empty())
-        {
-            continue;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty())
-        {
-            continue;
-        }
-
-        if (record.kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            constexpr std::size_t kInodeKeyObjectIdOffset = 9;
-            constexpr std::size_t kExpectedInodeKeyBytes = 1 + 8 + 8;
-            if (record.key.size() != kExpectedInodeKeyBytes)
-            {
-                continue;
-            }
-
-            std::uint64_t object_id = 0;
-            for (int index = 0; index < 8; ++index)
-            {
-                object_id |= static_cast<std::uint64_t>(
-                    std::to_integer<unsigned char>(record.key[kInodeKeyObjectIdOffset + static_cast<std::size_t>(index)])) << (index * 8);
-            }
-            if (object_id == 0)
-            {
-                continue;
-            }
-
-            if (auto previous_key = inode_key_by_object_id.find(object_id);
-                previous_key != inode_key_by_object_id.end())
-            {
-                latest_by_key.erase(previous_key->second);
-            }
-
-            if (record.tombstone)
-            {
-                latest_by_key.erase(key_blob);
-                inode_key_by_object_id.erase(object_id);
-                continue;
-            }
-
-            inode_key_by_object_id[object_id] = key_blob;
-            latest_by_key.insert_or_assign(std::move(key_blob), record);
-            continue;
-        }
-
-        if (record.tombstone)
-        {
-            latest_by_key.erase(key_blob);
-            continue;
-        }
-
-        latest_by_key.insert_or_assign(std::move(key_blob), record);
-    }
-
-    std::vector<apfsaccess::rw::BtreeRecord> canonicalized;
-    canonicalized.reserve(latest_by_key.size());
-    for (auto& [_, record] : latest_by_key)
-    {
-        canonicalized.push_back(std::move(record));
-    }
-
-    std::sort(canonicalized.begin(), canonicalized.end(), BtreeRecordKeyLess);
-    return canonicalized;
-}
-
-std::optional<std::uint64_t> DecodeBtreeInodeObjectIdFromKey(
-    const apfsaccess::rw::BtreeRecord& record)
-{
-    constexpr std::size_t kInodeKeyObjectIdOffset = 9;
-    constexpr std::size_t kExpectedInodeKeyBytes = 1 + 8 + 8;
-    if (record.kind != apfsaccess::rw::BtreeRecordKind::Inode ||
-        record.key.size() != kExpectedInodeKeyBytes)
-    {
-        return std::nullopt;
-    }
-
-    std::uint64_t object_id = 0;
-    for (int index = 0; index < 8; ++index)
-    {
-        object_id |= static_cast<std::uint64_t>(
-            std::to_integer<unsigned char>(record.key[kInodeKeyObjectIdOffset + static_cast<std::size_t>(index)])) << (index * 8);
-    }
-    if (object_id == 0)
-    {
-        return std::nullopt;
-    }
-    return object_id;
-}
-
-bool ApplyBtreeRecordDeltas(
-    std::vector<apfsaccess::rw::BtreeRecord>& target,
-    const std::vector<apfsaccess::rw::BtreeRecord>& pending)
-{
-    std::unordered_map<std::string, std::size_t> index_by_key;
-    index_by_key.reserve(target.size() + pending.size());
-    std::unordered_map<std::uint64_t, std::string> inode_key_by_object_id;
-    inode_key_by_object_id.reserve(target.size() + pending.size());
-
-    for (std::size_t index = 0; index < target.size(); ++index)
-    {
-        const auto& record = target[index];
-        if (record.key.empty() ||
-            record.kind < apfsaccess::rw::BtreeRecordKind::Inode ||
-            record.kind > apfsaccess::rw::BtreeRecordKind::FileExtent ||
-            std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return false;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty())
-        {
-            return false;
-        }
-
-        if (record.kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            const auto object_id = DecodeBtreeInodeObjectIdFromKey(record);
-            if (!object_id.has_value())
-            {
-                return false;
-            }
-            inode_key_by_object_id[*object_id] = key_blob;
-        }
-        index_by_key[std::move(key_blob)] = index;
-    }
-
-    const auto erase_by_key = [&](const std::string& key)
-    {
-        auto index_it = index_by_key.find(key);
-        if (index_it == index_by_key.end() ||
-            index_it->second >= target.size())
-        {
-            return;
-        }
-
-        const auto removed_index = index_it->second;
-        const auto last_index = target.size() - 1;
-        if (removed_index != last_index)
-        {
-            target[removed_index] = std::move(target[last_index]);
-            auto moved_key = BuildBtreeKeyBlob(target[removed_index].key);
-            if (!moved_key.empty())
-            {
-                index_by_key[moved_key] = removed_index;
-                if (target[removed_index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-                {
-                    if (const auto moved_object_id = DecodeBtreeInodeObjectIdFromKey(target[removed_index]);
-                        moved_object_id.has_value())
-                    {
-                        inode_key_by_object_id[*moved_object_id] = std::move(moved_key);
-                    }
-                }
-            }
-        }
-
-        target.pop_back();
-        index_by_key.erase(key);
-    };
-
-    const auto upsert_record = [&](const std::string& key, const apfsaccess::rw::BtreeRecord& record)
-    {
-        auto index_it = index_by_key.find(key);
-        if (index_it != index_by_key.end() &&
-            index_it->second < target.size())
-        {
-            target[index_it->second] = record;
-            return;
-        }
-
-        index_by_key[key] = target.size();
-        target.push_back(record);
-    };
-
-    for (const auto& record : pending)
-    {
-        if (record.key.empty() ||
-            record.kind < apfsaccess::rw::BtreeRecordKind::Inode ||
-            record.kind > apfsaccess::rw::BtreeRecordKind::FileExtent ||
-            std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return false;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty())
-        {
-            return false;
-        }
-
-        if (record.kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            const auto object_id = DecodeBtreeInodeObjectIdFromKey(record);
-            if (!object_id.has_value())
-            {
-                return false;
-            }
-
-            if (auto previous_key = inode_key_by_object_id.find(*object_id);
-                previous_key != inode_key_by_object_id.end() &&
-                previous_key->second != key_blob)
-            {
-                erase_by_key(previous_key->second);
-                inode_key_by_object_id.erase(*object_id);
-            }
-
-            if (record.tombstone)
-            {
-                erase_by_key(key_blob);
-                inode_key_by_object_id.erase(*object_id);
-                continue;
-            }
-
-            upsert_record(key_blob, record);
-            inode_key_by_object_id[*object_id] = std::move(key_blob);
-            continue;
-        }
-
-        if (record.tombstone)
-        {
-            erase_by_key(key_blob);
-            continue;
-        }
-        upsert_record(key_blob, record);
-    }
-
-    std::sort(target.begin(), target.end(), BtreeRecordKeyLess);
-    return true;
-}
-
-struct BtreeRecordRestoreEntry
-{
-    std::string key;
-    std::optional<apfsaccess::rw::BtreeRecord> previous;
-};
-
-bool ApplyBtreeRecordDeltasWithRestoreLog(
-    std::vector<apfsaccess::rw::BtreeRecord>& target,
-    std::unordered_map<std::string, std::size_t>& index_by_key,
-    std::unordered_map<std::uint64_t, std::string>& inode_key_by_object_id,
-    const std::vector<apfsaccess::rw::BtreeRecord>& pending,
-    std::vector<BtreeRecordRestoreEntry>& restore_log)
-{
-    std::unordered_set<std::string> restored_keys;
-    restored_keys.reserve(pending.size() * 2);
-    bool needs_sorted_index_rebuild = false;
-
-    if (index_by_key.size() != target.size())
-    {
-        return false;
-    }
-
-    const auto remember_restore = [&](const std::string& key)
-    {
-        if (!restored_keys.insert(key).second)
-        {
-            return;
-        }
-
-        auto index_it = index_by_key.find(key);
-        restore_log.push_back(
-            {
-                key,
-                (index_it == index_by_key.end() || index_it->second >= target.size())
-                    ? std::optional<apfsaccess::rw::BtreeRecord>{}
-                    : target[index_it->second],
-            });
-    };
-
-    const auto erase_by_key = [&](const std::string& key)
-    {
-        remember_restore(key);
-        auto index_it = index_by_key.find(key);
-        if (index_it == index_by_key.end() ||
-            index_it->second >= target.size())
-        {
-            return;
-        }
-
-        const auto removed_index = index_it->second;
-        const auto last_index = target.size() - 1;
-        std::optional<std::uint64_t> removed_object_id;
-        if (target[removed_index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            removed_object_id = DecodeBtreeInodeObjectIdFromKey(target[removed_index]);
-        }
-        if (removed_index != last_index)
-        {
-            target[removed_index] = std::move(target[last_index]);
-            auto moved_key = BuildBtreeKeyBlob(target[removed_index].key);
-            if (!moved_key.empty())
-            {
-                index_by_key[moved_key] = removed_index;
-                if (target[removed_index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-                {
-                    if (const auto moved_object_id = DecodeBtreeInodeObjectIdFromKey(target[removed_index]);
-                        moved_object_id.has_value())
-                    {
-                        inode_key_by_object_id[*moved_object_id] = std::move(moved_key);
-                    }
-                }
-            }
-        }
-
-        if (removed_object_id.has_value())
-        {
-            inode_key_by_object_id.erase(*removed_object_id);
-        }
-        target.pop_back();
-        index_by_key.erase(key);
-        needs_sorted_index_rebuild = true;
-    };
-
-    const auto upsert_record = [&](const std::string& key, const apfsaccess::rw::BtreeRecord& record)
-    {
-        remember_restore(key);
-        auto index_it = index_by_key.find(key);
-        if (index_it != index_by_key.end() &&
-            index_it->second < target.size())
-        {
-            target[index_it->second] = record;
-            return;
-        }
-
-        index_by_key[key] = target.size();
-        target.push_back(record);
-        needs_sorted_index_rebuild = true;
-    };
-
-    for (const auto& record : pending)
-    {
-        if (record.key.empty() ||
-            record.kind < apfsaccess::rw::BtreeRecordKind::Inode ||
-            record.kind > apfsaccess::rw::BtreeRecordKind::FileExtent ||
-            std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return false;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty())
-        {
-            return false;
-        }
-
-        if (record.kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            const auto object_id = DecodeBtreeInodeObjectIdFromKey(record);
-            if (!object_id.has_value())
-            {
-                return false;
-            }
-
-            if (auto previous_key = inode_key_by_object_id.find(*object_id);
-                previous_key != inode_key_by_object_id.end() &&
-                previous_key->second != key_blob)
-            {
-                erase_by_key(previous_key->second);
-                inode_key_by_object_id.erase(*object_id);
-            }
-
-            if (record.tombstone)
-            {
-                erase_by_key(key_blob);
-                inode_key_by_object_id.erase(*object_id);
-                continue;
-            }
-
-            upsert_record(key_blob, record);
-            inode_key_by_object_id[*object_id] = std::move(key_blob);
-            continue;
-        }
-
-        if (record.tombstone)
-        {
-            erase_by_key(key_blob);
-            continue;
-        }
-        upsert_record(key_blob, record);
-    }
-
-    if (needs_sorted_index_rebuild)
-    {
-        std::sort(target.begin(), target.end(), BtreeRecordKeyLess);
-        index_by_key.clear();
-        inode_key_by_object_id.clear();
-        index_by_key.reserve(target.size());
-        inode_key_by_object_id.reserve(target.size());
-        for (std::size_t index = 0; index < target.size(); ++index)
-        {
-            auto key_blob = BuildBtreeKeyBlob(target[index].key);
-            if (key_blob.empty())
-            {
-                return false;
-            }
-            if (target[index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-            {
-                const auto object_id = DecodeBtreeInodeObjectIdFromKey(target[index]);
-                if (!object_id.has_value())
-                {
-                    return false;
-                }
-                inode_key_by_object_id[*object_id] = key_blob;
-            }
-            index_by_key[std::move(key_blob)] = index;
-        }
-    }
-
-    return true;
-}
-
-bool RestoreBtreeRecordDeltas(
-    std::vector<apfsaccess::rw::BtreeRecord>& target,
-    std::unordered_map<std::string, std::size_t>& index_by_key,
-    std::unordered_map<std::uint64_t, std::string>& inode_key_by_object_id,
-    const std::vector<BtreeRecordRestoreEntry>& restore_log)
-{
-    if (index_by_key.size() != target.size())
-    {
-        return false;
-    }
-
-    bool needs_sorted_index_rebuild = false;
-
-    const auto erase_by_key = [&](const std::string& key)
-    {
-        auto index_it = index_by_key.find(key);
-        if (index_it == index_by_key.end() ||
-            index_it->second >= target.size())
-        {
-            return;
-        }
-
-        const auto removed_index = index_it->second;
-        const auto last_index = target.size() - 1;
-        std::optional<std::uint64_t> removed_object_id;
-        if (target[removed_index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-        {
-            removed_object_id = DecodeBtreeInodeObjectIdFromKey(target[removed_index]);
-        }
-        if (removed_index != last_index)
-        {
-            target[removed_index] = std::move(target[last_index]);
-            auto moved_key = BuildBtreeKeyBlob(target[removed_index].key);
-            if (!moved_key.empty())
-            {
-                index_by_key[moved_key] = removed_index;
-                if (target[removed_index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-                {
-                    if (const auto moved_object_id = DecodeBtreeInodeObjectIdFromKey(target[removed_index]);
-                        moved_object_id.has_value())
-                    {
-                        inode_key_by_object_id[*moved_object_id] = std::move(moved_key);
-                    }
-                }
-            }
-        }
-        if (removed_object_id.has_value())
-        {
-            inode_key_by_object_id.erase(*removed_object_id);
-        }
-        target.pop_back();
-        index_by_key.erase(key);
-        needs_sorted_index_rebuild = true;
-    };
-
-    for (auto it = restore_log.rbegin(); it != restore_log.rend(); ++it)
-    {
-        if (it->previous.has_value())
-        {
-            auto index_it = index_by_key.find(it->key);
-            if (index_it != index_by_key.end() &&
-                index_it->second < target.size())
-            {
-                target[index_it->second] = it->previous.value();
-            }
-            else
-            {
-                index_by_key[it->key] = target.size();
-                target.push_back(it->previous.value());
-                needs_sorted_index_rebuild = true;
-            }
-
-            if (it->previous->kind == apfsaccess::rw::BtreeRecordKind::Inode)
-            {
-                if (const auto object_id = DecodeBtreeInodeObjectIdFromKey(it->previous.value());
-                    object_id.has_value())
-                {
-                    inode_key_by_object_id[*object_id] = it->key;
-                }
-            }
-            continue;
-        }
-
-        erase_by_key(it->key);
-    }
-
-    if (needs_sorted_index_rebuild)
-    {
-        std::sort(target.begin(), target.end(), BtreeRecordKeyLess);
-        index_by_key.clear();
-        inode_key_by_object_id.clear();
-        index_by_key.reserve(target.size());
-        inode_key_by_object_id.reserve(target.size());
-        for (std::size_t index = 0; index < target.size(); ++index)
-        {
-            auto key_blob = BuildBtreeKeyBlob(target[index].key);
-            if (key_blob.empty())
-            {
-                return false;
-            }
-            if (target[index].kind == apfsaccess::rw::BtreeRecordKind::Inode)
-            {
-                const auto object_id = DecodeBtreeInodeObjectIdFromKey(target[index]);
-                if (!object_id.has_value())
-                {
-                    return false;
-                }
-                inode_key_by_object_id[*object_id] = key_blob;
-            }
-            index_by_key[std::move(key_blob)] = index;
-        }
-    }
-
-    return true;
 }
 
 struct ScopeExit
@@ -1653,13 +644,11 @@ bool TryReadLe32(const std::vector<std::byte>& buffer, std::size_t offset, std::
 bool CanReportCanonicalCommitReady(
     bool canonical_state_loaded,
     bool commit_path_ready,
-    bool recovery_required,
-    bool legacy_fixture_fallback_used)
+    bool recovery_required)
 {
     return canonical_state_loaded &&
            commit_path_ready &&
-           !recovery_required &&
-           !legacy_fixture_fallback_used;
+           !recovery_required;
 }
 
 bool TryReadLe64(const std::vector<std::byte>& buffer, std::size_t offset, std::uint64_t& value)
@@ -1716,347 +705,12 @@ bool TryReadWideStringWithLength(
     return true;
 }
 
-struct DecodedBtreeInode
-{
-    std::uint64_t object_id = 0;
-    std::uint64_t parent_object_id = 0;
-    std::uint64_t xid = 0;
-    bool is_directory = false;
-    std::uint64_t logical_size = 0;
-    std::uint64_t data_physical_address = 0;
-    std::uint64_t timestamp_utc = 0;
-    std::wstring name;
-};
-
-struct DecodedBtreeDirectoryEntry
-{
-    std::uint64_t parent_object_id = 0;
-    std::wstring entry_name;
-    std::uint64_t child_object_id = 0;
-    std::uint64_t xid = 0;
-};
-
-struct DecodedBtreeExtent
-{
-    std::uint64_t object_id = 0;
-    std::uint64_t logical_offset = 0;
-    std::uint64_t physical_address = 0;
-    std::uint64_t extent_bytes = 0;
-    std::uint64_t xid = 0;
-};
-
 std::wstring BuildDirectoryEntryIndexKey(std::uint64_t parent_object_id, const std::wstring& entry_name)
 {
     std::wstring key = std::to_wstring(parent_object_id);
     key.push_back(L'\x1f');
     key += entry_name;
     return key;
-}
-
-bool DecodeBtreeInodeRecord(const apfsaccess::rw::BtreeRecord& record, DecodedBtreeInode& decoded)
-{
-    constexpr std::size_t kExpectedKeyBytes = 1 + 8 + 8;
-    constexpr std::uint32_t kDirectoryFlag = 0x1u;
-    constexpr std::uint32_t kTombstoneFlag = 0x2u;
-    constexpr std::uint32_t kTimestampPresentFlag = 0x4u;
-    if (record.key.size() != kExpectedKeyBytes)
-    {
-        return false;
-    }
-
-    if (!TryReadLe64(record.key, 1, decoded.parent_object_id) ||
-        !TryReadLe64(record.key, 9, decoded.object_id))
-    {
-        return false;
-    }
-
-    std::size_t cursor = 0;
-    std::uint32_t flags = 0;
-    if (!TryReadLe64(record.value, cursor, decoded.xid))
-    {
-        return false;
-    }
-    cursor += 8;
-    if (!TryReadLe32(record.value, cursor, flags))
-    {
-        return false;
-    }
-    cursor += 4;
-    if (!TryReadLe64(record.value, cursor, decoded.logical_size))
-    {
-        return false;
-    }
-    cursor += 8;
-    if (!TryReadLe64(record.value, cursor, decoded.data_physical_address))
-    {
-        return false;
-    }
-    cursor += 8;
-    if ((flags & kTimestampPresentFlag) != 0)
-    {
-        if (!TryReadLe64(record.value, cursor, decoded.timestamp_utc))
-        {
-            return false;
-        }
-        cursor += 8;
-    }
-    if (!TryReadWideStringWithLength(record.value, cursor, decoded.name))
-    {
-        return false;
-    }
-    if (cursor != record.value.size())
-    {
-        return false;
-    }
-
-    decoded.is_directory = (flags & kDirectoryFlag) != 0;
-    if ((flags & kTombstoneFlag) != 0)
-    {
-        return false;
-    }
-    if ((flags & ~(kDirectoryFlag | kTimestampPresentFlag)) != 0)
-    {
-        return false;
-    }
-    if (decoded.object_id == 0 || decoded.name.empty())
-    {
-        return false;
-    }
-    if (decoded.is_directory)
-    {
-        if (decoded.logical_size != 0 || decoded.data_physical_address != 0)
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool DecodeBtreeDirectoryRecord(const apfsaccess::rw::BtreeRecord& record, DecodedBtreeDirectoryEntry& decoded)
-{
-    if (record.key.size() < 1 + 8 + 4)
-    {
-        return false;
-    }
-
-    if (!TryReadLe64(record.key, 1, decoded.parent_object_id))
-    {
-        return false;
-    }
-    std::size_t key_cursor = 1 + 8;
-    if (!TryReadWideStringWithLength(record.key, key_cursor, decoded.entry_name))
-    {
-        return false;
-    }
-    if (key_cursor != record.key.size() || decoded.entry_name.empty())
-    {
-        return false;
-    }
-
-    if (record.value.size() != (8 + 8 + 1))
-    {
-        return false;
-    }
-    if (!TryReadLe64(record.value, 0, decoded.xid) ||
-        !TryReadLe64(record.value, 8, decoded.child_object_id))
-    {
-        return false;
-    }
-    if (decoded.child_object_id == 0)
-    {
-        return false;
-    }
-    const auto tombstone_flag = std::to_integer<unsigned char>(record.value[16]);
-    if (tombstone_flag != 0)
-    {
-        return false;
-    }
-
-    return true;
-}
-
-bool DecodeBtreeExtentRecord(const apfsaccess::rw::BtreeRecord& record, DecodedBtreeExtent& decoded)
-{
-    constexpr std::size_t kExpectedKeyBytes = 1 + 8 + 8;
-    if (record.key.size() != kExpectedKeyBytes)
-    {
-        return false;
-    }
-    if (!TryReadLe64(record.key, 1, decoded.object_id) ||
-        !TryReadLe64(record.key, 9, decoded.logical_offset))
-    {
-        return false;
-    }
-    if (decoded.object_id == 0)
-    {
-        return false;
-    }
-
-    if (record.value.size() != (8 + 8 + 8 + 1))
-    {
-        return false;
-    }
-    if (!TryReadLe64(record.value, 0, decoded.xid) ||
-        !TryReadLe64(record.value, 8, decoded.physical_address) ||
-        !TryReadLe64(record.value, 16, decoded.extent_bytes))
-    {
-        return false;
-    }
-    if (decoded.extent_bytes == 0)
-    {
-        return false;
-    }
-    const auto tombstone_flag = std::to_integer<unsigned char>(record.value[24]);
-    if (tombstone_flag != 0)
-    {
-        return false;
-    }
-
-    return true;
-}
-
-bool DecodedBtreeExtentsAreSortedByLogicalOffset(const std::vector<DecodedBtreeExtent>& extents)
-{
-    for (std::size_t index = 1; index < extents.size(); ++index)
-    {
-        const auto& previous = extents[index - 1];
-        const auto& current = extents[index];
-        if (previous.logical_offset > current.logical_offset ||
-            (previous.logical_offset == current.logical_offset &&
-             previous.physical_address > current.physical_address))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-std::vector<MetadataStore::FileExtent> ExtentsFromDecodedBtreeExtents(
-    const std::vector<DecodedBtreeExtent>& decoded_extents)
-{
-    std::vector<MetadataStore::FileExtent> extents;
-    extents.reserve(decoded_extents.size());
-    for (const auto& decoded : decoded_extents)
-    {
-        extents.push_back(MetadataStore::FileExtent
-        {
-            decoded.logical_offset,
-            decoded.physical_address,
-            decoded.extent_bytes,
-        });
-    }
-    if (DecodedBtreeExtentsAreSortedByLogicalOffset(decoded_extents))
-    {
-        return extents;
-    }
-
-    return SortFileExtents(std::move(extents));
-}
-
-bool ExtentsMatchDecodedBtreeExtents(
-    const std::vector<MetadataStore::FileExtent>& file_extents,
-    const std::vector<DecodedBtreeExtent>& decoded_extents,
-    std::uint64_t logical_size,
-    std::uint64_t anchor_physical_address,
-    std::uint64_t xid_upper_bound)
-{
-    if (!HasLogicalExtentCoverage(file_extents, logical_size) ||
-        decoded_extents.size() != file_extents.size())
-    {
-        return false;
-    }
-
-    std::vector<MetadataStore::FileExtent> sorted_file_extents_storage;
-    const auto* sorted_file_extents = SortedOrCopiedFileExtents(file_extents, sorted_file_extents_storage);
-    auto sorted_decoded_extents = decoded_extents;
-    std::sort(sorted_decoded_extents.begin(), sorted_decoded_extents.end(), [](const DecodedBtreeExtent& lhs, const DecodedBtreeExtent& rhs)
-    {
-        if (lhs.logical_offset == rhs.logical_offset)
-        {
-            return lhs.physical_address < rhs.physical_address;
-        }
-        return lhs.logical_offset < rhs.logical_offset;
-    });
-
-    for (std::size_t index = 0; index < sorted_file_extents->size(); ++index)
-    {
-        const auto& expected = (*sorted_file_extents)[index];
-        const auto& decoded = sorted_decoded_extents[index];
-        if (decoded.logical_offset != expected.logical_offset ||
-            decoded.physical_address != expected.physical_address ||
-            decoded.extent_bytes != expected.bytes ||
-            decoded.xid == 0 ||
-            decoded.xid > xid_upper_bound)
-        {
-            return false;
-        }
-    }
-
-    return !sorted_file_extents->empty() &&
-           sorted_file_extents->front().logical_offset == 0 &&
-           sorted_file_extents->front().physical_address == anchor_physical_address;
-}
-
-bool FileExtentsEqual(
-    const std::vector<MetadataStore::FileExtent>& lhs,
-    const std::vector<MetadataStore::FileExtent>& rhs)
-{
-    if (lhs.size() != rhs.size())
-    {
-        return false;
-    }
-
-    for (std::size_t index = 0; index < lhs.size(); ++index)
-    {
-        if (lhs[index].logical_offset != rhs[index].logical_offset ||
-            lhs[index].physical_address != rhs[index].physical_address ||
-            lhs[index].bytes != rhs[index].bytes)
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-void TraceExtentMismatchDetail(
-    std::uint64_t object_id,
-    const std::vector<MetadataStore::FileExtent>& expected_extents,
-    const std::vector<DecodedBtreeExtent>& decoded_extents,
-    std::uint64_t logical_size,
-    std::uint64_t anchor_physical_address,
-    std::uint64_t xid_upper_bound)
-{
-    if (!IsReadTraceEnabled())
-    {
-        return;
-    }
-
-    std::wcerr << L"[MetadataStore] ExtentMismatch detail"
-               << L" object=" << object_id
-               << L" logicalSize=" << logical_size
-               << L" anchor=" << anchor_physical_address
-               << L" xidUpper=" << xid_upper_bound
-               << L" expectedCount=" << expected_extents.size()
-               << L" decodedCount=" << decoded_extents.size()
-               << std::endl;
-    for (const auto& extent : expected_extents)
-    {
-        std::wcerr << L"  expected logical=" << extent.logical_offset
-                   << L" physical=" << extent.physical_address
-                   << L" bytes=" << extent.bytes
-                   << std::endl;
-    }
-    for (const auto& extent : decoded_extents)
-    {
-        std::wcerr << L"  decoded logical=" << extent.logical_offset
-                   << L" physical=" << extent.physical_address
-                   << L" bytes=" << extent.extent_bytes
-                   << L" xid=" << extent.xid
-                   << std::endl;
-    }
 }
 
 constexpr std::uint64_t kAppleFsObjectIdMask = (1ull << 60) - 1;
@@ -2141,16 +795,14 @@ constexpr std::uint64_t kWindowsFileTimeUnixEpochTicks = 116444736000000000ull;
 class MetadataStoreDeviceSource final : public catalog::RandomAccessSource
 {
 public:
-    explicit MetadataStoreDeviceSource(
-        const BlockDevice& device, const catalog::NxSuperblock* snapshot_nx = nullptr)
-        : device_(device)
-    {
-        if (snapshot_nx) snapshot_source_.emplace(device, *snapshot_nx);
-    }
+    explicit MetadataStoreDeviceSource(const BlockDevice& device, catalog::KnownSpaceChunks known = {})
+        : device_(device), known_(std::move(known)) {}
+
+    catalog::KnownSpaceChunks KnownChunks() const override { return known_; }
 
     [[nodiscard]] std::uint64_t SizeBytes() const override
     {
-        return snapshot_source_ ? snapshot_source_->SizeBytes() : device_.GetGeometry().total_bytes;
+        return device_.GetGeometry().total_bytes;
     }
 
     [[nodiscard]] bool Read(
@@ -2158,7 +810,6 @@ public:
         std::size_t size,
         std::vector<std::byte>& out_bytes) const override
     {
-        if (snapshot_source_) return snapshot_source_->Read(offset, size, out_bytes);
         out_bytes.clear();
         return size == 0 ||
             (device_.Read(offset, size, out_bytes) && out_bytes.size() == size);
@@ -2166,7 +817,7 @@ public:
 
 private:
     const BlockDevice& device_;
-    std::optional<SnapshotRuntimeDeviceSource> snapshot_source_;
+    const catalog::KnownSpaceChunks known_;
 };
 
 bool ParseAppleFsKey(
@@ -2221,15 +872,19 @@ bool DecodeAppleExtendedFields(
         return false;
     }
     const auto descriptor_bytes = count * 4;
-    if (used < descriptor_bytes || used > value.size() - offset - 4 ||
-        offset + 4 + used != value.size())
+    // Apple counts only the padded values in xf_used_data; builds of this engine
+    // before 2.0 also counted the descriptor table. Both must consume the
+    // complete descriptor/value area.
+    const auto remaining = value.size() - offset - 4;
+    if (descriptor_bytes > remaining ||
+        (used != remaining && used != remaining - descriptor_bytes))
     {
         return false;
     }
 
     const auto descriptors = offset + 4;
     auto data_cursor = descriptors + descriptor_bytes;
-    const auto data_end = offset + 4 + used;
+    const auto data_end = value.size();
     std::unordered_set<std::uint8_t> types;
     out_fields.reserve(count);
     for (std::size_t index = 0; index < count; ++index)
@@ -2632,7 +1287,6 @@ MetadataStore::MetadataStore(VolumeContext context)
     , device_(std::make_shared<BlockDevice>(
           context_.device_path, context_.device_offset_bytes))
 {
-    SyncCommitBlobTelemetryWithMode();
 }
 
 MetadataStore::MetadataStore(
@@ -2643,7 +1297,6 @@ MetadataStore::MetadataStore(
             : std::make_shared<BlockDevice>(
                 context_.device_path, context_.device_offset_bytes))
 {
-    SyncCommitBlobTelemetryWithMode();
 }
 
 const MetadataStore::VolumeContext& MetadataStore::Context() const noexcept
@@ -2664,7 +1317,7 @@ bool MetadataStore::LoadContainerState()
 
 bool MetadataStore::LoadVolumeState()
 {
-    MetadataStoreDeviceSource source(*device_);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
     return LoadVolumeState(source);
 }
 
@@ -2717,7 +1370,7 @@ bool MetadataStore::LoadVolumeState(const catalog::RandomAccessSource& source)
         return false;
     }
 
-    if (context_.integrity_check_on_mount && !VerifyIntegrity())
+    if (context_.integrity_check_on_mount && !VerifyIntegrity(/*graph_checked=*/true)) // by EnsureRootState
     {
         MarkRecoveryRequired(ResolveIntegrityCheckFailureRecoveryReason());
         return false;
@@ -2785,45 +1438,31 @@ bool MetadataStore::LoadCanonicalState()
         return false;
     }
 
-    ApfsVolumeTreeStore volume_tree_store;
-    ApfsVolumeTreeProjection volume_tree_projection{};
-    std::wstring volume_tree_error;
-    std::unordered_map<std::uint64_t, std::uint64_t> native_allocations;
-    if (authoritative_apple_checkpoint_view_)
-        for (const auto& [object_id, inode] : committed_inodes_)
-            if (inode.node_type == NodeType::RegularFile && inode.allocation_size.value_or(0) != 0)
-                native_allocations.emplace(object_id, *inode.allocation_size);
-    if (!volume_tree_store.TryProjectFromBtreeRecords(
-            committed_btree_records_,
-            volume_tree_projection,
-            volume_tree_error,
-            native_allocations))
-    {
-        MarkRecoveryRequired(
-            volume_tree_error.empty()
-                ? L"CanonicalVolumeTreeStateInvalid"
-                : volume_tree_error);
-        return false;
-    }
-
     canonical_state_loaded_ = container_loaded_ &&
                               object_map_loaded_ &&
                               spaceman_loaded_;
     canonical_commit_ready_ = CanReportCanonicalCommitReady(
         canonical_state_loaded_,
         commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
+        recovery_required_);
     return canonical_state_loaded_;
 }
 
 bool MetadataStore::LoadContainerSuperblocks()
 {
-    MetadataStoreDeviceSource source(*device_);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
     return LoadContainerSuperblocks(source);
 }
 
 bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& source)
+{
+    if (!ReadContainerHeader(source)) return false;
+    ForgetVolumeState();
+    container_loaded_ = true;
+    return true;
+}
+
+bool MetadataStore::ReadContainerHeader(const catalog::RandomAccessSource& source)
 {
     if (immutable_snapshot_view_) return false;
     struct ParsedSuperblock
@@ -2847,34 +1486,18 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     std::unordered_map<std::uint64_t, std::uint64_t> selected_ephemeral_map;
     std::vector<std::uint64_t> selected_checkpoint_map_blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> selected_ephemeral_ranges;
-    bool checkpoint_view_loaded = false;
     std::optional<catalog::AppleCheckpointView> selected_apple_checkpoint;
     authoritative_apple_checkpoint_view_.reset();
 
     std::string checkpoint_error;
-    const auto allow_legacy_checkpoint_reader =
-        !source.ReadBudget() && (IsLegacyFixtureFallbackAllowedForCurrentContext() ||
-        (context_.allow_legacy_private_checkpoint_writer_for_tests &&
-         !IsLikelyRawDevicePath(context_.device_path)));
-    auto apple_checkpoint = catalog::LoadAppleCheckpointView(
-        source, 0, source.SizeBytes(), checkpoint_error);
-    std::optional<catalog::ContainerCheckpointView> legacy_checkpoint;
-    const catalog::ContainerCheckpointView* checkpoint = nullptr;
-    if (apple_checkpoint.has_value())
+    selected_apple_checkpoint = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), checkpoint_error);
+    if (!selected_apple_checkpoint)
     {
-        selected_apple_checkpoint = std::move(apple_checkpoint.value());
-        checkpoint = &selected_apple_checkpoint->container;
+        container_loaded_ = false;
+        active_superblock_bytes_.clear();
+        return false;
     }
-    else if (allow_legacy_checkpoint_reader)
-    {
-        legacy_checkpoint = catalog::LoadContainerCheckpointView(
-            source, 0, source.SizeBytes(), checkpoint_error);
-        if (legacy_checkpoint.has_value())
-        {
-            checkpoint = &legacy_checkpoint.value();
-        }
-    }
-    if (checkpoint != nullptr)
+    const auto* checkpoint = &selected_apple_checkpoint->container;
     {
         const auto& nxsb = checkpoint->superblock;
         selected.block_size = nxsb.block_size;
@@ -2901,123 +1524,6 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
                 mapping.physical_block,
                 mapping.size_bytes / nxsb.block_size);
         }
-        checkpoint_view_loaded = true;
-    }
-
-    if (!checkpoint_view_loaded)
-    {
-        if (!allow_legacy_checkpoint_reader)
-        {
-            container_loaded_ = false;
-            active_superblock_bytes_.clear();
-            return false;
-        }
-
-        // Legacy test images predate the portable parser and intentionally do
-        // not carry Apple checksums, UUIDs, or checkpoint maps.
-        constexpr std::size_t kSuperblockBytes = 0x570;
-        constexpr std::size_t kMagicOffset = 0x20;
-        constexpr std::size_t kBlockSizeOffset = 0x24;
-        constexpr std::size_t kTotalBlocksOffset = 0x28;
-        constexpr std::size_t kCheckpointXidOffset = 0x10;
-        constexpr std::size_t kSpacemanObjectIdOffset = 0x98;
-        constexpr std::size_t kContainerOmapObjectIdOffset = 0xA0;
-        constexpr std::size_t kFirstSbBlockOffset = 0x70;
-        constexpr std::size_t kFirstMetaBlockOffset = 0x78;
-        constexpr std::size_t kCurrentSbMapIndexOffset = 0x88;
-        constexpr std::size_t kNextMetaIndexOffset = 0x84;
-        constexpr std::size_t kCurrentMetaIndexOffset = 0x90;
-        constexpr std::uint32_t kNxsbMagic = 0x4253584E;
-        const auto parse_superblock = [&](const std::vector<std::byte>& raw, ParsedSuperblock& parsed) -> bool
-        {
-        if (raw.size() < kSuperblockBytes)
-        {
-            return false;
-        }
-
-        const auto magic = ReadLe32(raw, kMagicOffset);
-        if (magic != kNxsbMagic)
-        {
-            return false;
-        }
-
-        const auto block_size = ReadLe32(raw, kBlockSizeOffset);
-        if (block_size == 0 || block_size > (1u << 20))
-        {
-            return false;
-        }
-
-        parsed.block_size = block_size;
-        parsed.total_blocks = ReadLe64(raw, kTotalBlocksOffset);
-        parsed.checkpoint_xid = ReadLe64(raw, kCheckpointXidOffset);
-        parsed.spaceman_object_id = ReadLe64(raw, kSpacemanObjectIdOffset);
-        parsed.container_omap_object_id =
-            ReadLe64(raw, kContainerOmapObjectIdOffset);
-        parsed.first_sb_block = ReadLe64(raw, kFirstSbBlockOffset);
-        parsed.first_meta_block = ReadLe64(raw, kFirstMetaBlockOffset);
-        parsed.current_sb_map_index = ReadLe32(raw, kCurrentSbMapIndexOffset);
-        parsed.next_meta_index = ReadLe32(raw, kNextMetaIndexOffset);
-        parsed.current_meta_index = ReadLe32(raw, kCurrentMetaIndexOffset);
-        return true;
-        };
-
-        std::vector<std::byte> primary_superblock;
-        if (!device_->Read(0, kSuperblockBytes, primary_superblock) ||
-            primary_superblock.size() < kSuperblockBytes)
-        {
-            container_loaded_ = false;
-            active_superblock_bytes_.clear();
-            return false;
-        }
-
-        ParsedSuperblock primary{};
-        if (!parse_superblock(primary_superblock, primary))
-        {
-            container_loaded_ = false;
-            active_superblock_bytes_.clear();
-            return false;
-        }
-        if (primary.block_size > kSuperblockBytes)
-        {
-            std::vector<std::byte> full_primary_superblock;
-            if (!device_->Read(0, static_cast<std::size_t>(primary.block_size), full_primary_superblock) ||
-                full_primary_superblock.size() < static_cast<std::size_t>(primary.block_size) ||
-                !parse_superblock(full_primary_superblock, primary))
-            {
-                container_loaded_ = false;
-                active_superblock_bytes_.clear();
-                return false;
-            }
-            primary_superblock = std::move(full_primary_superblock);
-        }
-
-        selected = primary;
-        std::vector<std::byte> secondary_superblock;
-        ParsedSuperblock secondary{};
-        secondary_offset = static_cast<std::uint64_t>(primary.block_size);
-        const auto secondary_read_bytes = primary.block_size > kSuperblockBytes
-            ? static_cast<std::size_t>(primary.block_size)
-            : kSuperblockBytes;
-        const auto has_secondary =
-            device_->Read(secondary_offset, secondary_read_bytes, secondary_superblock) &&
-            secondary_superblock.size() >= secondary_read_bytes &&
-            parse_superblock(secondary_superblock, secondary) &&
-            secondary.block_size == primary.block_size &&
-            secondary.total_blocks == primary.total_blocks &&
-            secondary.spaceman_object_id == primary.spaceman_object_id &&
-            secondary.container_omap_object_id ==
-                primary.container_omap_object_id;
-        if (has_secondary && secondary.checkpoint_xid > primary.checkpoint_xid)
-        {
-            selected = secondary;
-            selected_offset = secondary_offset;
-            secondary_offset = 0;
-            selected_superblock_bytes = std::move(secondary_superblock);
-        }
-        else
-        {
-            selected_superblock_bytes = std::move(primary_superblock);
-        }
     }
 
     if (selected.block_size == 0 || selected.total_blocks == 0)
@@ -3029,16 +1535,6 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
 
     block_size_ = selected.block_size;
     total_blocks_ = selected.total_blocks;
-    object_map_checkpoint_block_indices_cache_.clear();
-    spaceman_checkpoint_block_indices_cache_.clear();
-    inode_checkpoint_block_indices_cache_.clear();
-    btree_checkpoint_block_indices_cache_.clear();
-    replay_checkpoint_block_indices_cache_.clear();
-    object_map_checkpoint_block_indices_cache_total_blocks_.reset();
-    spaceman_checkpoint_block_indices_cache_total_blocks_.reset();
-    inode_checkpoint_block_indices_cache_total_blocks_.reset();
-    btree_checkpoint_block_indices_cache_total_blocks_.reset();
-    replay_checkpoint_block_indices_cache_total_blocks_.reset();
     checkpoint_xid_ = selected.checkpoint_xid;
     loaded_superblock_checkpoint_xid_ = selected.checkpoint_xid;
     active_superblock_offset_ = selected_offset;
@@ -3055,6 +1551,7 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     checkpoint_ephemeral_object_block_map_ = std::move(selected_ephemeral_map);
     active_checkpoint_map_blocks_ = std::move(selected_checkpoint_map_blocks);
     active_checkpoint_ephemeral_block_ranges_ = std::move(selected_ephemeral_ranges);
+    known_chunks_ = std::make_shared<const std::vector<catalog::AppleSpacemanChunkView>>(selected_apple_checkpoint->spaceman.chunks);
     authoritative_apple_checkpoint_view_ = std::move(selected_apple_checkpoint);
     if (authoritative_apple_checkpoint_view_.has_value() &&
         context_.volume_object_id != 0)
@@ -3071,14 +1568,6 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
             context_.incompatible_features =
                 selected_volume->superblock.incompatible_features;
         }
-    }
-    if (IsCheckpointBlockIndexCacheEnabled())
-    {
-        (void)ResolveObjectMapCheckpointBlockIndices();
-        (void)ResolveSpacemanCheckpointBlockIndices();
-        (void)ResolveInodeCheckpointBlockIndices();
-        (void)ResolveBtreeCheckpointBlockIndices();
-        (void)ResolveReplayCheckpointBlockIndices();
     }
     if (active_superblock_bytes_.size() > static_cast<std::size_t>(block_size_))
     {
@@ -3112,6 +1601,11 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
         }
     }
     working_next_ephemeral_extent_ = next_ephemeral_extent_;
+    return true;
+}
+
+void MetadataStore::ForgetVolumeState()
+{
     object_map_loaded_ = false;
     spaceman_loaded_ = false;
     native_write_ready_ = false;
@@ -3120,25 +1614,12 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     canonical_commit_ready_ = false;
     // A compatibility parser supplies only container geometry. Record legacy
     // fallback only when object-map or spaceman loading actually uses one.
-    legacy_fixture_fallback_used_ = false;
-    SyncCommitBlobTelemetryWithMode();
     write_device_allowed_ = false;
     recovery_required_ = false;
     recovery_reason_.clear();
-    persistent_state_loaded_ = false;
     last_committed_xid_.reset();
-    last_commit_blob_address_.reset();
-    last_commit_blob_bytes_.reset();
     spaceman_free_bytes_.reset();
     superblock_object_block_map_.clear();
-    pending_mutations_.clear();
-    pending_mutation_path_key_cache_.clear();
-    pending_write_object_ids_.clear();
-    pending_write_mutation_index_by_object_id_.clear();
-    pending_basic_info_mutation_index_by_object_id_.clear();
-    ClearPendingPayloadPathKeys();
-    ClearPendingPayloadObjectSummary();
-    ClearPendingCloseDelaySummary();
     committed_object_map_.clear();
     InvalidateCommittedObjectMapOrderCache();
     committed_inodes_.clear();
@@ -3149,16 +1630,9 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     last_committed_inode_changes_.clear();
     committed_directory_links_.clear();
     ClearCommittedDirectoryLinkIndexes();
-    committed_btree_records_.clear();
-    committed_btree_index_by_key_.clear();
-    committed_btree_inode_key_by_object_id_.clear();
     committed_read_extents_.clear();
     InvalidateCommittedReadExtentSnapshotCache();
     working_read_extents_.clear();
-    pending_read_extent_updates_.clear();
-    prepared_payload_ranges_.clear();
-    pending_written_ranges_.clear();
-    pending_payload_dirty_bytes_ = 0;
     working_inodes_.clear();
     working_path_index_.clear();
     working_directory_links_.clear();
@@ -3166,6 +1640,26 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     committed_spaceman_allocations_.clear();
     committed_spaceman_free_extents_.clear();
     working_spaceman_free_extents_.clear();
+    ForgetPendingChanges();
+    next_generated_object_id_ = 1;
+    highest_committed_apple_file_system_object_id_ = 0;
+    last_commit_stage_.clear();
+    last_replay_stage_.clear();
+}
+
+void MetadataStore::ForgetPendingChanges()
+{
+    pending_mutations_.Clear();
+    pending_write_object_ids_.clear();
+    pending_write_mutation_index_by_object_id_.clear();
+    pending_basic_info_mutation_index_by_object_id_.clear();
+    ClearPendingPayloadPathKeys();
+    ClearPendingPayloadObjectSummary();
+    ClearPendingCloseDelaySummary();
+    pending_read_extent_updates_.clear();
+    prepared_payload_ranges_.clear();
+    pending_written_ranges_.clear();
+    pending_payload_dirty_bytes_ = 0;
     working_free_extents_sanitized_ = false;
     pending_object_map_updates_.clear();
     pending_object_map_update_index_.clear();
@@ -3175,25 +1669,6 @@ bool MetadataStore::LoadContainerSuperblocks(const catalog::RandomAccessSource& 
     tracking_spaceman_free_extent_delta_ = false;
     pending_spaceman_untracked_free_extent_delta_ = false;
     pending_spaceman_released_existing_allocation_ = false;
-    pending_btree_records_.clear();
-    pending_btree_inode_record_count_by_object_.clear();
-    pending_btree_file_inode_index_.clear();
-    pending_btree_file_extent_index_.clear();
-    pending_btree_file_extent_offsets_by_object_.clear();
-    pending_btree_file_extent_record_count_by_object_.clear();
-    pending_btree_directory_record_count_by_child_object_.clear();
-    pending_btree_tombstone_record_count_ = 0;
-    pending_btree_directory_inode_record_count_ = 0;
-    pending_btree_untracked_record_count_ = 0;
-    next_generated_object_id_ = 1;
-    highest_committed_apple_file_system_object_id_ = 0;
-    last_commit_stage_.clear();
-    last_replay_stage_.clear();
-    last_replay_checkpoint_candidate_present_ = false;
-    last_replay_checkpoint_pending_window_ = false;
-    persistent_state_path_.clear();
-    container_loaded_ = true;
-    return true;
 }
 
 bool MetadataStore::LoadObjectMap()
@@ -3214,104 +1689,11 @@ bool MetadataStore::LoadObjectMap(const catalog::RandomAccessSource* source,
     superblock_object_block_map_ = checkpoint_ephemeral_object_block_map_;
     object_map_loaded_ = false;
 
-    const auto block_has_header = [&](const std::vector<std::byte>& block) -> bool
-    {
-        return block.size() >= 0x20 &&
-               ReadLe64(block, 0x08) != 0 &&
-               ReadLe64(block, 0x10) != 0;
-    };
-
-    const auto baseline_object_map = committed_object_map_;
-    const auto baseline_last_committed_xid = last_committed_xid_;
-    std::unordered_map<std::uint64_t, ObjectMapUpdate> selected_object_map;
-    std::optional<std::uint64_t> selected_last_committed_xid;
-    std::uint64_t selected_checkpoint_xid = 0;
-    bool selected_checkpoint_valid = false;
-
-    const auto allow_private_checkpoint =
-        !authoritative_apple_checkpoint_view_ &&
-        !(source && source->ReadBudget()) && (IsLegacyFixtureFallbackAllowedForCurrentContext() ||
-        (context_.allow_legacy_private_checkpoint_writer_for_tests &&
-         !IsLikelyRawDevicePath(context_.device_path)));
-    const auto private_object_map_blocks = allow_private_checkpoint
-        ? ResolveObjectMapCheckpointBlockIndices()
-        : std::vector<std::uint64_t>{};
-    for (const auto candidate_block : private_object_map_blocks)
-    {
-        std::vector<std::byte> checkpoint_block;
-        if (!ReadBlockByIndexDirect(candidate_block, checkpoint_block))
-        {
-            continue;
-        }
-
-        committed_object_map_ = baseline_object_map;
-        InvalidateCommittedObjectMapOrderCache();
-        last_committed_xid_ = baseline_last_committed_xid;
-        if (!LoadObjectMapCheckpointBlock(candidate_block, checkpoint_block))
-        {
-            continue;
-        }
-
-        const auto candidate_xid = ReadLe64(checkpoint_block, 12);
-        if (!selected_checkpoint_valid || candidate_xid > selected_checkpoint_xid)
-        {
-            selected_checkpoint_xid = candidate_xid;
-            selected_object_map = committed_object_map_;
-            selected_last_committed_xid = last_committed_xid_;
-            selected_checkpoint_valid = true;
-        }
-    }
-
-    if (selected_checkpoint_valid)
-    {
-        committed_object_map_ = std::move(selected_object_map);
-        InvalidateCommittedObjectMapOrderCache();
-        last_committed_xid_ = selected_last_committed_xid;
-        object_map_loaded_ = true;
-    }
-    else
-    {
-        committed_object_map_ = baseline_object_map;
-        InvalidateCommittedObjectMapOrderCache();
-        last_committed_xid_ = baseline_last_committed_xid;
-    }
-
-    const auto allow_fixture_fallback = !authoritative_apple_checkpoint_view_ &&
-        !(source && source->ReadBudget()) &&
-        IsLegacyFixtureFallbackAllowedForCurrentContext();
-    const auto container_omap_block_candidate =
-        ResolveObjectBlockIndex(container_omap_object_id_).value_or(0);
-    if (!object_map_loaded_ &&
-        allow_fixture_fallback &&
-        container_omap_block_candidate != 0)
-    {
-        std::vector<std::byte> volume_block;
-        if (ReadMetadataBlock(container_omap_block_candidate, volume_block) &&
-            block_has_header(volume_block))
-        {
-            object_map_loaded_ = true;
-            legacy_fixture_fallback_used_ = true;
-        }
-    }
-    if (!object_map_loaded_ && allow_fixture_fallback)
-    {
-        // Test/image fixtures may not expose full checkpoint metadata yet.
-        object_map_loaded_ = container_omap_object_id_ != 0;
-        legacy_fixture_fallback_used_ = object_map_loaded_;
-    }
-
     if (!object_map_loaded_)
     {
         NativeApfsVolumeProjection projection{};
         std::wstring projection_error;
         const auto load_projection = [&] {
-            if (const auto* transition = SoftwareTransitionMetadataScope::Find(this))
-            {
-                std::string detail;
-                const auto loaded = transition->LoadProjection(projection, detail);
-                if (!loaded) projection_error.assign(detail.begin(), detail.end());
-                return loaded;
-            }
             if (fresh_checkpoint)
             {
                 if (!source) return false;
@@ -3328,70 +1710,11 @@ bool MetadataStore::LoadObjectMap(const catalog::RandomAccessSource* source,
              authoritative_apple_checkpoint_view_.has_value()) &&
             load_projection())
         {
-            context_.incompatible_features = projection.incompatible_features;
-            std::unordered_map<std::uint64_t, InodeRecord> projected_inodes;
-            std::unordered_map<std::wstring, std::uint64_t> projected_path_index;
-            std::vector<DirectoryLink> projected_directory_links;
-            if (!BuildNativeProjectionInodeGraph(
-                    projection,
-                    [this](const std::wstring& path)
-                    {
-                        return CanonicalPathKeyFromNormalizedPath(path);
-                    },
-                    projected_inodes,
-                    projected_path_index,
-                    projected_directory_links))
+            if (!InstallVolumeProjection(projection))
             {
                 MarkRecoveryRequired(L"CanonicalNativeInodeProjectionInvalid");
                 return false;
             }
-
-            committed_object_map_.clear();
-            InvalidateCommittedObjectMapOrderCache();
-            committed_inodes_ = std::move(projected_inodes);
-            committed_extended_attributes_ = std::move(projection.extended_attributes_by_inode);
-            committed_attribute_stream_extents_ = std::move(projection.attribute_stream_extents);
-            highest_committed_apple_file_system_object_id_ = projection.highest_file_system_object_id;
-            InvalidateCommittedInodeOrderCache();
-            committed_path_index_ = std::move(projected_path_index);
-            committed_directory_links_ = std::move(projected_directory_links);
-            RebuildCommittedDirectoryLinkIndex();
-            committed_btree_records_ = std::move(projection.btree_records);
-            if (!RebuildCommittedBtreeIndex())
-            {
-                return false;
-            }
-            native_read_extent_projection_checkpoint_xid_.reset();
-            committed_read_extents_.clear();
-            InvalidateCommittedReadExtentSnapshotCache();
-            for (const auto& [object_id, inode] : committed_inodes_)
-            {
-                if (!inode.is_directory && inode.data_physical_address != 0 &&
-                    (inode.logical_size != 0 || inode.allocation_size.value_or(0) != 0))
-                {
-                    committed_object_map_[object_id] = ObjectMapUpdate
-                    {
-                        object_id,
-                        inode.data_physical_address,
-                        inode.logical_size,
-                        projection.checkpoint_xid
-                    };
-                }
-            }
-            for (auto& [object_id, extents] : projection.read_extents_by_inode)
-            {
-                if (!SetCommittedReadExtents(object_id, std::move(extents)))
-                {
-                    committed_read_extents_.erase(object_id);
-                    InvalidateCommittedReadExtentSnapshotCacheForObject(object_id);
-                }
-            }
-            object_map_loaded_ = true;
-            last_committed_xid_ = projection.checkpoint_xid;
-            checkpoint_anchor_block_ = projection.root_tree_block != 0
-                ? projection.root_tree_block
-                : checkpoint_anchor_block_;
-            root_directory_object_id_ = projection.root_directory_inode;
         }
         else
         {
@@ -3406,7 +1729,69 @@ bool MetadataStore::LoadObjectMap(const catalog::RandomAccessSource* source,
     return object_map_loaded_;
 }
 
-bool MetadataStore::LoadSpacemanState()
+// Takes over the files, folders and attributes that were read from the drive.
+bool MetadataStore::InstallVolumeProjection(NativeApfsVolumeProjection& projection)
+{
+    context_.incompatible_features = projection.incompatible_features;
+    std::unordered_map<std::uint64_t, InodeRecord> projected_inodes;
+    std::unordered_map<std::wstring, std::uint64_t> projected_path_index;
+    std::vector<DirectoryLink> projected_directory_links;
+    if (!BuildNativeProjectionInodeGraph(
+            projection,
+            [this](const std::wstring& path)
+            {
+                return CanonicalPathKeyFromNormalizedPath(path);
+            },
+            projected_inodes,
+            projected_path_index,
+            projected_directory_links))
+    {
+        return false;
+    }
+
+    committed_object_map_.clear();
+    InvalidateCommittedObjectMapOrderCache();
+    committed_inodes_ = std::move(projected_inodes);
+    committed_extended_attributes_ = std::move(projection.extended_attributes_by_inode);
+    committed_attribute_stream_extents_ = std::move(projection.attribute_stream_extents);
+    highest_committed_apple_file_system_object_id_ = projection.highest_file_system_object_id;
+    InvalidateCommittedInodeOrderCache();
+    committed_path_index_ = std::move(projected_path_index);
+    committed_directory_links_ = std::move(projected_directory_links); // EnsureRootState builds the index
+    committed_read_extents_.clear();
+    InvalidateCommittedReadExtentSnapshotCache();
+    for (const auto& [object_id, inode] : committed_inodes_)
+    {
+        if (!inode.is_directory && inode.data_physical_address != 0 &&
+            (inode.logical_size != 0 || inode.allocation_size.value_or(0) != 0))
+        {
+            committed_object_map_[object_id] = ObjectMapUpdate
+            {
+                object_id,
+                inode.data_physical_address,
+                inode.logical_size,
+                projection.checkpoint_xid
+            };
+        }
+    }
+    for (auto& [object_id, extents] : projection.read_extents_by_inode)
+    {
+        if (!SetCommittedReadExtents(object_id, std::move(extents)))
+        {
+            committed_read_extents_.erase(object_id);
+            InvalidateCommittedReadExtentSnapshotCacheForObject(object_id);
+        }
+    }
+    object_map_loaded_ = true;
+    last_committed_xid_ = projection.checkpoint_xid;
+    checkpoint_anchor_block_ = projection.root_tree_block != 0
+        ? projection.root_tree_block
+        : checkpoint_anchor_block_;
+    root_directory_object_id_ = projection.root_directory_inode;
+    return true;
+}
+
+bool MetadataStore::LoadSpacemanState(const std::unordered_set<std::uint64_t>* changed)
 {
     if (immutable_snapshot_view_) return false;
     if (!container_loaded_ && !LoadContainerSuperblocks())
@@ -3415,250 +1800,52 @@ bool MetadataStore::LoadSpacemanState()
     }
 
     spaceman_loaded_ = false;
-    working_free_extents_sanitized_ = false;
-    const auto baseline_allocations = committed_spaceman_allocations_;
-    const auto baseline_free_extents = committed_spaceman_free_extents_;
-    const auto baseline_working_free_extents = working_spaceman_free_extents_;
-    const auto baseline_next_ephemeral_extent = next_ephemeral_extent_;
-    const auto baseline_working_next_ephemeral_extent = working_next_ephemeral_extent_;
-    const auto baseline_last_committed_xid = last_committed_xid_;
-
-    std::vector<SpacemanAllocation> selected_allocations;
-    std::vector<SpacemanAllocation> selected_free_extents;
-    std::vector<SpacemanAllocation> selected_working_free_extents;
-    std::uint64_t selected_next_ephemeral_extent = baseline_next_ephemeral_extent;
-    std::uint64_t selected_working_next_ephemeral_extent = baseline_working_next_ephemeral_extent;
-    std::optional<std::uint64_t> selected_last_committed_xid;
-    std::uint64_t selected_checkpoint_xid = 0;
-    bool selected_checkpoint_valid = false;
-    bool apple_spaceman_loaded = false;
-
-    const auto spaceman_block = ResolveObjectBlockIndex(spaceman_object_id_).value_or(0);
-    if (RequiresCanonicalNonFixtureCommitPath() && spaceman_block != 0)
-    {
-        std::vector<std::byte> spaceman;
-        const auto read_spaceman = ReadBlockByIndexDirect(spaceman_block, spaceman);
-        if (IsReadTraceEnabled())
-        {
-            std::wcerr << L"[MetadataStore] Spaceman load decision"
-                       << L" object=" << spaceman_object_id_
-                       << L" block=" << spaceman_block
-                       << L" read=" << (read_spaceman ? L"true" : L"false")
-                       << L" bytes=" << spaceman.size()
-                       << std::endl;
-        }
-        if (read_spaceman && !authoritative_apple_checkpoint_view_ &&
-            LoadSpacemanCheckpointBlock(spaceman_block, spaceman))
-        {
-            selected_checkpoint_xid = ReadLe64(spaceman, 12);
-            selected_allocations = committed_spaceman_allocations_;
-            selected_free_extents = committed_spaceman_free_extents_;
-            selected_working_free_extents = working_spaceman_free_extents_;
-            selected_next_ephemeral_extent = next_ephemeral_extent_;
-            selected_working_next_ephemeral_extent = working_next_ephemeral_extent_;
-            selected_last_committed_xid = last_committed_xid_;
-            selected_checkpoint_valid = true;
-        }
-        if (read_spaceman &&
-            LoadSpacemanChunkInfoState(spaceman_block, spaceman))
-        {
-            apple_spaceman_loaded = true;
-        }
-    }
-
-    // A production mount may have a valid Apple spaceman block and a newer
-    // native checkpoint from our last transaction. Prefer the native checkpoint
-    // so object-map and allocation state advance together during replay.
-    const auto allow_private_checkpoint =
-        !authoritative_apple_checkpoint_view_ &&
-        (IsLegacyFixtureFallbackAllowedForCurrentContext() ||
-        (context_.allow_legacy_private_checkpoint_writer_for_tests &&
-         !IsLikelyRawDevicePath(context_.device_path)));
-    const auto private_spaceman_blocks = allow_private_checkpoint
-        ? ResolveSpacemanCheckpointBlockIndices()
-        : std::vector<std::uint64_t>{};
-    for (const auto candidate_block : private_spaceman_blocks)
-    {
-        std::vector<std::byte> checkpoint_block;
-        if (!ReadBlockByIndexDirect(candidate_block, checkpoint_block))
-        {
-            continue;
-        }
-
-        committed_spaceman_allocations_ = baseline_allocations;
-        committed_spaceman_free_extents_ = baseline_free_extents;
-        working_spaceman_free_extents_ = baseline_working_free_extents;
-        next_ephemeral_extent_ = baseline_next_ephemeral_extent;
-        working_next_ephemeral_extent_ = baseline_working_next_ephemeral_extent;
-        last_committed_xid_ = baseline_last_committed_xid;
-
-        if (!LoadSpacemanCheckpointBlock(candidate_block, checkpoint_block))
-        {
-            continue;
-        }
-
-        const auto candidate_xid = ReadLe64(checkpoint_block, 12);
-        if (!selected_checkpoint_valid || candidate_xid > selected_checkpoint_xid)
-        {
-            selected_checkpoint_xid = candidate_xid;
-            selected_allocations = committed_spaceman_allocations_;
-            selected_free_extents = committed_spaceman_free_extents_;
-            selected_working_free_extents = working_spaceman_free_extents_;
-            selected_next_ephemeral_extent = next_ephemeral_extent_;
-            selected_working_next_ephemeral_extent = working_next_ephemeral_extent_;
-            selected_last_committed_xid = last_committed_xid_;
-            selected_checkpoint_valid = true;
-        }
-    }
-
-    if (selected_checkpoint_valid)
-    {
-        committed_spaceman_allocations_ = std::move(selected_allocations);
-        committed_spaceman_free_extents_ = std::move(selected_free_extents);
-        working_spaceman_free_extents_ = std::move(selected_working_free_extents);
-        working_read_extents_ = committed_read_extents_;
-        pending_read_extent_updates_.clear();
-        prepared_payload_ranges_.clear();
-        pending_written_ranges_.clear();
-        pending_payload_dirty_bytes_ = 0;
-        pending_payload_dirty_bytes_ = 0;
-        next_ephemeral_extent_ = selected_next_ephemeral_extent;
-        working_next_ephemeral_extent_ = selected_working_next_ephemeral_extent;
-        last_committed_xid_ = selected_last_committed_xid;
-        spaceman_loaded_ = true;
-    }
-    else if (apple_spaceman_loaded)
-    {
-        next_ephemeral_extent_ = baseline_next_ephemeral_extent;
-        for (const auto& allocation : committed_spaceman_allocations_)
-        {
-            if (allocation.physical_address <= (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-            {
-                next_ephemeral_extent_ = std::max(next_ephemeral_extent_, allocation.physical_address + allocation.bytes);
-            }
-        }
-        working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-        working_read_extents_ = committed_read_extents_;
-        pending_read_extent_updates_.clear();
-        prepared_payload_ranges_.clear();
-        pending_written_ranges_.clear();
-        pending_payload_dirty_bytes_ = 0;
-        working_next_ephemeral_extent_ = next_ephemeral_extent_;
-        last_committed_xid_ = baseline_last_committed_xid;
-        spaceman_loaded_ = true;
-    }
-    else
-    {
-        committed_spaceman_allocations_ = baseline_allocations;
-        committed_spaceman_free_extents_ = baseline_free_extents;
-        working_spaceman_free_extents_ = baseline_working_free_extents;
-        next_ephemeral_extent_ = baseline_next_ephemeral_extent;
-        working_next_ephemeral_extent_ = baseline_working_next_ephemeral_extent;
-        last_committed_xid_ = baseline_last_committed_xid;
-    }
-
-    if (!spaceman_loaded_ && spaceman_block != 0)
-    {
-        std::vector<std::byte> spaceman;
-        if (ReadBlockByIndexDirect(spaceman_block, spaceman))
-        {
-            if (LoadSpacemanChunkInfoState(spaceman_block, spaceman))
-            {
-                spaceman_loaded_ = true;
-            }
-
-            constexpr std::size_t kBmdBlockSizeOffset = 0x20;
-            constexpr std::size_t kBmdTotalBlocksOffset = 0x30;
-            constexpr std::size_t kBmdFreeBlocksOffset = 0x48;
-            constexpr std::size_t kBmdBitmapBlockOffset = 0xB0;
-
-            const auto bmd_block_size = ReadLe32(spaceman, kBmdBlockSizeOffset);
-            const auto bmd_total_blocks = ReadLe64(spaceman, kBmdTotalBlocksOffset);
-            const auto bmd_free_blocks = ReadLe64(spaceman, kBmdFreeBlocksOffset);
-            const auto bmd_bitmap_block = ReadLe64(spaceman, kBmdBitmapBlockOffset);
-
-            const auto block_size_matches = bmd_block_size == 0 || bmd_block_size == block_size_;
-            const auto total_blocks_plausible = bmd_total_blocks == 0 || bmd_total_blocks == total_blocks_;
-            const auto bitmap_block_plausible = bmd_bitmap_block == 0 || total_blocks_ == 0 || bmd_bitmap_block < total_blocks_;
-            const auto free_blocks_plausible = total_blocks_ == 0 || bmd_free_blocks <= total_blocks_;
-
-            if (block_size_matches && total_blocks_plausible && bitmap_block_plausible && free_blocks_plausible)
-            {
-                spaceman_loaded_ = true;
-                if (bmd_free_blocks > 0 &&
-                    bmd_free_blocks <= (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-                {
-                    spaceman_free_bytes_ = bmd_free_blocks * static_cast<std::uint64_t>(block_size_);
-                }
-            }
-        }
-    }
-
-    if (IsLikelyRawDevicePath(context_.device_path))
-    {
-        const auto read_extents_snapshot = committed_read_extents_;
-        if (!RefreshNativeReadExtentProjection())
-        {
-            committed_read_extents_ = read_extents_snapshot;
-            InvalidateCommittedReadExtentSnapshotCache();
-        }
-    }
-
-    const auto allow_fixture_fallback = !authoritative_apple_checkpoint_view_ &&
-        IsLegacyFixtureFallbackAllowedForCurrentContext();
-    if (!spaceman_loaded_ && allow_fixture_fallback)
-    {
-        // Test/image fixtures may not expose full checkpoint metadata yet.
-        spaceman_loaded_ = spaceman_object_id_ != 0;
-        legacy_fixture_fallback_used_ = legacy_fixture_fallback_used_ || spaceman_loaded_;
-    }
-
-    if (!spaceman_loaded_)
+    if (!authoritative_apple_checkpoint_view_)
     {
         MarkRecoveryRequired(L"CanonicalSpacemanCheckpointMissing");
         return false;
     }
-
-    if (RequiresCanonicalNonFixtureCommitPath() &&
-        authoritative_apple_checkpoint_view_.has_value())
+    TakeSpaceMap(authoritative_apple_checkpoint_view_->spaceman);
+    if (!committed_spaceman_allocations_.empty())
     {
-        // Apple checkpoint state is self-contained. A Windows sidecar may be
-        // diagnostic evidence, but it is never part of volume coherence.
-        persistent_state_loaded_ = true;
+        const auto& last = committed_spaceman_allocations_.back();
+        next_ephemeral_extent_ = std::max(next_ephemeral_extent_, last.physical_address + last.bytes);
     }
-    else if (RequiresCanonicalNonFixtureCommitPath() &&
-             !persistent_state_loaded_ &&
-             !LoadPersistentState())
-    {
-        if (recovery_reason_.empty())
-        {
-            MarkRecoveryRequired(L"PersistentStateLoadFailed");
-        }
-        return false;
-    }
+    if (!changed) working_read_extents_ = committed_read_extents_;
+    pending_read_extent_updates_.clear();
+    prepared_payload_ranges_.clear();
+    pending_written_ranges_.clear();
+    pending_payload_dirty_bytes_ = 0;
+    working_next_ephemeral_extent_ = next_ephemeral_extent_;
+    spaceman_loaded_ = true;
 
     if (context_.allow_raw_physical_write &&
         IsLikelyRawDevicePath(context_.device_path) &&
         !committed_read_extents_.empty())
     {
-        auto merged_allocations = committed_spaceman_allocations_;
-        const auto original_allocation_count = merged_allocations.size();
-        for (const auto& [_, extents] : committed_read_extents_)
+        // Every file's blocks must count as used, whatever the drive's own list says.
+        std::vector<FileExtent> unlisted;
+        const auto look = [&](const auto& extents) {
+            for (const auto& extent : extents)
+                if (extent.physical_address != 0 && extent.bytes != 0 &&
+                    !AllocationsCover(committed_spaceman_allocations_, extent.physical_address, extent.bytes))
+                    unlisted.push_back(extent);
+        };
+        if (!changed) for (const auto& [_, extents] : committed_read_extents_) look(extents);
+        else for (const auto id : *changed)
+            if (const auto extents = committed_read_extents_.find(id); extents != committed_read_extents_.end()) look(extents->second);
+        if (!unlisted.empty())
         {
-            if (!AddConservativeAllocationFromReadExtents(
-                    extents,
-                    merged_allocations,
-                    block_size_))
+            const auto original_allocation_count = committed_spaceman_allocations_.size();
+            auto merged_allocations = committed_spaceman_allocations_;
+            if (!AddConservativeAllocationFromReadExtents(unlisted, merged_allocations, block_size_))
             {
                 MarkRecoveryRequired(L"RecoveredReadExtentAllocationInvalid");
                 return false;
             }
-        }
-
-        if (merged_allocations.size() != original_allocation_count)
-        {
             committed_spaceman_allocations_ = std::move(merged_allocations);
-            if (!SubtractAllocationsFromFreeExtents(
+            working_free_extents_sanitized_ = false;
+            if (!SubtractExtents(
                     committed_spaceman_free_extents_,
                     committed_spaceman_allocations_))
             {
@@ -3675,7 +1862,7 @@ bool MetadataStore::LoadSpacemanState()
             }
 
             working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-            if (!SubtractAllocationsFromFreeExtents(
+            if (!SubtractExtents(
                     working_spaceman_free_extents_,
                     committed_spaceman_allocations_))
             {
@@ -3734,124 +1921,10 @@ std::optional<std::uint64_t> MetadataStore::ResolveObjectBlockIndex(std::uint64_
     return block_index;
 }
 
-bool MetadataStore::ReadBlockByIndexDirect(std::uint64_t block_index, std::vector<std::byte>& out_block) const
-{
-    out_block.clear();
-    if (block_size_ == 0 || block_index == 0)
-    {
-        return false;
-    }
-    if (total_blocks_ != 0 && block_index >= total_blocks_)
-    {
-        return false;
-    }
-    if (block_index > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-    {
-        return false;
-    }
-
-    const auto block_offset = block_index * static_cast<std::uint64_t>(block_size_);
-    return device_->Read(block_offset, block_size_, out_block) &&
-           out_block.size() >= static_cast<std::size_t>(block_size_);
-}
-
-bool MetadataStore::WriteBlockByIndexDirect(std::uint64_t block_index, std::vector<std::byte> block)
-{
-    if (block_size_ == 0 || block_index == 0)
-    {
-        return false;
-    }
-    if (total_blocks_ != 0 && block_index >= total_blocks_)
-    {
-        return false;
-    }
-    if (block_index > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-    {
-        return false;
-    }
-    if (block.size() > static_cast<std::size_t>(block_size_))
-    {
-        return false;
-    }
-
-    if (block.size() < static_cast<std::size_t>(block_size_))
-    {
-        block.resize(static_cast<std::size_t>(block_size_), std::byte{0});
-    }
-
-    const auto block_offset = block_index * static_cast<std::uint64_t>(block_size_);
-    return device_->Write(block_offset, block);
-}
-
-bool MetadataStore::WriteContiguousBlocksDirect(
-    std::uint64_t first_block_index,
-    const std::vector<std::byte>& blocks)
-{
-    if (block_size_ == 0 ||
-        first_block_index == 0 ||
-        blocks.empty() ||
-        blocks.size() % static_cast<std::size_t>(block_size_) != 0)
-    {
-        return false;
-    }
-
-    const auto block_count = blocks.size() / static_cast<std::size_t>(block_size_);
-    if (block_count == 0 ||
-        static_cast<std::uint64_t>(block_count) > (std::numeric_limits<std::uint64_t>::max() - first_block_index))
-    {
-        return false;
-    }
-
-    const auto last_block_index = first_block_index + static_cast<std::uint64_t>(block_count) - 1;
-    if (total_blocks_ != 0 && last_block_index >= total_blocks_)
-    {
-        return false;
-    }
-    if (first_block_index > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-    {
-        return false;
-    }
-
-    const auto block_offset = first_block_index * static_cast<std::uint64_t>(block_size_);
-    return device_->Write(block_offset, blocks);
-}
-
-std::vector<std::uint64_t> RotateCheckpointBlocks(
-    const std::vector<std::uint64_t>& block_indices,
-    std::uint64_t target_xid)
-{
-    if (block_indices.empty())
-    {
-        return {};
-    }
-
-    std::vector<std::uint64_t> rotated;
-    rotated.reserve(block_indices.size());
-    const auto start = static_cast<std::size_t>(
-        target_xid % static_cast<std::uint64_t>(block_indices.size()));
-    rotated.insert(rotated.end(), block_indices.begin() + static_cast<std::ptrdiff_t>(start), block_indices.end());
-    rotated.insert(rotated.end(), block_indices.begin(), block_indices.begin() + static_cast<std::ptrdiff_t>(start));
-    return rotated;
-}
-
 std::vector<std::vector<std::uint64_t>> SelectChunkedCheckpointBlockWindows(
     const std::vector<std::uint64_t>& block_indices,
     std::uint64_t target_xid,
     std::size_t required_blocks);
-
-std::vector<std::uint64_t> SelectChunkedCheckpointBlocks(
-    const std::vector<std::uint64_t>& block_indices,
-    std::uint64_t target_xid,
-    std::size_t required_blocks)
-{
-    auto windows = SelectChunkedCheckpointBlockWindows(block_indices, target_xid, required_blocks);
-    if (windows.empty())
-    {
-        return {};
-    }
-
-    return std::move(windows.front());
-}
 
 std::vector<std::vector<std::uint64_t>> SelectChunkedCheckpointBlockWindows(
     const std::vector<std::uint64_t>& block_indices,
@@ -3893,2953 +1966,85 @@ std::vector<std::vector<std::uint64_t>> SelectChunkedCheckpointBlockWindows(
     return windows;
 }
 
-bool MetadataStore::WriteChunkedCheckpointBlocks(
-    const std::vector<std::uint64_t>& block_indices,
-    std::uint64_t target_xid,
-    const std::vector<std::byte>& data)
+bool MetadataStore::IsReservedMetadataBlock(std::uint64_t block_index) const
 {
-    if (block_indices.empty() || block_size_ == 0)
-    {
-        return false;
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    const auto block_count = (data.size() + block_size - 1) / block_size;
-    if (block_count > block_indices.size())
-    {
-        return false;
-    }
-    auto selected_blocks = SelectWritableChunkedCheckpointBlocks(block_indices, target_xid, block_count);
-    if (selected_blocks.empty())
-    {
-        return false;
-    }
-
-    if (active_checkpoint_write_batch_)
-    {
-        active_checkpoint_write_batch_->storage.push_back(data);
-        auto& shared_full_run_storage = active_checkpoint_write_batch_->storage.back();
-        return AppendSelectedChunkedCheckpointWriteSpans(
-            selected_blocks,
-            shared_full_run_storage,
-            &shared_full_run_storage,
-            active_checkpoint_write_batch_->storage,
-            active_checkpoint_write_batch_->writes);
-    }
-
-    std::deque<std::vector<std::byte>> block_batch_storage;
-    std::vector<BlockDevice::WriteSpan> block_batch_writes;
-    if (!AppendSelectedChunkedCheckpointWriteSpans(
-            selected_blocks,
-            data,
-            &data,
-            block_batch_storage,
-            block_batch_writes))
-    {
-        return false;
-    }
-
-    return device_->WriteBatch(block_batch_writes);
+    return RunTouchesReservedMetadata(block_index, 1);
 }
 
-bool MetadataStore::WriteSelectedChunkedCheckpointBlocks(
-    const std::vector<std::uint64_t>& selected_blocks,
-    std::vector<std::byte> data)
+// One question for a whole run: a large file has a million blocks, and this is asked for every write.
+bool MetadataStore::RunTouchesReservedMetadata(std::uint64_t first, std::uint64_t count) const
 {
-    if (active_checkpoint_write_batch_)
-    {
-        active_checkpoint_write_batch_->storage.push_back(std::move(data));
-        auto& shared_full_run_storage = active_checkpoint_write_batch_->storage.back();
-        return WriteBorrowedSelectedChunkedCheckpointBlocks(selected_blocks, shared_full_run_storage);
-    }
-
-    return WriteBorrowedSelectedChunkedCheckpointBlocks(selected_blocks, data);
-}
-
-bool MetadataStore::WriteBorrowedSelectedChunkedCheckpointBlocks(
-    const std::vector<std::uint64_t>& selected_blocks,
-    const std::vector<std::byte>& data)
-{
-    if (active_checkpoint_write_batch_)
-    {
-        return AppendSelectedChunkedCheckpointWriteSpans(
-            selected_blocks,
-            data,
-            &data,
-            active_checkpoint_write_batch_->storage,
-            active_checkpoint_write_batch_->writes);
-    }
-
-    std::deque<std::vector<std::byte>> block_batch_storage;
-    std::vector<BlockDevice::WriteSpan> block_batch_writes;
-    if (!AppendSelectedChunkedCheckpointWriteSpans(
-            selected_blocks,
-            data,
-            &data,
-            block_batch_storage,
-            block_batch_writes))
-    {
-        return false;
-    }
-
-    return device_->WriteBatch(block_batch_writes);
-}
-
-MetadataStore::PreparedCheckpointSerializationBuffer MetadataStore::PrepareCheckpointSerializationBuffer(
-    std::vector<std::byte>& reusable_buffer,
-    std::vector<std::byte>& local_buffer,
-    std::size_t initial_size,
-    std::size_t reserve_capacity)
-{
-    const bool reuse_buffer =
-        active_checkpoint_write_batch_ != nullptr &&
-        IsCheckpointSerializationBufferReuseEnabled();
-    auto& buffer = reuse_buffer ? reusable_buffer : local_buffer;
-    const auto original_capacity = buffer.capacity();
-    buffer.clear();
-    buffer.reserve(std::max(initial_size, reserve_capacity));
-    buffer.resize(initial_size, std::byte{0});
-    return PreparedCheckpointSerializationBuffer{
-        &buffer,
-        original_capacity,
-        reuse_buffer,
-    };
-}
-
-void MetadataStore::ObserveCheckpointSerializationBuffer(
-    const PreparedCheckpointSerializationBuffer& buffer) noexcept
-{
-    if (!buffer.reusable || buffer.bytes == nullptr)
-    {
-        return;
-    }
-    if (buffer.bytes->capacity() > buffer.original_capacity)
-    {
-        checkpoint_serialization_buffer_growth_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        checkpoint_serialization_buffer_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-
-bool MetadataStore::WritePreparedCheckpointBlocks(
-    const std::vector<std::uint64_t>& selected_blocks,
-    PreparedCheckpointSerializationBuffer buffer)
-{
-    if (buffer.bytes == nullptr)
-    {
-        return false;
-    }
-    ObserveCheckpointSerializationBuffer(buffer);
-    if (buffer.reusable)
-    {
-        return WriteBorrowedSelectedChunkedCheckpointBlocks(selected_blocks, *buffer.bytes);
-    }
-    return WriteSelectedChunkedCheckpointBlocks(selected_blocks, std::move(*buffer.bytes));
-}
-
-bool MetadataStore::AppendSelectedChunkedCheckpointWriteSpans(
-    const std::vector<std::uint64_t>& selected_blocks,
-    const std::vector<std::byte>& data,
-    const std::vector<std::byte>* shared_full_run_storage,
-    std::deque<std::vector<std::byte>>& block_batch_storage,
-    std::vector<BlockDevice::WriteSpan>& block_batch_writes) const
-{
-    if (selected_blocks.empty() || block_size_ == 0)
-    {
-        return false;
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    const auto block_count = (data.size() + block_size - 1) / block_size;
-    if (block_count == 0 || block_count > selected_blocks.size())
-    {
-        return false;
-    }
-
-    block_batch_writes.reserve(block_batch_writes.size() + block_count);
-
-    std::size_t index = 0;
-    while (index < block_count)
-    {
-        std::size_t run_blocks = 1;
-        while (index + run_blocks < block_count &&
-               selected_blocks[index + run_blocks] == selected_blocks[index] + static_cast<std::uint64_t>(run_blocks))
-        {
-            ++run_blocks;
-        }
-
-        const auto run_bytes = run_blocks * block_size;
-        const auto begin_index = index * block_size;
-        const auto end_index = std::min(data.size(), begin_index + run_bytes);
-        const auto available_bytes = end_index - begin_index;
-
-        if (selected_blocks[index] == 0 ||
-            selected_blocks[index] > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return false;
-        }
-
-        const auto block_offset = selected_blocks[index] * static_cast<std::uint64_t>(block_size_);
-        std::span<const std::byte> block_span{};
-        if (available_bytes == run_bytes && shared_full_run_storage != nullptr)
-        {
-            block_span = std::span<const std::byte>(
-                shared_full_run_storage->data() + static_cast<std::ptrdiff_t>(begin_index),
-                run_bytes);
-        }
-        else
-        {
-            std::vector<std::byte> blocks(run_bytes, std::byte{0});
-            std::copy(
-                data.begin() + static_cast<std::vector<std::byte>::difference_type>(begin_index),
-                data.begin() + static_cast<std::vector<std::byte>::difference_type>(end_index),
-                blocks.begin());
-            block_batch_storage.push_back(std::move(blocks));
-            const auto& batch_block = block_batch_storage.back();
-            block_span = std::span<const std::byte>(batch_block.data(), batch_block.size());
-            checkpoint_write_partial_materialization_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        block_batch_writes.push_back(BlockDevice::WriteSpan{
-            block_offset,
-            block_span,
-        });
-
-        index += run_blocks;
-    }
-
-    return true;
-}
-
-bool MetadataStore::PadCheckpointWriteDataToBlockBoundary(std::vector<std::byte>& data) const
-{
-    if (block_size_ == 0)
-    {
-        return false;
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    if (data.empty())
-    {
-        return false;
-    }
-
-    const auto remainder = data.size() % block_size;
-    if (remainder == 0)
-    {
-        return true;
-    }
-
-    const auto padding = block_size - remainder;
-    if (padding > data.max_size() - data.size())
-    {
-        return false;
-    }
-
-    data.resize(data.size() + padding, std::byte{0});
-    checkpoint_write_pad_count_.fetch_add(1, std::memory_order_relaxed);
-    checkpoint_write_pad_bytes_.fetch_add(static_cast<std::uint64_t>(padding), std::memory_order_relaxed);
-    return true;
-}
-
-bool MetadataStore::FlushActiveCheckpointWriteBatch()
-{
-    if (!active_checkpoint_write_batch_)
-    {
-        return false;
-    }
-    if (active_checkpoint_write_batch_->writes.empty())
-    {
-        return true;
-    }
-
-    if (!device_->WriteBatch(active_checkpoint_write_batch_->writes))
-    {
-        return false;
-    }
-    checkpoint_family_batch_count_.fetch_add(1, std::memory_order_relaxed);
-    checkpoint_family_batch_write_count_.fetch_add(
-        static_cast<std::uint64_t>(active_checkpoint_write_batch_->writes.size()),
-        std::memory_order_relaxed);
-    active_checkpoint_write_batch_->writes.clear();
-    active_checkpoint_write_batch_->storage.clear();
-    return true;
-}
-
-std::vector<std::byte> MetadataStore::ReadOrderedCheckpointWindowBytes(
-    const std::vector<std::uint64_t>& ordered_blocks,
-    std::size_t required_blocks) const
-{
-    if (block_size_ == 0 || required_blocks == 0 || ordered_blocks.size() < required_blocks)
-    {
-        return {};
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    if (required_blocks > (std::numeric_limits<std::size_t>::max() / block_size))
-    {
-        return {};
-    }
-
-    std::vector<std::byte> combined;
-    combined.reserve(required_blocks * block_size);
-
-    std::size_t index = 0;
-    while (index < required_blocks)
-    {
-        const auto first_block = ordered_blocks[index];
-        if (first_block == 0 ||
-            first_block > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return {};
-        }
-
-        std::size_t run_blocks = 1;
-        while (index + run_blocks < required_blocks &&
-               first_block <= (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(run_blocks)) &&
-               ordered_blocks[index + run_blocks] == first_block + static_cast<std::uint64_t>(run_blocks))
-        {
-            ++run_blocks;
-        }
-
-        if (run_blocks > (std::numeric_limits<std::size_t>::max() / block_size))
-        {
-            return {};
-        }
-
-        if (first_block > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(run_blocks - 1)))
-        {
-            return {};
-        }
-        const auto last_block = first_block + static_cast<std::uint64_t>(run_blocks - 1);
-        if (total_blocks_ != 0 && last_block >= total_blocks_)
-        {
-            return {};
-        }
-
-        const auto run_bytes = run_blocks * block_size;
-        const auto block_offset = first_block * static_cast<std::uint64_t>(block_size_);
-        std::vector<std::byte> run_data;
-        if (!device_->Read(block_offset, run_bytes, run_data) || run_data.size() < run_bytes)
-        {
-            return {};
-        }
-
-        combined.insert(
-            combined.end(),
-            run_data.begin(),
-            run_data.begin() + static_cast<std::vector<std::byte>::difference_type>(run_bytes));
-        index += run_blocks;
-    }
-
-    return combined;
-}
-
-std::vector<std::byte> MetadataStore::ReadChunkedCheckpointBytes(
-    const std::vector<std::uint64_t>& block_indices,
-    std::uint64_t target_xid,
-    const std::array<char, 12>& magic,
-    std::uint32_t expected_payload_bytes) const
-{
-    if (block_indices.empty() || block_size_ == 0)
-    {
-        return {};
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    if (expected_payload_bytes > (std::numeric_limits<std::size_t>::max() - kCheckpointHeaderBytes))
-    {
-        return {};
-    }
-    const auto required_bytes = kCheckpointHeaderBytes + static_cast<std::size_t>(expected_payload_bytes);
-    const auto required_blocks = (required_bytes + block_size - 1) / block_size;
-    if (required_blocks == 0 || required_blocks > block_indices.size())
-    {
-        return {};
-    }
-    auto block_orders = SelectChunkedCheckpointBlockWindows(block_indices, target_xid, required_blocks);
-    if (auto legacy_blocks = RotateCheckpointBlocks(block_indices, target_xid);
-        !legacy_blocks.empty())
-    {
-        block_orders.push_back(std::move(legacy_blocks));
-    }
-    if (block_orders.empty())
-    {
-        return {};
-    }
-
-    for (const auto& ordered_blocks : block_orders)
-    {
-        if (ordered_blocks.size() < required_blocks)
-        {
-            continue;
-        }
-
-        auto combined = ReadOrderedCheckpointWindowBytes(ordered_blocks, required_blocks);
-        if (combined.size() < required_blocks * block_size)
-        {
-            continue;
-        }
-
-        bool magic_matches = true;
-        for (std::size_t magic_index = 0; magic_index < magic.size(); ++magic_index)
-        {
-            if (std::to_integer<unsigned char>(combined[magic_index]) != static_cast<unsigned char>(magic[magic_index]))
-            {
-                magic_matches = false;
-                break;
-            }
-        }
-        if (!magic_matches)
-        {
-            continue;
-        }
-
-        std::uint64_t persisted_xid = 0;
-        if (!TryReadLe64(combined, 12, persisted_xid) || persisted_xid != target_xid)
-        {
-            continue;
-        }
-
-        combined.resize(required_bytes);
-        return combined;
-    }
-
-    return {};
-}
-
-bool MetadataStore::ReadMetadataBlock(std::uint64_t block_index, std::vector<std::byte>& out_block) const
-{
-    out_block.clear();
-    auto resolved = ResolveObjectBlockIndex(block_index);
-    if (!resolved.has_value())
-    {
-        return false;
-    }
-
-    return ReadBlockByIndexDirect(resolved.value(), out_block);
-}
-
-bool MetadataStore::WriteMetadataBlock(std::uint64_t block_index, const std::vector<std::byte>& block)
-{
-    auto resolved = ResolveObjectBlockIndex(block_index);
-    if (!resolved.has_value())
-    {
-        return false;
-    }
-
-    return WriteBlockByIndexDirect(resolved.value(), block);
-}
-
-bool MetadataStore::IsReservedMetadataBlock(std::uint64_t block_index,
-    bool reserve_private_checkpoint_band) const
-{
-    if (block_index == 0)
-    {
-        return true;
-    }
-    if (total_blocks_ != 0 && block_index >= total_blocks_)
-    {
-        return true;
-    }
-    if (reserve_private_checkpoint_band && IsNativeCheckpointBandBlock(block_index))
-    {
-        return true;
-    }
-
-    if (std::find(
-            active_checkpoint_map_blocks_.begin(),
-            active_checkpoint_map_blocks_.end(),
-            block_index) != active_checkpoint_map_blocks_.end())
-    {
-        return true;
-    }
-
-    for (const auto& [first_block, block_count] : active_checkpoint_ephemeral_block_ranges_)
-    {
-        if (block_count != 0 &&
-            block_index >= first_block &&
-            (block_index - first_block) < block_count)
-        {
-            return true;
-        }
-    }
-
+    if (count == 0 || first == 0 || first > std::numeric_limits<std::uint64_t>::max() - count) return true;
+    if (total_blocks_ != 0 && (first >= total_blocks_ || count > total_blocks_ - first)) return true;
+    const auto inside = [&](std::uint64_t block) { return block >= first && block - first < count; };
+    const auto next_to = [&](std::uint64_t base, std::uint64_t index) {
+        return base != 0 && base <= std::numeric_limits<std::uint64_t>::max() - index && inside(base + index); };
+    if (std::any_of(active_checkpoint_map_blocks_.begin(), active_checkpoint_map_blocks_.end(), inside)) return true;
+    for (const auto& [start, blocks] : active_checkpoint_ephemeral_block_ranges_)
+        if (blocks != 0 && (inside(start) || (first >= start && first - start < blocks))) return true;
     if (block_size_ != 0)
-    {
-        const auto matches_offset_block = [&](std::uint64_t offset) -> bool
-        {
-            if (offset == 0 || (offset % static_cast<std::uint64_t>(block_size_)) != 0)
-            {
-                return false;
-            }
-            return (offset / static_cast<std::uint64_t>(block_size_)) == block_index;
-        };
-
-        if (matches_offset_block(active_superblock_offset_) ||
-            matches_offset_block(alternate_superblock_offset_))
-        {
-            return true;
-        }
-    }
-
-    if (first_superblock_block_ != 0)
-    {
-        if (first_superblock_block_ <= (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(current_superblock_map_index_)) &&
-            block_index == (first_superblock_block_ + static_cast<std::uint64_t>(current_superblock_map_index_)))
-        {
-            return true;
-        }
-    }
-    if (first_meta_block_ != 0)
-    {
-        if (first_meta_block_ <= (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(current_meta_index_)) &&
-            block_index == (first_meta_block_ + static_cast<std::uint64_t>(current_meta_index_)))
-        {
-            return true;
-        }
-        if (first_meta_block_ <= (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(next_meta_index_)) &&
-            block_index == (first_meta_block_ + static_cast<std::uint64_t>(next_meta_index_)))
-        {
-            return true;
-        }
-    }
-
-    for (const auto& entry : superblock_object_block_map_)
-    {
-        if (entry.second == block_index)
-        {
-            return true;
-        }
-    }
-
-    if (auto container_omap_block = ResolveObjectBlockIndex(
-            checkpoint_anchor_block_ != 0
-                ? checkpoint_anchor_block_
-                : container_omap_object_id_);
-        container_omap_block.has_value() &&
-        container_omap_block.value() == block_index)
-    {
-        return true;
-    }
-    if (auto spaceman_block = ResolveObjectBlockIndex(spaceman_object_id_);
-        spaceman_block.has_value() && spaceman_block.value() == block_index)
-    {
-        return true;
-    }
-
+        for (const auto offset : {active_superblock_offset_, alternate_superblock_offset_})
+            if (offset != 0 && offset % block_size_ == 0 && inside(offset / block_size_)) return true;
+    if (next_to(first_superblock_block_, current_superblock_map_index_) ||
+        next_to(first_meta_block_, current_meta_index_) || next_to(first_meta_block_, next_meta_index_)) return true;
+    for (const auto& entry : superblock_object_block_map_) if (inside(entry.second)) return true;
+    for (const auto object : {checkpoint_anchor_block_ != 0 ? checkpoint_anchor_block_ : container_omap_object_id_, spaceman_object_id_})
+        if (const auto block = ResolveObjectBlockIndex(object); block && inside(*block)) return true;
     return false;
 }
 
-std::optional<std::uint64_t> MetadataStore::ResolveNativeCheckpointBandStartBlock() const
+void MetadataStore::TakeSpaceMap(const catalog::AppleSpacemanView& map)
 {
-    if (total_blocks_ <= kNativeCheckpointBandBlocks)
-    {
-        return std::nullopt;
-    }
-
-    return total_blocks_ - kNativeCheckpointBandBlocks;
-}
-
-bool MetadataStore::IsNativeCheckpointBandBlock(std::uint64_t block_index) const
-{
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value())
-    {
-        return false;
-    }
-
-    if (block_index >= band_start.value() && block_index < total_blocks_)
-    {
-        return true;
-    }
-
-    if (band_start.value() >= kNativeMetadataExtensionBlocks)
-    {
-        const auto metadata_extension_start = band_start.value() - kNativeMetadataExtensionBlocks;
-        if (metadata_extension_start >= kNativeMinimumMetadataExtensionStartBlock &&
-            block_index >= metadata_extension_start &&
-            block_index < band_start.value())
-        {
-            return true;
-        }
-    }
-
-    if (band_start.value() >= kNativeCheckpointExtensionBlocks)
-    {
-        const auto spaceman_extension_start = band_start.value() - kNativeCheckpointExtensionBlocks;
-        if (spaceman_extension_start >= kNativeMinimumSpacemanExtensionStartBlock &&
-            block_index >= spaceman_extension_start &&
-            block_index < spaceman_extension_start + kNativeSpacemanExtensionBlocks)
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool MetadataStore::AreNativeCheckpointBlocksWritable(const std::vector<std::uint64_t>& block_indices) const
-{
-    if (block_indices.empty() || block_size_ == 0)
-    {
-        return false;
-    }
-
-    const auto overlaps_linear = [](std::uint64_t physical_address, const std::vector<SpacemanAllocation>& extents)
-    {
-        for (const auto& extent : extents)
-        {
-            if (extent.bytes == 0 ||
-                extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-            {
-                continue;
-            }
-
-            const auto extent_end = extent.physical_address + extent.bytes;
-            if (physical_address >= extent.physical_address && physical_address < extent_end)
-            {
-                return true;
-            }
-        }
-        return false;
+    const std::uint64_t block_size = block_size_;
+    const auto add = [&](std::vector<SpacemanAllocation>& list, std::uint64_t address, std::uint64_t bytes) {
+        if (!list.empty() && list.back().physical_address + list.back().bytes == address) list.back().bytes += bytes;
+        else list.push_back({address, bytes});
     };
-
-    const auto scan_allocations = [&]()
-    {
-        checkpoint_slot_validation_fallback_scan_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto block_index : block_indices)
-        {
-            if (!IsNativeCheckpointBandBlock(block_index) ||
-                block_index > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-            {
-                return false;
-            }
-
-            const auto physical_address = block_index * static_cast<std::uint64_t>(block_size_);
-            if (overlaps_linear(physical_address, committed_spaceman_allocations_) ||
-                overlaps_linear(physical_address, pending_spaceman_allocations_))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    if (!IsCheckpointSlotAllocationIndexEnabled() ||
-        !SpacemanExtentsAreSortedNonOverlapping(committed_spaceman_allocations_) ||
-        pending_spaceman_allocation_index_.size() != pending_spaceman_allocations_.size())
-    {
-        return scan_allocations();
-    }
-
-    std::uint64_t previous_pending_end = 0;
-    bool have_previous_pending = false;
-    for (const auto& [physical_address, index] : pending_spaceman_allocation_index_)
-    {
-        if (index >= pending_spaceman_allocations_.size())
-        {
-            return scan_allocations();
-        }
-
-        const auto& allocation = pending_spaceman_allocations_[index];
-        if (allocation.physical_address != physical_address ||
-            allocation.physical_address == 0 ||
-            allocation.bytes == 0 ||
-            allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-        {
-            return scan_allocations();
-        }
-
-        const auto allocation_end = allocation.physical_address + allocation.bytes;
-        if (have_previous_pending && allocation.physical_address < previous_pending_end)
-        {
-            return scan_allocations();
-        }
-        previous_pending_end = allocation_end;
-        have_previous_pending = true;
-    }
-
-    const auto sorted_extents_contain = [](const std::vector<SpacemanAllocation>& extents, std::uint64_t physical_address)
-    {
-        auto extent_it = std::upper_bound(
-            extents.begin(),
-            extents.end(),
-            physical_address,
-            [](std::uint64_t address, const SpacemanAllocation& extent)
-            {
-                return address < extent.physical_address;
-            });
-        if (extent_it == extents.begin())
-        {
-            return false;
-        }
-
-        --extent_it;
-        return physical_address < (extent_it->physical_address + extent_it->bytes);
-    };
-    const auto pending_index_contains = [&](std::uint64_t physical_address)
-    {
-        auto allocation_it = pending_spaceman_allocation_index_.upper_bound(physical_address);
-        if (allocation_it == pending_spaceman_allocation_index_.begin())
-        {
-            return false;
-        }
-
-        --allocation_it;
-        const auto& allocation = pending_spaceman_allocations_[allocation_it->second];
-        return physical_address < (allocation.physical_address + allocation.bytes);
-    };
-
-    checkpoint_slot_validation_indexed_count_.fetch_add(1, std::memory_order_relaxed);
-    for (const auto block_index : block_indices)
-    {
-        if (!IsNativeCheckpointBandBlock(block_index) ||
-            block_index > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return false;
-        }
-
-        const auto physical_address = block_index * static_cast<std::uint64_t>(block_size_);
-        if (sorted_extents_contain(committed_spaceman_allocations_, physical_address) ||
-            pending_index_contains(physical_address))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-std::vector<std::uint64_t> MetadataStore::SelectWritableChunkedCheckpointBlocks(
-    const std::vector<std::uint64_t>& block_indices,
-    std::uint64_t target_xid,
-    std::size_t required_blocks) const
-{
-    chunked_checkpoint_selection_count_.fetch_add(1, std::memory_order_relaxed);
-    for (auto candidate_blocks : SelectChunkedCheckpointBlockWindows(block_indices, target_xid, required_blocks))
-    {
-        if (AreNativeCheckpointBlocksWritable(candidate_blocks))
-        {
-            return candidate_blocks;
-        }
-    }
-
-    return {};
-}
-
-std::optional<std::uint64_t> MetadataStore::FindCheckpointCompanionBlock(
-    std::uint64_t primary_block,
-    const std::vector<std::uint64_t>& disallowed_blocks) const
-{
-    if (primary_block == 0)
-    {
-        return std::nullopt;
-    }
-
-    const auto is_disallowed = [&](std::uint64_t candidate) -> bool
-    {
-        if (candidate == 0 || candidate == primary_block)
-        {
-            return true;
-        }
-        if (IsReservedMetadataBlock(candidate))
-        {
-            return true;
-        }
-        return std::find(disallowed_blocks.begin(), disallowed_blocks.end(), candidate) != disallowed_blocks.end();
-    };
-
-    for (std::uint64_t delta = 1; delta <= 64; ++delta)
-    {
-        if (primary_block > (std::numeric_limits<std::uint64_t>::max() - delta))
-        {
-            break;
-        }
-
-        const auto candidate = primary_block + delta;
-        if (is_disallowed(candidate))
-        {
-            continue;
-        }
-        return candidate;
-    }
-
-    return std::nullopt;
-}
-
-std::vector<std::uint64_t> MetadataStore::ResolveObjectMapCheckpointBlockIndices() const
-{
-    const auto cache_enabled = IsCheckpointBlockIndexCacheEnabled();
-    if (cache_enabled && object_map_checkpoint_block_indices_cache_total_blocks_ == total_blocks_)
-    {
-        checkpoint_block_index_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return object_map_checkpoint_block_indices_cache_;
-    }
-    const auto finish = [&](std::vector<std::uint64_t> built)
-    {
-        built = SelectVolumeCheckpointPartition(std::move(built));
-        if (cache_enabled)
-        {
-            object_map_checkpoint_block_indices_cache_ = built;
-            object_map_checkpoint_block_indices_cache_total_blocks_ = total_blocks_;
-            checkpoint_block_index_cache_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            checkpoint_block_index_cache_bypass_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return built;
-    };
-    std::vector<std::uint64_t> candidates;
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value() ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - kNativeObjectMapCheckpointOffset))
-    {
-        return finish(std::move(candidates));
-    }
-
-    const auto append_range = [&](std::uint64_t offset, std::uint64_t count)
-    {
-        if (count == 0 ||
-            band_start.value() > (std::numeric_limits<std::uint64_t>::max() - offset))
-        {
-            return;
-        }
-
-        const auto range_start = band_start.value() + offset;
-        for (std::uint64_t index = 0; index < count; ++index)
-        {
-            if (range_start > (std::numeric_limits<std::uint64_t>::max() - index))
-            {
-                break;
-            }
-
-            const auto candidate = range_start + index;
-            if (IsNativeCheckpointBandBlock(candidate))
-            {
-                candidates.push_back(candidate);
-            }
-        }
-    };
-
-    append_range(
-        kNativeObjectMapCheckpointOffset,
-        kNativeSpacemanCheckpointOffset - kNativeObjectMapCheckpointOffset);
-    append_range(
-        kNativeOverflowCheckpointOffset,
-        kNativeObjectMapOverflowBlocks);
-    return finish(std::move(candidates));
-}
-
-std::vector<std::uint64_t> MetadataStore::ResolveSpacemanCheckpointBlockIndices() const
-{
-    const auto cache_enabled = IsCheckpointBlockIndexCacheEnabled();
-    if (cache_enabled && spaceman_checkpoint_block_indices_cache_total_blocks_ == total_blocks_)
-    {
-        checkpoint_block_index_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return spaceman_checkpoint_block_indices_cache_;
-    }
-    const auto finish = [&](std::vector<std::uint64_t> built)
-    {
-        if (cache_enabled)
-        {
-            spaceman_checkpoint_block_indices_cache_ = built;
-            spaceman_checkpoint_block_indices_cache_total_blocks_ = total_blocks_;
-            checkpoint_block_index_cache_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            checkpoint_block_index_cache_bypass_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return built;
-    };
-    std::vector<std::uint64_t> candidates;
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value() ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - kNativeSpacemanCheckpointOffset))
-    {
-        return finish(std::move(candidates));
-    }
-
-    const auto primary = band_start.value() + kNativeSpacemanCheckpointOffset;
-    for (std::uint64_t index = 0; index < (kNativeInodeCheckpointOffset - kNativeSpacemanCheckpointOffset); ++index)
-    {
-        const auto candidate = primary + index;
-        if (IsNativeCheckpointBandBlock(candidate))
-        {
-            candidates.push_back(candidate);
-        }
-    }
-
-    if (band_start.value() >= kNativeCheckpointExtensionBlocks)
-    {
-        const auto extension_start = band_start.value() - kNativeCheckpointExtensionBlocks;
-        if (extension_start >= kNativeMinimumSpacemanExtensionStartBlock)
-        {
-            const auto range_start = extension_start + kNativeSpacemanExtensionOffset;
-            for (std::uint64_t index = 0; index < kNativeSpacemanExtensionBlocks; ++index)
-            {
-                if (range_start > (std::numeric_limits<std::uint64_t>::max() - index))
-                {
-                    break;
-                }
-
-                const auto candidate = range_start + index;
-                if (candidate >= band_start.value())
-                {
-                    break;
-                }
-
-                if (IsNativeCheckpointBandBlock(candidate))
-                {
-                    candidates.push_back(candidate);
-                }
-            }
-        }
-    }
-    return finish(std::move(candidates));
-}
-
-std::vector<std::uint64_t> MetadataStore::ResolveInodeCheckpointBlockIndices() const
-{
-    const auto cache_enabled = IsCheckpointBlockIndexCacheEnabled();
-    if (cache_enabled && inode_checkpoint_block_indices_cache_total_blocks_ == total_blocks_)
-    {
-        checkpoint_block_index_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return inode_checkpoint_block_indices_cache_;
-    }
-    const auto finish = [&](std::vector<std::uint64_t> built)
-    {
-        built = SelectVolumeCheckpointPartition(std::move(built));
-        if (cache_enabled)
-        {
-            inode_checkpoint_block_indices_cache_ = built;
-            inode_checkpoint_block_indices_cache_total_blocks_ = total_blocks_;
-            checkpoint_block_index_cache_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            checkpoint_block_index_cache_bypass_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return built;
-    };
-    std::vector<std::uint64_t> candidates;
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value() ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - kNativeInodeCheckpointOffset))
-    {
-        return finish(std::move(candidates));
-    }
-
-    const auto append_range = [&](std::uint64_t offset, std::uint64_t count)
-    {
-        if (count == 0 ||
-            band_start.value() > (std::numeric_limits<std::uint64_t>::max() - offset))
-        {
-            return;
-        }
-
-        const auto range_start = band_start.value() + offset;
-        for (std::uint64_t index = 0; index < count; ++index)
-        {
-            if (range_start > (std::numeric_limits<std::uint64_t>::max() - index))
-            {
-                break;
-            }
-
-            const auto candidate = range_start + index;
-            if (IsNativeCheckpointBandBlock(candidate))
-            {
-                candidates.push_back(candidate);
-            }
-        }
-    };
-
-    append_range(
-        kNativeInodeCheckpointOffset,
-        kNativeBtreeCheckpointOffset - kNativeInodeCheckpointOffset);
-    append_range(
-        kNativeInodeOverflowOffset,
-        kNativeCheckpointBandBlocks - kNativeInodeOverflowOffset);
-
-    if (band_start.value() >= kNativeMetadataExtensionBlocks)
-    {
-        const auto extension_start = band_start.value() - kNativeMetadataExtensionBlocks;
-        if (extension_start >= kNativeMinimumMetadataExtensionStartBlock)
-        {
-            const auto range_start = extension_start + kNativeInodeExtensionOffset;
-            for (std::uint64_t index = 0; index < kNativeInodeExtensionBlocks; ++index)
-            {
-                if (range_start > (std::numeric_limits<std::uint64_t>::max() - index))
-                {
-                    break;
-                }
-
-                const auto candidate = range_start + index;
-                if (candidate >= band_start.value())
-                {
-                    break;
-                }
-
-                if (IsNativeCheckpointBandBlock(candidate))
-                {
-                    candidates.push_back(candidate);
-                }
-            }
-        }
-    }
-
-    return finish(std::move(candidates));
-}
-
-std::vector<std::uint64_t> ResolveLegacyContiguousCheckpointBlocks(
-    std::optional<std::uint64_t> band_start,
-    std::uint64_t offset,
-    std::uint64_t count,
-    const std::function<bool(std::uint64_t)>& is_allowed)
-{
-    std::vector<std::uint64_t> candidates;
-    if (!band_start.has_value() ||
-        count == 0 ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - offset))
-    {
-        return candidates;
-    }
-
-    const auto range_start = band_start.value() + offset;
-    for (std::uint64_t index = 0; index < count; ++index)
-    {
-        if (range_start > (std::numeric_limits<std::uint64_t>::max() - index))
-        {
-            break;
-        }
-
-        const auto candidate = range_start + index;
-        if (is_allowed(candidate))
-        {
-            candidates.push_back(candidate);
-        }
-    }
-
-    return candidates;
-}
-
-std::vector<std::uint64_t> MetadataStore::ResolveBtreeCheckpointBlockIndices() const
-{
-    const auto cache_enabled = IsCheckpointBlockIndexCacheEnabled();
-    if (cache_enabled && btree_checkpoint_block_indices_cache_total_blocks_ == total_blocks_)
-    {
-        checkpoint_block_index_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return btree_checkpoint_block_indices_cache_;
-    }
-    const auto finish = [&](std::vector<std::uint64_t> built)
-    {
-        built = SelectVolumeCheckpointPartition(std::move(built));
-        if (cache_enabled)
-        {
-            btree_checkpoint_block_indices_cache_ = built;
-            btree_checkpoint_block_indices_cache_total_blocks_ = total_blocks_;
-            checkpoint_block_index_cache_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            checkpoint_block_index_cache_bypass_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return built;
-    };
-    std::vector<std::uint64_t> candidates;
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value() ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - kNativeBtreeCheckpointOffset))
-    {
-        return finish(std::move(candidates));
-    }
-
-    const auto primary = band_start.value() + kNativeBtreeCheckpointOffset;
-    for (std::uint64_t index = 0; index < (kNativeReplayCheckpointOffset - kNativeBtreeCheckpointOffset); ++index)
-    {
-        const auto candidate = primary + index;
-        if (IsNativeCheckpointBandBlock(candidate))
-        {
-            candidates.push_back(candidate);
-        }
-    }
-
-    if (band_start.value() >= kNativeMetadataExtensionBlocks)
-    {
-        const auto extension_start = band_start.value() - kNativeMetadataExtensionBlocks;
-        if (extension_start >= kNativeMinimumMetadataExtensionStartBlock)
-        {
-            for (std::uint64_t index = 0; index < kNativeBtreeExtensionBlocks; ++index)
-            {
-                if (extension_start > (std::numeric_limits<std::uint64_t>::max() - index))
-                {
-                    break;
-                }
-
-                const auto candidate = extension_start + kNativeBtreeExtensionOffset + index;
-                if (candidate >= band_start.value())
-                {
-                    break;
-                }
-
-                if (IsNativeCheckpointBandBlock(candidate))
-                {
-                    candidates.push_back(candidate);
-                }
-            }
-        }
-    }
-
-    return finish(std::move(candidates));
-}
-
-std::vector<std::uint64_t> MetadataStore::SelectVolumeCheckpointPartition(
-    std::vector<std::uint64_t> block_indices) const
-{
-    if (!context_.shared_container_session ||
-        context_.container_volume_slot_count <= 1)
-    {
-        return block_indices;
-    }
-    if (context_.container_volume_slot_index >=
-            context_.container_volume_slot_count ||
-        block_indices.size() < context_.container_volume_slot_count)
-    {
-        return {};
-    }
-
-    const auto count = context_.container_volume_slot_count;
-    const auto index = context_.container_volume_slot_index;
-    const auto base = block_indices.size() / count;
-    const auto remainder = block_indices.size() % count;
-    const auto begin = index * base + std::min(index, remainder);
-    const auto length = base + (index < remainder ? 1u : 0u);
-    if (length == 0 || begin > block_indices.size() - length)
-    {
-        return {};
-    }
-    return std::vector<std::uint64_t>(
-        block_indices.begin() + static_cast<std::ptrdiff_t>(begin),
-        block_indices.begin() + static_cast<std::ptrdiff_t>(begin + length));
-}
-
-std::vector<std::uint64_t> MetadataStore::ResolveReplayCheckpointBlockIndices() const
-{
-    const auto cache_enabled = IsCheckpointBlockIndexCacheEnabled();
-    if (cache_enabled && replay_checkpoint_block_indices_cache_total_blocks_ == total_blocks_)
-    {
-        checkpoint_block_index_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return replay_checkpoint_block_indices_cache_;
-    }
-    const auto finish = [&](std::vector<std::uint64_t> built)
-    {
-        if (cache_enabled)
-        {
-            replay_checkpoint_block_indices_cache_ = built;
-            replay_checkpoint_block_indices_cache_total_blocks_ = total_blocks_;
-            checkpoint_block_index_cache_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            checkpoint_block_index_cache_bypass_build_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return built;
-    };
-    std::vector<std::uint64_t> candidates;
-    const auto band_start = ResolveNativeCheckpointBandStartBlock();
-    if (!band_start.has_value() ||
-        band_start.value() > (std::numeric_limits<std::uint64_t>::max() - kNativeReplayCheckpointOffset))
-    {
-        return finish(std::move(candidates));
-    }
-
-    const auto primary = band_start.value() + kNativeReplayCheckpointOffset;
-    for (std::uint64_t index = 0; index < 2; ++index)
-    {
-        const auto candidate = primary + index;
-        if (IsNativeCheckpointBandBlock(candidate))
-        {
-            candidates.push_back(candidate);
-        }
-    }
-
-    return finish(std::move(candidates));
-}
-
-bool MetadataStore::LoadObjectMapCheckpointBlock(std::uint64_t block_index, const std::vector<std::byte>& block)
-{
-    (void)block_index;
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'O', 'M', 'A', 'P', '3', '\0'
-    };
-    if (block.size() < kCheckpointHeaderBytes)
-    {
-        return false;
-    }
-    auto payload_block = block;
-    const auto persisted_xid_hint = ReadLe64(block, 12);
-    const auto persisted_payload_bytes = ReadLe32(block, 24);
-    if (persisted_payload_bytes > (payload_block.size() - kCheckpointHeaderBytes))
-    {
-        const auto checkpoint_blocks = ResolveObjectMapCheckpointBlockIndices();
-        payload_block = ReadChunkedCheckpointBytes(
-            checkpoint_blocks,
-            persisted_xid_hint,
-            kMagic,
-            persisted_payload_bytes);
-        if (payload_block.empty())
-        {
-            auto legacy_blocks = ResolveLegacyContiguousCheckpointBlocks(
-                ResolveNativeCheckpointBandStartBlock(),
-                kNativeObjectMapCheckpointOffset,
-                kNativeSpacemanCheckpointOffset - kNativeObjectMapCheckpointOffset,
-                [this](std::uint64_t candidate)
-                {
-                    return IsNativeCheckpointBandBlock(candidate);
-                });
-            payload_block = ReadChunkedCheckpointBytes(
-                legacy_blocks,
-                persisted_xid_hint,
-                kMagic,
-                persisted_payload_bytes);
-            if (payload_block.empty())
-            {
-                return false;
-            }
-        }
-    }
-
-    ApfsObjectMapStore object_map_store;
-    std::vector<ApfsObjectMapEntry> parsed_entries;
-    std::uint64_t persisted_xid = 0;
-    if (!object_map_store.TryParseCheckpointV3(payload_block, parsed_entries, persisted_xid))
-    {
-        return false;
-    }
-    if (!CanLoadNativeCheckpointXid(persisted_xid))
-    {
-        return false;
-    }
-
-    committed_object_map_.clear();
-    InvalidateCommittedObjectMapOrderCache();
-    committed_object_map_.reserve(parsed_entries.size());
-    for (const auto& entry : parsed_entries)
-    {
-        ObjectMapUpdate update
-        {
-            entry.object_id,
-            entry.physical_address,
-            entry.logical_size,
-            entry.xid
-        };
-        if (HasPhysicalObjectMapping(update))
-        {
-            committed_object_map_.emplace(entry.object_id, update);
-        }
-    }
-
-    if (persisted_xid > 0)
-    {
-        last_committed_xid_ = std::max(last_committed_xid_.value_or(0), persisted_xid);
-    }
-    InvalidateCommittedObjectMapOrderCache();
-    return true;
-}
-
-bool MetadataStore::LoadSpacemanCheckpointBlock(std::uint64_t block_index, const std::vector<std::byte>& block)
-{
-    (void)block_index;
-    working_free_extents_sanitized_ = false;
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'P', 'M', '3', '\0', '\0'
-    };
-    if (block.size() < kCheckpointHeaderBytes)
-    {
-        return false;
-    }
-
-    auto payload_block = block;
-    const auto persisted_xid_hint = ReadLe64(block, 12);
-    const auto allocation_count = ReadLe32(block, 20);
-    const auto free_extent_count = ReadLe32(block, 24);
-    const auto total_records = static_cast<std::uint64_t>(allocation_count) + static_cast<std::uint64_t>(free_extent_count);
-    if (total_records > (std::numeric_limits<std::uint32_t>::max() / 16u))
-    {
-        return false;
-    }
-    const auto persisted_payload_bytes = static_cast<std::uint32_t>(total_records * 16u);
-    if (persisted_payload_bytes > (payload_block.size() - kCheckpointHeaderBytes))
-    {
-        const auto checkpoint_blocks = ResolveSpacemanCheckpointBlockIndices();
-        payload_block = ReadChunkedCheckpointBytes(
-            checkpoint_blocks,
-            persisted_xid_hint,
-            kMagic,
-            persisted_payload_bytes);
-        if (payload_block.empty())
-        {
-            return false;
-        }
-    }
-
-    ApfsSpacemanStore spaceman_store;
-    std::vector<ApfsExtent> parsed_allocations;
-    std::vector<ApfsExtent> parsed_free_extents;
-    std::uint64_t persisted_xid = 0;
-    if (!spaceman_store.TryParseCheckpointV3(
-            payload_block,
-            parsed_allocations,
-            parsed_free_extents,
-            persisted_xid))
-    {
-        return false;
-    }
-    if (!CanLoadNativeCheckpointXid(persisted_xid))
-    {
-        return false;
-    }
-
     committed_spaceman_allocations_.clear();
-    committed_spaceman_allocations_.reserve(parsed_allocations.size());
-    for (const auto& extent : parsed_allocations)
-    {
-        const auto aligned_bytes = AlignExtentBytes(extent.bytes);
-        if (aligned_bytes == 0 || aligned_bytes != extent.bytes)
-        {
-            return false;
-        }
-        committed_spaceman_allocations_.push_back(
-            SpacemanAllocation
-            {
-                extent.physical_address,
-                aligned_bytes
-            });
-    }
-
     committed_spaceman_free_extents_.clear();
-    committed_spaceman_free_extents_.reserve(parsed_free_extents.size());
-    for (const auto& extent : parsed_free_extents)
+    const auto chunks = std::count_if(map.chunks.begin(), map.chunks.end(), [](const auto& chunk) { return chunk.device_index == 0; });
+    chunk_runs_.resize(static_cast<std::size_t>(chunks));
+    std::size_t index = 0;
+    for (const auto& chunk : map.chunks)
     {
-        const auto aligned_bytes = AlignExtentBytes(extent.bytes);
-        if (aligned_bytes == 0 || aligned_bytes != extent.bytes)
+        if (chunk.device_index != 0) continue;
+        auto& runs = chunk_runs_[index++];
+        if (!runs.bits.SameObject(chunk.allocation_bitmap) || runs.start != chunk.start_block || runs.count != chunk.block_count)
         {
-            return false;
-        }
-        committed_spaceman_free_extents_.push_back(
-            SpacemanAllocation
+            runs = {chunk.allocation_bitmap, chunk.start_block, chunk.block_count, {}, {}};
+            const auto& bits = chunk.allocation_bitmap.Get();
+            for (std::uint64_t at = 0; at < chunk.block_count;)
             {
-                extent.physical_address,
-                aligned_bytes
-            });
-    }
-
-    if (!NormalizeSpacemanExtents(committed_spaceman_allocations_) ||
-        !NormalizeSpacemanExtents(committed_spaceman_free_extents_))
-    {
-        return false;
-    }
-
-    for (const auto& allocation : committed_spaceman_allocations_)
-    {
-        const auto allocation_end = allocation.physical_address + allocation.bytes;
-        if (allocation_end > next_ephemeral_extent_)
-        {
-            next_ephemeral_extent_ = allocation_end;
+                // A run ends where the next bit differs; whole words go at once.
+                const bool used = !bits.empty() && (std::to_integer<unsigned>(bits[at / 8]) >> (at % 8) & 1);
+                auto end = bits.empty() ? chunk.block_count : at + 1;
+                while (end < chunk.block_count)
+                {
+                    std::uint64_t word;
+                    if (end % 64 == 0 && chunk.block_count - end >= 64)
+                    {
+                        std::memcpy(&word, bits.data() + end / 8, sizeof(word));
+                        const auto same = std::countr_zero(used ? ~word : word);
+                        end += same;
+                        if (same != 64) break;
+                    }
+                    else if ((std::to_integer<unsigned>(bits[end / 8]) >> (end % 8) & 1) == unsigned{used}) ++end;
+                    else break;
+                }
+                // Block zero belongs to the container; no list names it.
+                const auto first = (std::max<std::uint64_t>)(chunk.start_block + at, 1);
+                const auto last = chunk.start_block + end;
+                if (last > first) (used ? runs.used : runs.free).push_back({first * block_size, (last - first) * block_size});
+                at = end;
+            }
         }
+        for (const auto& run : runs.used) add(committed_spaceman_allocations_, run.physical_address, run.bytes);
+        for (const auto& run : runs.free) add(committed_spaceman_free_extents_, run.physical_address, run.bytes);
     }
     working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-    working_read_extents_ = committed_read_extents_;
-    pending_read_extent_updates_.clear();
-    prepared_payload_ranges_.clear();
-    pending_written_ranges_.clear();
-    pending_payload_dirty_bytes_ = 0;
     working_next_ephemeral_extent_ = next_ephemeral_extent_;
-
-    if (persisted_xid > 0)
-    {
-        last_committed_xid_ = std::max(last_committed_xid_.value_or(0), persisted_xid);
-    }
-
-    return true;
-}
-
-bool MetadataStore::LoadSpacemanChunkInfoState(std::uint64_t spaceman_block_index, const std::vector<std::byte>& block,
-    const catalog::RandomAccessSource* proof_source)
-{
-    (void)spaceman_block_index;
-    working_free_extents_sanitized_ = false;
-    if (!container_loaded_ || block_size_ == 0 || total_blocks_ == 0 || block.size() < 0x60)
-    {
-        return false;
-    }
-    const auto read_block = [&](std::uint64_t index, std::vector<std::byte>& bytes) {
-        if (!proof_source) return ReadBlockByIndexDirect(index, bytes);
-        return index < total_blocks_ && index <= UINT64_MAX / block_size_ &&
-            proof_source->Read(index * block_size_, block_size_, bytes) && bytes.size() == block_size_;
-    };
-
-    constexpr std::size_t kObjectTypeOffset = 0x18;
-    constexpr std::size_t kBlockSizeOffset = 0x20;
-    constexpr std::size_t kBlocksPerChunkOffset = 0x24;
-    constexpr std::size_t kChunksPerCibOffset = 0x28;
-    constexpr std::size_t kCibsPerCabOffset = 0x2C;
-    constexpr std::size_t kMainDeviceOffset = 0x30;
-    constexpr std::size_t kDeviceBlockCountOffset = 0x00;
-    constexpr std::size_t kDeviceChunkCountOffset = 0x08;
-    constexpr std::size_t kDeviceCibCountOffset = 0x10;
-    constexpr std::size_t kDeviceCabCountOffset = 0x14;
-    constexpr std::size_t kDeviceFreeCountOffset = 0x18;
-    constexpr std::size_t kDeviceAddrOffsetOffset = 0x20;
-    constexpr std::size_t kCibHeaderBytes = 0x28;
-    constexpr std::size_t kCabHeaderBytes = 0x28;
-    constexpr std::size_t kChunkInfoBytes = 0x20;
-    constexpr std::size_t kChunkInfoXidOffset = 0x00;
-    constexpr std::size_t kChunkInfoAddressOffset = 0x08;
-    constexpr std::size_t kChunkInfoBlockCountOffset = 0x10;
-    constexpr std::size_t kChunkInfoFreeCountOffset = 0x14;
-    constexpr std::size_t kChunkInfoBitmapAddressOffset = 0x18;
-    constexpr std::uint32_t kObjectTypeMask = 0x0000FFFF;
-    constexpr std::uint32_t kObjectTypeSpaceman = 0x00000005;
-    constexpr std::uint32_t kObjectTypeChunkInfoAddress = 0x00000006;
-    constexpr std::uint32_t kObjectTypeChunkInfo = 0x00000007;
-
-    if ((ReadLe32(block, kObjectTypeOffset) & kObjectTypeMask) != kObjectTypeSpaceman)
-    {
-        if (IsReadTraceEnabled())
-        {
-            std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                       << L" reason=SpacemanHeader"
-                       << L" type=" << (ReadLe32(block, kObjectTypeOffset) & kObjectTypeMask)
-                       << std::endl;
-        }
-        return false;
-    }
-
-    const auto sm_block_size = ReadLe32(block, kBlockSizeOffset);
-    const auto blocks_per_chunk = ReadLe32(block, kBlocksPerChunkOffset);
-    const auto chunks_per_cib = ReadLe32(block, kChunksPerCibOffset);
-    const auto cibs_per_cab = ReadLe32(block, kCibsPerCabOffset);
-    const auto device_block_count = ReadLe64(block, kMainDeviceOffset + kDeviceBlockCountOffset);
-    const auto device_chunk_count = ReadLe64(block, kMainDeviceOffset + kDeviceChunkCountOffset);
-    const auto device_cib_count = ReadLe32(block, kMainDeviceOffset + kDeviceCibCountOffset);
-    const auto device_cab_count = ReadLe32(block, kMainDeviceOffset + kDeviceCabCountOffset);
-    const auto device_free_count = ReadLe64(block, kMainDeviceOffset + kDeviceFreeCountOffset);
-    const auto device_addr_offset = ReadLe32(block, kMainDeviceOffset + kDeviceAddrOffsetOffset);
-
-    if (sm_block_size != block_size_ ||
-        blocks_per_chunk == 0 ||
-        chunks_per_cib == 0 ||
-        cibs_per_cab == 0 ||
-        device_chunk_count == 0 ||
-        device_cib_count == 0 ||
-        device_cib_count > 4096 ||
-        device_cab_count > 4096 ||
-        device_chunk_count > static_cast<std::uint64_t>(device_cib_count) * static_cast<std::uint64_t>(chunks_per_cib) ||
-        device_block_count == 0 ||
-        device_block_count > total_blocks_ ||
-        device_free_count > device_block_count)
-    {
-        if (IsReadTraceEnabled())
-        {
-            std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                       << L" reason=DeviceSummary"
-                       << L" smBlockSize=" << sm_block_size
-                       << L" blocksPerChunk=" << blocks_per_chunk
-                       << L" chunksPerCib=" << chunks_per_cib
-                       << L" cibsPerCab=" << cibs_per_cab
-                       << L" blockCount=" << device_block_count
-                       << L" chunkCount=" << device_chunk_count
-                       << L" cibCount=" << device_cib_count
-                       << L" cabCount=" << device_cab_count
-                       << L" freeCount=" << device_free_count
-                       << L" addrOffset=" << device_addr_offset
-                       << std::endl;
-        }
-        return false;
-    }
-    if (blocks_per_chunk > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-    {
-        return false;
-    }
-    if (static_cast<std::uint64_t>(blocks_per_chunk) > (std::numeric_limits<std::size_t>::max() * 8ull))
-    {
-        return false;
-    }
-
-    std::vector<SpacemanAllocation> parsed_allocations;
-    std::vector<SpacemanAllocation> parsed_free_extents;
-    parsed_allocations.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(device_chunk_count, 4096)));
-    parsed_free_extents.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(device_chunk_count, 4096)));
-
-    const auto push_extent = [](std::vector<SpacemanAllocation>& extents, std::uint64_t physical_address, std::uint64_t bytes) -> bool
-    {
-        if (bytes == 0)
-        {
-            return true;
-        }
-        if (physical_address > (std::numeric_limits<std::uint64_t>::max() - bytes))
-        {
-            return false;
-        }
-        if (!extents.empty())
-        {
-            auto& previous = extents.back();
-            if (previous.physical_address <= (std::numeric_limits<std::uint64_t>::max() - previous.bytes) &&
-                previous.physical_address + previous.bytes == physical_address)
-            {
-                if (previous.bytes > (std::numeric_limits<std::uint64_t>::max() - bytes))
-                {
-                    return false;
-                }
-                previous.bytes += bytes;
-                return true;
-            }
-        }
-        extents.push_back(SpacemanAllocation{ physical_address, bytes });
-        return true;
-    };
-
-    const auto record_run = [&](std::uint64_t chunk_start_block, std::uint64_t start_in_chunk, std::uint64_t block_count, bool allocated) -> bool
-    {
-        if (block_count == 0)
-        {
-            return true;
-        }
-        if (start_in_chunk > static_cast<std::uint64_t>(blocks_per_chunk) ||
-            block_count > (static_cast<std::uint64_t>(blocks_per_chunk) - start_in_chunk) ||
-            chunk_start_block > (std::numeric_limits<std::uint64_t>::max() - start_in_chunk))
-        {
-            return false;
-        }
-        const auto start_block = chunk_start_block + start_in_chunk;
-        if (start_block > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)) ||
-            block_count > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return false;
-        }
-        const auto physical_address = start_block * static_cast<std::uint64_t>(block_size_);
-        const auto bytes = block_count * static_cast<std::uint64_t>(block_size_);
-        if (physical_address == 0 && bytes > 0)
-        {
-            if (bytes == static_cast<std::uint64_t>(block_size_))
-            {
-                return true;
-            }
-            return push_extent(
-                allocated ? parsed_allocations : parsed_free_extents,
-                static_cast<std::uint64_t>(block_size_),
-                bytes - static_cast<std::uint64_t>(block_size_));
-        }
-        return push_extent(allocated ? parsed_allocations : parsed_free_extents, physical_address, bytes);
-    };
-
-    std::uint64_t parsed_chunk_count = 0;
-    std::uint64_t parsed_free_blocks = 0;
-    std::vector<std::uint64_t> cib_block_indices;
-    cib_block_indices.reserve(device_cib_count);
-
-    const auto read_address_from_spaceman = [&](std::uint32_t index, std::uint64_t& out_block_index) -> bool
-    {
-        const auto address_offset = static_cast<std::size_t>(device_addr_offset) +
-            static_cast<std::size_t>(index) * sizeof(std::uint64_t);
-        if (address_offset > block.size() || sizeof(std::uint64_t) > (block.size() - address_offset))
-        {
-            return false;
-        }
-
-        out_block_index = ReadLe64(block, address_offset);
-        return out_block_index != 0 && out_block_index < total_blocks_;
-    };
-
-    if (device_cab_count == 0)
-    {
-        for (std::uint32_t cib_index = 0; cib_index < device_cib_count; ++cib_index)
-        {
-            std::uint64_t cib_block_index = 0;
-            if (!read_address_from_spaceman(cib_index, cib_block_index))
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=CibBlockAddress"
-                               << L" cibIndex=" << cib_index
-                               << L" cibBlock=" << cib_block_index
-                               << std::endl;
-                }
-                return false;
-            }
-            cib_block_indices.push_back(cib_block_index);
-        }
-    }
-    else
-    {
-        for (std::uint32_t cab_index = 0; cab_index < device_cab_count; ++cab_index)
-        {
-            std::uint64_t cab_block_index = 0;
-            if (!read_address_from_spaceman(cab_index, cab_block_index))
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=CabBlockAddress"
-                               << L" cabIndex=" << cab_index
-                               << L" cabBlock=" << cab_block_index
-                               << std::endl;
-                }
-                return false;
-            }
-
-            std::vector<std::byte> cab_block;
-            if (!read_block(cab_block_index, cab_block) ||
-                cab_block.size() < kCabHeaderBytes)
-            {
-                return false;
-            }
-
-            const auto cab_type = ReadLe32(cab_block, 0x18) & kObjectTypeMask;
-            const auto stored_cab_index = ReadLe32(cab_block, 0x20);
-            const auto cab_cib_count = ReadLe32(cab_block, 0x24);
-            if (cab_type != kObjectTypeChunkInfoAddress ||
-                stored_cab_index != cab_index ||
-                cab_cib_count == 0 ||
-                cab_cib_count > cibs_per_cab ||
-                kCabHeaderBytes + (static_cast<std::size_t>(cab_cib_count) * sizeof(std::uint64_t)) > cab_block.size())
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=CabHeader"
-                               << L" cabIndex=" << cab_index
-                               << L" cabType=" << cab_type
-                               << L" storedIndex=" << stored_cab_index
-                               << L" cibCount=" << cab_cib_count
-                               << std::endl;
-                }
-                return false;
-            }
-
-            for (std::uint32_t index = 0; index < cab_cib_count; ++index)
-            {
-                const auto entry_offset = kCabHeaderBytes + static_cast<std::size_t>(index) * sizeof(std::uint64_t);
-                const auto cib_block_index = ReadLe64(cab_block, entry_offset);
-                if (cib_block_index == 0 || cib_block_index >= total_blocks_)
-                {
-                    if (IsReadTraceEnabled())
-                    {
-                        std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                                   << L" reason=CabCibBlockAddress"
-                                   << L" cabIndex=" << cab_index
-                                   << L" cibIndex=" << index
-                                   << L" cibBlock=" << cib_block_index
-                                   << std::endl;
-                    }
-                    return false;
-                }
-                cib_block_indices.push_back(cib_block_index);
-            }
-        }
-
-        if (cib_block_indices.size() != device_cib_count)
-        {
-            if (IsReadTraceEnabled())
-            {
-                std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                           << L" reason=CabCibCount"
-                           << L" parsedCibs=" << cib_block_indices.size()
-                           << L" expectedCibs=" << device_cib_count
-                           << std::endl;
-            }
-            return false;
-        }
-    }
-
-    for (std::uint32_t cib_index = 0; cib_index < device_cib_count; ++cib_index)
-    {
-        const auto cib_block_index = cib_block_indices[static_cast<std::size_t>(cib_index)];
-        std::vector<std::byte> cib_block;
-        if (!read_block(cib_block_index, cib_block) ||
-            cib_block.size() < kCibHeaderBytes)
-        {
-            return false;
-        }
-
-        const auto cib_type = ReadLe32(cib_block, 0x18) & kObjectTypeMask;
-        const auto stored_cib_index = ReadLe32(cib_block, 0x20);
-        const auto chunk_info_count = ReadLe32(cib_block, 0x24);
-        if (cib_type != kObjectTypeChunkInfo ||
-            stored_cib_index != cib_index ||
-            chunk_info_count == 0 ||
-            chunk_info_count > chunks_per_cib ||
-            kCibHeaderBytes + (static_cast<std::size_t>(chunk_info_count) * kChunkInfoBytes) > cib_block.size())
-        {
-            if (IsReadTraceEnabled())
-            {
-                std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                           << L" reason=CibHeader"
-                           << L" cibIndex=" << cib_index
-                           << L" cibType=" << cib_type
-                           << L" storedIndex=" << stored_cib_index
-                           << L" chunkCount=" << chunk_info_count
-                           << std::endl;
-            }
-            return false;
-        }
-
-        for (std::uint32_t chunk_info_index = 0; chunk_info_index < chunk_info_count; ++chunk_info_index)
-        {
-            const auto entry_offset = kCibHeaderBytes + static_cast<std::size_t>(chunk_info_index) * kChunkInfoBytes;
-            const auto ci_xid = ReadLe64(cib_block, entry_offset + kChunkInfoXidOffset);
-            const auto ci_addr = ReadLe64(cib_block, entry_offset + kChunkInfoAddressOffset);
-            const auto ci_block_count = ReadLe32(cib_block, entry_offset + kChunkInfoBlockCountOffset);
-            const auto ci_free_count = ReadLe32(cib_block, entry_offset + kChunkInfoFreeCountOffset);
-            const auto ci_bitmap_addr = ReadLe64(cib_block, entry_offset + kChunkInfoBitmapAddressOffset);
-
-            if (ci_xid == 0 ||
-                ci_block_count == 0 ||
-                ci_block_count > blocks_per_chunk ||
-                ci_free_count > ci_block_count ||
-                ci_addr >= total_blocks_ ||
-                ci_block_count > (total_blocks_ - ci_addr))
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=ChunkInfo"
-                               << L" cibIndex=" << cib_index
-                               << L" chunkIndex=" << chunk_info_index
-                               << L" xid=" << ci_xid
-                               << L" addr=" << ci_addr
-                               << L" blocks=" << ci_block_count
-                               << L" free=" << ci_free_count
-                               << L" bitmap=" << ci_bitmap_addr
-                               << std::endl;
-                }
-                return false;
-            }
-
-            ++parsed_chunk_count;
-            parsed_free_blocks += ci_free_count;
-
-            if (ci_free_count == ci_block_count)
-            {
-                if (!record_run(ci_addr, 0, ci_block_count, false))
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            if (ci_free_count == 0 && ci_bitmap_addr == 0)
-            {
-                if (!record_run(ci_addr, 0, ci_block_count, true))
-                {
-                    return false;
-                }
-                continue;
-            }
-
-            if (ci_bitmap_addr == 0 || ci_bitmap_addr >= total_blocks_)
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=BitmapAddress"
-                               << L" cibIndex=" << cib_index
-                               << L" chunkIndex=" << chunk_info_index
-                               << L" bitmap=" << ci_bitmap_addr
-                               << std::endl;
-                }
-                return false;
-            }
-
-            std::vector<std::byte> bitmap;
-            if (!read_block(ci_bitmap_addr, bitmap))
-            {
-                return false;
-            }
-            const auto bytes_needed = static_cast<std::size_t>((static_cast<std::uint64_t>(ci_block_count) + 7ull) / 8ull);
-            if (bytes_needed == 0 || bytes_needed > bitmap.size())
-            {
-                return false;
-            }
-
-            bool current_allocated = (std::to_integer<unsigned char>(bitmap[0]) & 0x1u) != 0;
-            std::uint64_t run_start = 0;
-            std::uint64_t counted_free = 0;
-            const auto free_count_from_bitmap = [&]() -> std::uint64_t
-            {
-                std::uint64_t value = 0;
-                for (std::uint32_t bit_index = 0; bit_index < ci_block_count; ++bit_index)
-                {
-                    const auto byte_value = std::to_integer<unsigned char>(bitmap[static_cast<std::size_t>(bit_index / 8u)]);
-                    const bool allocated = ((byte_value >> (bit_index % 8u)) & 0x1u) != 0;
-                    if (!allocated)
-                    {
-                        ++value;
-                    }
-                }
-                return value;
-            }();
-            const auto suppressed_free_bits = free_count_from_bitmap > ci_free_count
-                ? free_count_from_bitmap - static_cast<std::uint64_t>(ci_free_count)
-                : 0;
-            std::uint64_t suppressed_so_far = 0;
-            if (free_count_from_bitmap < ci_free_count)
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=BitmapFreeCount"
-                               << L" cibIndex=" << cib_index
-                               << L" chunkIndex=" << chunk_info_index
-                               << L" countedFree=" << free_count_from_bitmap
-                               << L" expectedFree=" << ci_free_count
-                               << std::endl;
-                }
-                return false;
-            }
-
-            for (std::uint32_t bit_index = 0; bit_index < ci_block_count; ++bit_index)
-            {
-                const auto byte_value = std::to_integer<unsigned char>(bitmap[static_cast<std::size_t>(bit_index / 8u)]);
-                bool allocated = ((byte_value >> (bit_index % 8u)) & 0x1u) != 0;
-                if (!allocated && suppressed_so_far < suppressed_free_bits)
-                {
-                    allocated = true;
-                    ++suppressed_so_far;
-                }
-                if (!allocated)
-                {
-                    ++counted_free;
-                }
-                if (allocated == current_allocated)
-                {
-                    continue;
-                }
-                if (!record_run(ci_addr, run_start, static_cast<std::uint64_t>(bit_index) - run_start, current_allocated))
-                {
-                    return false;
-                }
-                current_allocated = allocated;
-                run_start = bit_index;
-            }
-            if (!record_run(ci_addr, run_start, static_cast<std::uint64_t>(ci_block_count) - run_start, current_allocated))
-            {
-                return false;
-            }
-            if (counted_free != ci_free_count)
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                               << L" reason=BitmapFreeCount"
-                               << L" cibIndex=" << cib_index
-                               << L" chunkIndex=" << chunk_info_index
-                               << L" countedFree=" << counted_free
-                               << L" expectedFree=" << ci_free_count
-                               << std::endl;
-                }
-                return false;
-            }
-        }
-    }
-
-    if (parsed_chunk_count != device_chunk_count ||
-        parsed_free_blocks != device_free_count)
-    {
-        if (IsReadTraceEnabled())
-        {
-            std::wcerr << L"[MetadataStore] Spaceman chunk-info parse failed"
-                       << L" reason=SummaryMismatch"
-                       << L" parsedChunks=" << parsed_chunk_count
-                       << L" expectedChunks=" << device_chunk_count
-                       << L" parsedFree=" << parsed_free_blocks
-                       << L" expectedFree=" << device_free_count
-                       << std::endl;
-        }
-        return false;
-    }
-
-    committed_spaceman_allocations_ = std::move(parsed_allocations);
-    committed_spaceman_free_extents_ = std::move(parsed_free_extents);
-    working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-    working_next_ephemeral_extent_ = next_ephemeral_extent_;
-    if (IsReadTraceEnabled())
-    {
-        std::wcerr << L"[MetadataStore] Spaceman chunk-info parse loaded"
-                   << L" chunks=" << parsed_chunk_count
-                   << L" freeBlocks=" << parsed_free_blocks
-                   << L" allocations=" << committed_spaceman_allocations_.size()
-                   << L" freeExtents=" << committed_spaceman_free_extents_.size()
-                   << std::endl;
-    }
-    return true;
-}
-
-bool MetadataStore::RefreshNativeReadExtentProjection()
-{
-    if (immutable_snapshot_view_) return false;
-    if (!IsLikelyRawDevicePath(context_.device_path) &&
-        !authoritative_apple_checkpoint_view_.has_value())
-    {
-        return true;
-    }
-
-    // LoadPersistentState can be entered repeatedly while reconciling
-    // callbacks, but a repeat at the same durable XID cannot change native
-    // extents under the single-owner admission contract. Avoid a full
-    // catalog/tree scan in that case.
-    if (IsLikelyRawDevicePath(context_.device_path) &&
-        native_read_extent_projection_checkpoint_xid_.has_value() &&
-        native_read_extent_projection_checkpoint_xid_.value() == checkpoint_xid_)
-    {
-        return true;
-    }
-
-    NativeApfsVolumeProjection projection{};
-    std::wstring projection_error;
-    if (!NativeApfsReader::TryLoadVolumeProjection(
-            *device_,
-            context_.volume_object_id,
-            projection,
-            projection_error))
-    {
-        return false;
-    }
-    if (projection.incompatible_features != context_.incompatible_features)
-    {
-        return false;
-    }
-
-    std::unordered_map<std::uint64_t, const InodeRecord*> native_inode_by_object_id;
-    native_inode_by_object_id.reserve(projection.inodes.size());
-    for (const auto& inode : projection.inodes)
-    {
-        if (inode.node_type == NodeType::RegularFile && inode.logical_size > 0)
-        {
-            native_inode_by_object_id[inode.object_id] = &inode;
-        }
-    }
-
-    for (auto& [native_object_id, extents] : projection.read_extents_by_inode)
-    {
-        const auto native_inode_it = native_inode_by_object_id.find(native_object_id);
-        if (native_inode_it == native_inode_by_object_id.end())
-        {
-            continue;
-        }
-        const auto& native_inode = *native_inode_it->second;
-
-        const auto path_key = CanonicalPathKeyFromNormalizedPath(native_inode.full_path);
-        const auto committed_path_it = committed_path_index_.find(path_key);
-        if (committed_path_it == committed_path_index_.end())
-        {
-            continue;
-        }
-
-        const auto committed_inode_it = committed_inodes_.find(committed_path_it->second);
-        if (committed_inode_it == committed_inodes_.end() ||
-            committed_inode_it->second.is_directory ||
-            committed_inode_it->second.logical_size != native_inode.logical_size)
-        {
-            continue;
-        }
-
-        if (!DebugMergeNativeProjectionReadExtents(committed_inode_it->first, std::move(extents)))
-        {
-            committed_read_extents_.erase(committed_inode_it->first);
-            InvalidateCommittedReadExtentSnapshotCacheForObject(committed_inode_it->first);
-        }
-    }
-
-    if (IsLikelyRawDevicePath(context_.device_path))
-    {
-        native_read_extent_projection_checkpoint_xid_ = checkpoint_xid_;
-    }
-
-    return true;
-}
-
-std::optional<std::uint64_t> MetadataStore::ResolveInodeCheckpointBlockIndex() const
-{
-    auto candidates = ResolveInodeCheckpointBlockIndices();
-    if (candidates.empty())
-    {
-        return std::nullopt;
-    }
-
-    return candidates.front();
-}
-
-bool MetadataStore::LoadInodeCheckpointBlock(std::uint64_t block_index, const std::vector<std::byte>& block)
-{
-    (void)block_index;
-    constexpr std::array<char, 12> kMagicV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '4', '\0'
-    };
-    constexpr std::array<char, 12> kMagicV5 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '5', '\0'
-    };
-    constexpr std::array<char, 12> kMagicV6 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '6', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kRecordFixedBytesV4 = 52;
-    constexpr std::size_t kRecordFixedBytesV5 = 60;
-    constexpr std::size_t kRecordFixedBytesV6 = 60;
-    if (block.size() < kHeaderBytes)
-    {
-        return false;
-    }
-
-    const auto matches_magic = [&](const std::array<char, 12>& magic)
-    {
-        for (std::size_t index = 0; index < magic.size(); ++index)
-        {
-            if (std::to_integer<unsigned char>(block[index]) != static_cast<unsigned char>(magic[index]))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-    const auto has_compact_parent_name_paths = matches_magic(kMagicV6);
-    const auto has_persisted_timestamp = has_compact_parent_name_paths || matches_magic(kMagicV5);
-    if (!has_persisted_timestamp && !has_compact_parent_name_paths && !matches_magic(kMagicV4))
-    {
-        return false;
-    }
-    const auto kRecordFixedBytes = has_compact_parent_name_paths
-        ? kRecordFixedBytesV6
-        : (has_persisted_timestamp ? kRecordFixedBytesV5 : kRecordFixedBytesV4);
-
-    const auto persisted_xid = ReadLe64(block, 12);
-    if (!CanLoadNativeCheckpointXid(persisted_xid))
-    {
-        return false;
-    }
-    const auto inode_count = ReadLe32(block, 20);
-    const auto persisted_payload_bytes = ReadLe32(block, 24);
-    const auto persisted_checksum = ReadLe32(block, kCheckpointChecksumOffset);
-    auto payload_block = block;
-    if (persisted_payload_bytes > (payload_block.size() - kHeaderBytes))
-    {
-        const auto chunk_magic = has_compact_parent_name_paths
-            ? kMagicV6
-            : (has_persisted_timestamp ? kMagicV5 : kMagicV4);
-        payload_block = ReadChunkedCheckpointBytes(
-            ResolveInodeCheckpointBlockIndices(),
-            persisted_xid,
-            chunk_magic,
-            persisted_payload_bytes);
-        if (payload_block.empty())
-        {
-            auto legacy_blocks = ResolveLegacyContiguousCheckpointBlocks(
-                ResolveNativeCheckpointBandStartBlock(),
-                kNativeInodeCheckpointOffset,
-                12,
-                [this](std::uint64_t candidate)
-                {
-                    return IsNativeCheckpointBandBlock(candidate);
-                });
-            payload_block = ReadChunkedCheckpointBytes(legacy_blocks, persisted_xid, chunk_magic, persisted_payload_bytes);
-            if (payload_block.empty())
-            {
-                return false;
-            }
-        }
-    }
-
-    std::unordered_map<std::uint64_t, InodeRecord> loaded_inodes;
-    std::unordered_map<std::wstring, std::uint64_t> loaded_path_index;
-    std::vector<DirectoryLink> loaded_directory_links;
-    loaded_inodes.reserve(inode_count);
-    loaded_path_index.reserve(inode_count);
-    loaded_directory_links.reserve(inode_count > 0 ? static_cast<std::size_t>(inode_count - 1) : 0);
-
-    std::size_t cursor = kHeaderBytes;
-    for (std::uint32_t index = 0; index < inode_count; ++index)
-    {
-        if (cursor > payload_block.size() ||
-            kRecordFixedBytes > (payload_block.size() - cursor))
-        {
-            return false;
-        }
-
-        InodeRecord inode{};
-        inode.object_id = ReadLe64(payload_block, cursor + 0);
-        inode.parent_object_id = ReadLe64(payload_block, cursor + 8);
-        inode.logical_size = ReadLe64(payload_block, cursor + 16);
-        inode.data_physical_address = ReadLe64(payload_block, cursor + 24);
-        inode.xid = ReadLe64(payload_block, cursor + 32);
-        std::size_t flags_offset = cursor + 40;
-        std::size_t name_length_offset = cursor + 44;
-        std::size_t path_length_offset = cursor + 48;
-        if (has_persisted_timestamp)
-        {
-            inode.timestamp_utc = ReadLe64(payload_block, cursor + 40);
-            flags_offset += 8;
-            name_length_offset += 8;
-            path_length_offset += 8;
-        }
-        const auto flags = ReadLe32(payload_block, flags_offset);
-        const auto name_length = ReadLe32(payload_block, name_length_offset);
-        const auto path_length = ReadLe32(payload_block, path_length_offset);
-        cursor += kRecordFixedBytes;
-
-        const auto name_bytes = static_cast<std::uint64_t>(name_length) * static_cast<std::uint64_t>(sizeof(wchar_t));
-        const auto path_bytes = static_cast<std::uint64_t>(path_length) * static_cast<std::uint64_t>(sizeof(wchar_t));
-        if (name_bytes > (std::numeric_limits<std::size_t>::max() - cursor) ||
-            path_bytes > (std::numeric_limits<std::size_t>::max() - cursor - static_cast<std::size_t>(name_bytes)))
-        {
-            return false;
-        }
-        const auto required_bytes = static_cast<std::size_t>(name_bytes + path_bytes);
-        if (required_bytes > (payload_block.size() - cursor))
-        {
-            return false;
-        }
-
-        inode.is_directory = (flags & 0x1u) != 0;
-        inode.node_type = inode.is_directory ? NodeType::Directory : NodeType::RegularFile;
-        inode.name.resize(name_length);
-        if (name_bytes > 0)
-        {
-            std::memcpy(inode.name.data(), payload_block.data() + cursor, static_cast<std::size_t>(name_bytes));
-        }
-        cursor += static_cast<std::size_t>(name_bytes);
-        inode.full_path.resize(path_length);
-        if (path_bytes > 0)
-        {
-            std::memcpy(inode.full_path.data(), payload_block.data() + cursor, static_cast<std::size_t>(path_bytes));
-        }
-        cursor += static_cast<std::size_t>(path_bytes);
-
-        if (inode.object_id == 0 || (!has_compact_parent_name_paths && inode.full_path.empty()))
-        {
-            return false;
-        }
-        if (!inode.full_path.empty() && NormalizePath(inode.full_path) != inode.full_path)
-        {
-            return false;
-        }
-        if (!inode.is_directory &&
-            inode.logical_size > 0 &&
-            inode.data_physical_address == 0 &&
-            !committed_read_extents_.contains(inode.object_id) &&
-            !(context_.allow_raw_physical_write && IsLikelyRawDevicePath(context_.device_path)))
-        {
-            return false;
-        }
-        if (inode.is_directory && (inode.logical_size != 0 || inode.data_physical_address != 0))
-        {
-            return false;
-        }
-        if (!inode.name.empty())
-        {
-            const auto encoded_name = ApfsNameCodec::EncodeWindowsName(inode.name);
-            if (!encoded_name.ok())
-            {
-                return false;
-            }
-            inode.name_utf8 = *encoded_name.value;
-        }
-
-        auto [inode_it, inserted] = loaded_inodes.emplace(inode.object_id, inode);
-        if (!inserted)
-        {
-            return false;
-        }
-
-        if (!has_compact_parent_name_paths)
-        {
-            const auto canonical_path = CanonicalPathKeyFromNormalizedPath(inode.full_path);
-            auto [path_it, path_inserted] = loaded_path_index.emplace(canonical_path, inode.object_id);
-            if (!path_inserted && path_it->second != inode.object_id)
-            {
-                return false;
-            }
-
-            if (!IsRootPath(inode.full_path))
-            {
-                loaded_directory_links.push_back(DirectoryLink
-                {
-                    inode.parent_object_id,
-                    inode.name,
-                    inode.object_id,
-                    inode.xid,
-                    inode.name_utf8
-                });
-            }
-        }
-    }
-
-    const auto payload_bytes = cursor - kHeaderBytes;
-    if (persisted_payload_bytes != 0 &&
-        persisted_payload_bytes != static_cast<std::uint32_t>(payload_bytes))
-    {
-        return false;
-    }
-    if (persisted_checksum != 0 &&
-        ComputeCheckpointChecksum(payload_block, payload_bytes) != persisted_checksum)
-    {
-        return false;
-    }
-
-    if (has_compact_parent_name_paths)
-    {
-        std::optional<std::uint64_t> root_object_id;
-        std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> children_by_parent;
-        children_by_parent.reserve(loaded_inodes.size());
-        for (const auto& [object_id, inode] : loaded_inodes)
-        {
-            const auto is_root_candidate =
-                inode.parent_object_id == object_id &&
-                inode.name.empty() &&
-                inode.is_directory;
-            if (is_root_candidate)
-            {
-                if (root_object_id.has_value())
-                {
-                    return false;
-                }
-                root_object_id = object_id;
-                continue;
-            }
-
-            if (inode.name.empty() ||
-                inode.parent_object_id == 0 ||
-                inode.parent_object_id == object_id)
-            {
-                return false;
-            }
-            auto parent_it = loaded_inodes.find(inode.parent_object_id);
-            if (parent_it == loaded_inodes.end() || !parent_it->second.is_directory)
-            {
-                return false;
-            }
-            children_by_parent[inode.parent_object_id].push_back(object_id);
-        }
-        if (!root_object_id.has_value())
-        {
-            return false;
-        }
-
-        auto root_it = loaded_inodes.find(root_object_id.value());
-        if (root_it == loaded_inodes.end())
-        {
-            return false;
-        }
-        root_it->second.full_path = L"\\";
-        loaded_path_index.emplace(CanonicalPathKeyFromNormalizedPath(root_it->second.full_path), root_it->first);
-
-        std::vector<std::uint64_t> queue;
-        queue.push_back(root_it->first);
-        std::size_t cursor_index = 0;
-        std::unordered_set<std::uint64_t> visited;
-        visited.reserve(loaded_inodes.size());
-        visited.insert(root_it->first);
-        while (cursor_index < queue.size())
-        {
-            const auto parent_id = queue[cursor_index++];
-            auto parent_it = loaded_inodes.find(parent_id);
-            if (parent_it == loaded_inodes.end() || parent_it->second.full_path.empty())
-            {
-                return false;
-            }
-
-            auto children_it = children_by_parent.find(parent_id);
-            if (children_it == children_by_parent.end())
-            {
-                continue;
-            }
-            for (const auto child_id : children_it->second)
-            {
-                if (!visited.insert(child_id).second)
-                {
-                    return false;
-                }
-
-                auto child_it = loaded_inodes.find(child_id);
-                if (child_it == loaded_inodes.end())
-                {
-                    return false;
-                }
-
-                auto child_path = parent_it->second.full_path;
-                if (!IsRootPath(child_path))
-                {
-                    child_path.push_back(L'\\');
-                }
-                child_path.append(child_it->second.name);
-                child_path = NormalizePath(child_path);
-                if (child_path.empty() || IsRootPath(child_path))
-                {
-                    return false;
-                }
-
-                if (child_it->second.full_path.empty())
-                {
-                    child_it->second.full_path = child_path;
-                }
-                else if (CanonicalPathKeyFromNormalizedPath(child_it->second.full_path) != CanonicalPathKeyFromNormalizedPath(child_path))
-                {
-                    return false;
-                }
-                const auto canonical_path = CanonicalPathKeyFromNormalizedPath(child_it->second.full_path);
-                auto [path_it, path_inserted] = loaded_path_index.emplace(canonical_path, child_id);
-                if (!path_inserted && path_it->second != child_id)
-                {
-                    return false;
-                }
-                loaded_directory_links.push_back(DirectoryLink
-                {
-                    child_it->second.parent_object_id,
-                    child_it->second.name,
-                    child_id,
-                    child_it->second.xid,
-                    child_it->second.name_utf8
-                });
-
-                if (child_it->second.is_directory)
-                {
-                    queue.push_back(child_id);
-                }
-            }
-        }
-
-        if (visited.size() != loaded_inodes.size())
-        {
-            return false;
-        }
-    }
-
-    if (!ValidateInodeGraphState(
-            loaded_inodes,
-            loaded_path_index,
-            loaded_directory_links,
-            /*require_root_object=*/true))
-    {
-        return false;
-    }
-
-    committed_inodes_ = std::move(loaded_inodes);
-    InvalidateCommittedInodeOrderCache();
-    committed_path_index_ = std::move(loaded_path_index);
-    committed_directory_links_ = std::move(loaded_directory_links);
-    RebuildCommittedDirectoryLinkIndex();
-    working_inodes_ = committed_inodes_;
-    working_path_index_ = committed_path_index_;
-    working_directory_links_ = committed_directory_links_;
-    RebuildWorkingDirectoryIndexes();
-
-    if (persisted_xid > 0)
-    {
-        last_committed_xid_ = std::max(last_committed_xid_.value_or(0), persisted_xid);
-    }
-    return true;
-}
-
-bool MetadataStore::LoadBtreeCheckpointBlock(std::uint64_t block_index, const std::vector<std::byte>& block)
-{
-    (void)block_index;
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'B', 'T', 'R', '5', '\0', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kRecordHeaderBytes = 16;
-    if (block.size() < kHeaderBytes)
-    {
-        return false;
-    }
-
-    for (std::size_t index = 0; index < kMagic.size(); ++index)
-    {
-        if (std::to_integer<unsigned char>(block[index]) != static_cast<unsigned char>(kMagic[index]))
-        {
-            return false;
-        }
-    }
-
-    const auto persisted_xid = ReadLe64(block, 12);
-    if (!CanLoadNativeCheckpointXid(persisted_xid))
-    {
-        return false;
-    }
-    const auto record_count = ReadLe32(block, 20);
-    const auto persisted_payload_bytes = ReadLe32(block, 24);
-    const auto persisted_checksum = ReadLe32(block, kCheckpointChecksumOffset);
-    auto payload_block = block;
-    if (persisted_payload_bytes > (payload_block.size() - kHeaderBytes))
-    {
-        payload_block = ReadChunkedCheckpointBytes(
-            ResolveBtreeCheckpointBlockIndices(),
-            persisted_xid,
-            kMagic,
-            persisted_payload_bytes);
-        if (payload_block.empty())
-        {
-            auto legacy_blocks = ResolveLegacyContiguousCheckpointBlocks(
-                ResolveNativeCheckpointBandStartBlock(),
-                kNativeBtreeCheckpointOffset,
-                kNativeReplayCheckpointOffset - kNativeBtreeCheckpointOffset,
-                [this](std::uint64_t candidate)
-                {
-                    return IsNativeCheckpointBandBlock(candidate);
-                });
-            payload_block = ReadChunkedCheckpointBytes(legacy_blocks, persisted_xid, kMagic, persisted_payload_bytes);
-            if (payload_block.empty())
-            {
-                return false;
-            }
-        }
-    }
-
-    std::vector<BtreeRecord> loaded_records;
-    loaded_records.reserve(record_count);
-    std::size_t cursor = kHeaderBytes;
-    for (std::uint32_t index = 0; index < record_count; ++index)
-    {
-        if (cursor > payload_block.size() ||
-            kRecordHeaderBytes > (payload_block.size() - cursor))
-        {
-            return false;
-        }
-
-        const auto kind_value = ReadLe32(payload_block, cursor + 0);
-        const auto tombstone_flag = ReadLe32(payload_block, cursor + 4);
-        const auto key_length = ReadLe32(payload_block, cursor + 8);
-        const auto value_length = ReadLe32(payload_block, cursor + 12);
-        cursor += kRecordHeaderBytes;
-
-        if (kind_value < static_cast<std::uint32_t>(BtreeRecordKind::Inode) ||
-            kind_value > static_cast<std::uint32_t>(BtreeRecordKind::FileExtent))
-        {
-            return false;
-        }
-
-        const auto required_payload =
-            static_cast<std::uint64_t>(key_length) + static_cast<std::uint64_t>(value_length);
-        if (required_payload > (std::numeric_limits<std::size_t>::max() - cursor))
-        {
-            return false;
-        }
-        if (static_cast<std::size_t>(required_payload) > (payload_block.size() - cursor))
-        {
-            return false;
-        }
-
-        BtreeRecord record{};
-        record.kind = static_cast<BtreeRecordKind>(kind_value);
-        record.tombstone = tombstone_flag != 0;
-        if (key_length > 0)
-        {
-            record.key.insert(
-                record.key.end(),
-                payload_block.begin() + static_cast<std::vector<std::byte>::difference_type>(cursor),
-                payload_block.begin() + static_cast<std::vector<std::byte>::difference_type>(cursor + key_length));
-            cursor += key_length;
-        }
-        if (value_length > 0)
-        {
-            record.value.insert(
-                record.value.end(),
-                payload_block.begin() + static_cast<std::vector<std::byte>::difference_type>(cursor),
-                payload_block.begin() + static_cast<std::vector<std::byte>::difference_type>(cursor + value_length));
-            cursor += value_length;
-        }
-        loaded_records.push_back(std::move(record));
-    }
-
-    const auto payload_bytes = cursor - kHeaderBytes;
-    if (persisted_payload_bytes != 0 &&
-        persisted_payload_bytes != static_cast<std::uint32_t>(payload_bytes))
-    {
-        return false;
-    }
-    if (persisted_checksum != 0 &&
-        ComputeCheckpointChecksum(payload_block, payload_bytes) != persisted_checksum)
-    {
-        return false;
-    }
-
-    committed_btree_records_ = CanonicalizeBtreeRecords(loaded_records);
-    if (!RebuildCommittedBtreeIndex())
-    {
-        return false;
-    }
-
-    const auto allow_fixture_fallback = IsLegacyFixtureFallbackAllowedForCurrentContext();
-
-    ApfsVolumeTreeStore volume_tree_store;
-    ApfsVolumeTreeProjection volume_tree_projection{};
-    std::wstring volume_tree_error;
-    if (!volume_tree_store.TryProjectFromBtreeRecords(
-            committed_btree_records_,
-            volume_tree_projection,
-            volume_tree_error))
-    {
-        if (!allow_fixture_fallback)
-        {
-            return false;
-        }
-
-        legacy_fixture_fallback_used_ = true;
-    }
-    if (persisted_xid > 0)
-    {
-        last_committed_xid_ = std::max(last_committed_xid_.value_or(0), persisted_xid);
-    }
-    return true;
-}
-
-bool MetadataStore::LoadReplayCheckpointBlock(
-    std::uint64_t block_index,
-    const std::vector<std::byte>& block,
-    std::uint64_t& out_target_xid,
-    std::uint64_t& out_source_xid,
-    std::uint64_t& out_commit_blob_address,
-    std::uint64_t& out_commit_blob_bytes) const
-{
-    (void)block_index;
-    constexpr std::array<char, 12> kMagicV1 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'R', 'P', 'L', '1', '\0', '\0'
-    };
-    constexpr std::array<char, 12> kMagicV2 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'R', 'P', 'L', '2', '\0', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kReplayPayloadBytesV1 = 24;
-    constexpr std::size_t kIdentityHexBytes = 32;
-    constexpr std::size_t kReplayPayloadBytesV2 =
-        kReplayPayloadBytesV1 + sizeof(std::uint64_t) +
-        (2 * kIdentityHexBytes);
-
-    if (block.size() < (kHeaderBytes + kReplayPayloadBytesV1))
-    {
-        return false;
-    }
-    const auto matches_magic = [&](const std::array<char, 12>& magic)
-    {
-        for (std::size_t index = 0; index < magic.size(); ++index)
-        {
-            if (std::to_integer<unsigned char>(block[index]) !=
-                static_cast<unsigned char>(magic[index]))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-    const bool identity_bound = matches_magic(kMagicV2);
-    if (!identity_bound && !matches_magic(kMagicV1))
-    {
-        return false;
-    }
-
-    const auto persisted_xid = ReadLe64(block, 12);
-    const auto persisted_version = ReadLe32(block, 20);
-    const auto persisted_payload_bytes = ReadLe32(block, 24);
-    const auto persisted_checksum = ReadLe32(block, kCheckpointChecksumOffset);
-    const auto expected_version = identity_bound ? 2u : 1u;
-    const auto expected_payload_bytes = identity_bound
-        ? kReplayPayloadBytesV2
-        : kReplayPayloadBytesV1;
-    if (persisted_xid == 0 || persisted_version != expected_version)
-    {
-        return false;
-    }
-    if (persisted_payload_bytes != expected_payload_bytes ||
-        block.size() < (kHeaderBytes + expected_payload_bytes))
-    {
-        return false;
-    }
-    if (persisted_checksum == 0 ||
-        ComputeCheckpointChecksum(block, persisted_payload_bytes) != persisted_checksum)
-    {
-        return false;
-    }
-    for (std::size_t index = (kHeaderBytes + expected_payload_bytes);
-         index < block.size(); ++index)
-    {
-        if (block[index] != std::byte{0})
-        {
-            return false;
-        }
-    }
-
-    const auto source_xid = ReadLe64(block, kHeaderBytes + 0);
-    const auto commit_blob_address = ReadLe64(block, kHeaderBytes + 8);
-    const auto commit_blob_bytes = ReadLe64(block, kHeaderBytes + 16);
-    if (identity_bound)
-    {
-        const auto volume_object_id = ReadLe64(block, kHeaderBytes + 24);
-        const auto read_hex = [&](std::size_t offset)
-        {
-            std::string value;
-            value.reserve(kIdentityHexBytes);
-            for (std::size_t index = 0; index < kIdentityHexBytes; ++index)
-            {
-                value.push_back(static_cast<char>(
-                    std::to_integer<unsigned char>(block[offset + index])));
-            }
-            return value;
-        };
-        const auto container_uuid = read_hex(kHeaderBytes + 32);
-        const auto volume_uuid = read_hex(kHeaderBytes + 64);
-        if (!context_.shared_container_session ||
-            context_.volume_object_id == 0 ||
-            volume_object_id != context_.volume_object_id ||
-            container_uuid != context_.container_uuid_hex ||
-            volume_uuid != context_.volume_uuid_hex)
-        {
-            return false;
-        }
-    }
-    else if (context_.shared_container_session)
-    {
-        // Legacy replay records carry no volume identity and are unsafe to
-        // offer to one member of a multi-volume container session.
-        return false;
-    }
-    if (source_xid >= persisted_xid || (source_xid + 1) != persisted_xid)
-    {
-        return false;
-    }
-    if (!ValidateCommitBlobLocation(commit_blob_address, commit_blob_bytes))
-    {
-        return false;
-    }
-
-    out_target_xid = persisted_xid;
-    out_source_xid = source_xid;
-    out_commit_blob_address = commit_blob_address;
-    out_commit_blob_bytes = commit_blob_bytes;
-    return true;
-}
-
-bool MetadataStore::RebuildInodeStateFromBtreeRecords(
-    const std::vector<BtreeRecord>& records,
-    std::unordered_map<std::uint64_t, InodeRecord>& out_inodes,
-    std::unordered_map<std::wstring, std::uint64_t>& out_path_index,
-    std::vector<DirectoryLink>& out_directory_links) const
-{
-    out_inodes.clear();
-    out_path_index.clear();
-    out_directory_links.clear();
-
-    std::unordered_map<std::uint64_t, DecodedBtreeInode> decoded_inodes;
-    std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> decoded_extents;
-    std::unordered_map<std::uint64_t, std::vector<DecodedBtreeDirectoryEntry>> decoded_directory_entries_by_parent;
-    std::unordered_set<std::wstring> seen_directory_entry_keys;
-
-    const auto canonical_name_key = [this](const std::wstring& name)
-    {
-        return CanonicalNameKey(name);
-    };
-    const auto build_directory_entry_key = [&](std::uint64_t parent_object_id, const std::wstring& entry_name)
-    {
-        std::wstring key = std::to_wstring(parent_object_id);
-        key.push_back(L'\x1f');
-        key.append(canonical_name_key(entry_name));
-        return key;
-    };
-
-    for (const auto& record : records)
-    {
-        if (record.tombstone)
-        {
-            return false;
-        }
-
-        switch (record.kind)
-        {
-        case BtreeRecordKind::Inode:
-        {
-            DecodedBtreeInode decoded{};
-            if (!DecodeBtreeInodeRecord(record, decoded))
-            {
-                return false;
-            }
-            if (!decoded_inodes.emplace(decoded.object_id, std::move(decoded)).second)
-            {
-                return false;
-            }
-            break;
-        }
-        case BtreeRecordKind::DirectoryEntry:
-        {
-            DecodedBtreeDirectoryEntry decoded{};
-            if (!DecodeBtreeDirectoryRecord(record, decoded))
-            {
-                return false;
-            }
-            auto entry_key = build_directory_entry_key(decoded.parent_object_id, decoded.entry_name);
-            if (!seen_directory_entry_keys.emplace(std::move(entry_key)).second)
-            {
-                return false;
-            }
-            decoded_directory_entries_by_parent[decoded.parent_object_id].push_back(std::move(decoded));
-            break;
-        }
-        case BtreeRecordKind::FileExtent:
-        {
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded))
-            {
-                return false;
-            }
-            decoded_extents[decoded.object_id].push_back(std::move(decoded));
-            break;
-        }
-        default:
-            return false;
-        }
-    }
-
-    for (const auto& [object_id, inode] : decoded_inodes)
-    {
-        if (inode.is_directory)
-        {
-            if (decoded_extents.contains(object_id))
-            {
-                return false;
-            }
-            continue;
-        }
-
-        if (inode.logical_size == 0)
-        {
-            if (inode.data_physical_address != 0 || decoded_extents.contains(object_id))
-            {
-                return false;
-            }
-            continue;
-        }
-
-        auto extent_it = decoded_extents.find(object_id);
-        if (extent_it == decoded_extents.end())
-        {
-            if (context_.allow_raw_physical_write &&
-                IsLikelyRawDevicePath(context_.device_path))
-            {
-                continue;
-            }
-            return false;
-        }
-        const auto file_extents = ExtentsFromDecodedBtreeExtents(extent_it->second);
-        if (!HasLogicalExtentCoverage(file_extents, inode.logical_size) ||
-            file_extents.empty() ||
-            file_extents.front().logical_offset != 0 ||
-            file_extents.front().physical_address != inode.data_physical_address)
-        {
-            return false;
-        }
-    }
-
-    const auto root_path = std::wstring(L"\\");
-    const auto root_object_id = RootDirectoryObjectId();
-    InodeRecord root_inode{};
-    root_inode.object_id = root_object_id;
-    root_inode.parent_object_id = root_object_id;
-    root_inode.name = L"";
-    root_inode.full_path = root_path;
-    root_inode.is_directory = true;
-    root_inode.node_type = NodeType::Directory;
-    root_inode.logical_size = 0;
-    root_inode.data_physical_address = 0;
-    root_inode.xid = checkpoint_xid_;
-    out_inodes.emplace(root_inode.object_id, root_inode);
-    out_path_index.emplace(CanonicalPathKeyFromNormalizedPath(root_inode.full_path), root_inode.object_id);
-
-    std::vector<std::uint64_t> directory_queue;
-    directory_queue.push_back(root_object_id);
-    std::size_t queue_cursor = 0;
-    std::unordered_set<std::uint64_t> visited_non_root_inodes;
-    while (queue_cursor < directory_queue.size())
-    {
-        const auto parent_object_id = directory_queue[queue_cursor++];
-        auto parent_inode_it = out_inodes.find(parent_object_id);
-        if (parent_inode_it == out_inodes.end())
-        {
-            return false;
-        }
-
-        auto entries_it = decoded_directory_entries_by_parent.find(parent_object_id);
-        if (entries_it == decoded_directory_entries_by_parent.end())
-        {
-            continue;
-        }
-
-        auto entries = entries_it->second;
-        std::sort(entries.begin(), entries.end(), [&](const DecodedBtreeDirectoryEntry& lhs, const DecodedBtreeDirectoryEntry& rhs)
-        {
-            const auto lhs_key = canonical_name_key(lhs.entry_name);
-            const auto rhs_key = canonical_name_key(rhs.entry_name);
-            if (lhs_key == rhs_key)
-            {
-                return lhs.child_object_id < rhs.child_object_id;
-            }
-            return lhs_key < rhs_key;
-        });
-
-        for (const auto& entry : entries)
-        {
-            if (entry.child_object_id == 0 || entry.child_object_id == root_object_id)
-            {
-                return false;
-            }
-
-            auto decoded_inode_it = decoded_inodes.find(entry.child_object_id);
-            if (decoded_inode_it == decoded_inodes.end())
-            {
-                return false;
-            }
-            const auto& decoded_inode = decoded_inode_it->second;
-            if (decoded_inode.parent_object_id != parent_object_id ||
-                canonical_name_key(decoded_inode.name) != canonical_name_key(entry.entry_name))
-            {
-                return false;
-            }
-
-            if (!visited_non_root_inodes.emplace(entry.child_object_id).second)
-            {
-                return false;
-            }
-            if (out_inodes.contains(entry.child_object_id))
-            {
-                return false;
-            }
-
-            std::wstring child_path = parent_inode_it->second.full_path;
-            if (!IsRootPath(child_path))
-            {
-                child_path.push_back(L'\\');
-            }
-            child_path.append(decoded_inode.name);
-            child_path = NormalizePath(child_path);
-            if (child_path.empty() || IsRootPath(child_path))
-            {
-                return false;
-            }
-
-            const auto child_path_key = CanonicalPathKeyFromNormalizedPath(child_path);
-            if (child_path_key.empty())
-            {
-                return false;
-            }
-            if (!out_path_index.emplace(child_path_key, entry.child_object_id).second)
-            {
-                return false;
-            }
-
-            InodeRecord rebuilt_inode{};
-            rebuilt_inode.object_id = entry.child_object_id;
-            rebuilt_inode.parent_object_id = parent_object_id;
-            rebuilt_inode.name = decoded_inode.name;
-            rebuilt_inode.full_path = std::move(child_path);
-            rebuilt_inode.is_directory = decoded_inode.is_directory;
-            rebuilt_inode.node_type = decoded_inode.is_directory
-                ? NodeType::Directory : NodeType::RegularFile;
-            rebuilt_inode.logical_size = decoded_inode.logical_size;
-            rebuilt_inode.data_physical_address = decoded_inode.data_physical_address;
-            rebuilt_inode.xid = decoded_inode.xid;
-            rebuilt_inode.timestamp_utc = decoded_inode.timestamp_utc;
-            const auto encoded_name =
-                ApfsNameCodec::EncodeWindowsName(rebuilt_inode.name);
-            if (!encoded_name.ok())
-            {
-                return false;
-            }
-            rebuilt_inode.name_utf8 = *encoded_name.value;
-            out_inodes.emplace(rebuilt_inode.object_id, rebuilt_inode);
-            out_directory_links.push_back(DirectoryLink
-            {
-                parent_object_id,
-                rebuilt_inode.name,
-                rebuilt_inode.object_id,
-                entry.xid,
-                rebuilt_inode.name_utf8
-            });
-
-            if (rebuilt_inode.is_directory)
-            {
-                directory_queue.push_back(rebuilt_inode.object_id);
-            }
-        }
-    }
-
-    if (visited_non_root_inodes.size() != decoded_inodes.size())
-    {
-        return false;
-    }
-
-    return ValidateInodeGraphState(
-        out_inodes,
-        out_path_index,
-        out_directory_links,
-        /*require_root_object=*/true);
-}
-
-bool MetadataStore::RebuildReadExtentsFromBtreeRecords(
-    const std::vector<BtreeRecord>& records,
-    const std::unordered_map<std::uint64_t, InodeRecord>& inode_table,
-    std::unordered_map<std::uint64_t, std::vector<FileExtent>>& out_read_extents) const
-{
-    out_read_extents.clear();
-
-    std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> decoded_extents;
-    decoded_extents.reserve(records.size());
-    for (const auto& record : records)
-    {
-        if (record.tombstone || record.kind != BtreeRecordKind::FileExtent)
-        {
-            continue;
-        }
-
-        DecodedBtreeExtent decoded{};
-        if (!DecodeBtreeExtentRecord(record, decoded))
-        {
-            return false;
-        }
-        decoded_extents[decoded.object_id].push_back(std::move(decoded));
-    }
-
-    for (const auto& [object_id, extents] : decoded_extents)
-    {
-        auto inode_it = inode_table.find(object_id);
-        if (inode_it == inode_table.end() ||
-            inode_it->second.is_directory ||
-            inode_it->second.logical_size == 0)
-        {
-            return false;
-        }
-
-        auto file_extents = ExtentsFromDecodedBtreeExtents(extents);
-        if (!HasLogicalExtentCoverage(file_extents, inode_it->second.logical_size) ||
-            file_extents.empty() ||
-            file_extents.front().logical_offset != 0 ||
-            file_extents.front().physical_address != inode_it->second.data_physical_address)
-        {
-            return false;
-        }
-
-        out_read_extents.emplace(object_id, std::move(file_extents));
-    }
-
-    return true;
+    // The two lists complement each other: nothing to take out as long as nothing is pending.
+    working_free_extents_sanitized_ = pending_spaceman_allocations_.empty() && pending_spaceman_deallocations_.empty();
 }
 
 bool MetadataStore::IsContainerLoaded() const noexcept
@@ -6994,12 +2199,25 @@ bool MetadataStore::ValidateRequiredRecoveryCheckpoints(
         error = "AppleRecoveryCheckpointUnavailable";
         return false;
     }
-    MetadataStoreDeviceSource source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint->container.superblock : nullptr);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
     std::vector<AppleRecoveryCheckpointView> retained;
-    return UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? LoadAppleSnapshotRecoveryCheckpoints(source, *checkpoint, checkpoint_xids, retained, error)
-        : LoadAppleRecoveryCheckpoints(source, *checkpoint, checkpoint_xids, retained, error);
+    return LoadAppleRecoveryCheckpoints(source, *checkpoint, checkpoint_xids, retained, error);
+}
+
+bool MetadataStore::CheckpointWasPublished(std::uint64_t checkpoint_xid,
+    const std::array<std::uint8_t, 32>& superblock_sha256) const
+{
+    const auto* current = AuthoritativeAppleCheckpointView();
+    if (!current || !device_ || checkpoint_xid == 0 || checkpoint_xid > current->container.superblock.xid) return false;
+    const auto matches = [&](const std::vector<std::byte>& superblock) {
+        std::array<std::uint8_t, 32> digest{};
+        return Sha256(std::span<const std::byte>(superblock), std::span(digest)) && digest == superblock_sha256;
+    };
+    if (checkpoint_xid == current->container.superblock.xid) return matches(current->container.superblock_bytes);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
+    std::string error;
+    const auto earlier = catalog::LoadContainerCheckpointView(source, 0, source.SizeBytes(), error, checkpoint_xid);
+    return earlier && matches(earlier->superblock_bytes);
 }
 
 bool MetadataStore::FindAcceptedReplayBoundary(std::uint64_t accepted_preimage_xid,
@@ -7012,9 +2230,7 @@ bool MetadataStore::FindAcceptedReplayBoundary(std::uint64_t accepted_preimage_x
         error = "AppleRecoveryCheckpointUnavailable";
         return false;
     }
-    MetadataStoreDeviceSource source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint->container.superblock : nullptr);
-    if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_))return FindAppleSnapshotVolumeReplayBoundary(source,*checkpoint,context_.volume_object_id,accepted_preimage_xid,boundary,error);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
     return FindAppleVolumeReplayBoundary(source, *checkpoint, context_.volume_object_id,
         accepted_preimage_xid, boundary, error);
 }
@@ -7024,145 +2240,45 @@ bool MetadataStore::IsImmutableSnapshotView() const noexcept
     return immutable_snapshot_view_;
 }
 
-const catalog::ApfsSnapshotInfo* MetadataStore::NativeSnapshot() const noexcept
+bool MetadataStore::OpenSnapshot(std::uint64_t xid, const std::string& name_utf8, std::string& error)
 {
-    return native_snapshot_projection_ ? &native_snapshot_projection_->Snapshot() : nullptr;
-}
-
-void MetadataStore::ClearSnapshotReadState()
-{
-    native_snapshot_projection_.reset();
-    native_read_extent_projection_checkpoint_xid_.reset();
-    container_loaded_ = object_map_loaded_ = spaceman_loaded_ = false;
-    native_write_ready_ = commit_path_ready_ = canonical_state_loaded_ = false;
-    canonical_commit_ready_ = write_device_allowed_ = persistent_state_loaded_ = false;
-    legacy_fixture_fallback_used_ = false;
-    recovery_required_ = false;
-    recovery_reason_.clear();
-    last_integrity_failure_reason_.clear();
-    last_integrity_failure_object_id_.reset();
-    authoritative_apple_checkpoint_view_.reset();
-    block_size_ = 0;
-    total_blocks_ = checkpoint_xid_ = loaded_superblock_checkpoint_xid_ = 0;
-    last_committed_xid_.reset();
-    root_directory_object_id_ = 0;
-    committed_object_map_.clear();
-    committed_inodes_.clear();
-    committed_path_index_.clear();
-    committed_directory_links_.clear();
-    ClearCommittedDirectoryLinkIndexes();
-    committed_extended_attributes_.clear();
-    committed_attribute_stream_extents_.clear();
-    committed_btree_records_.clear();
-    committed_btree_index_by_key_.clear();
-    committed_btree_inode_key_by_object_id_.clear();
-    committed_read_extents_.clear();
-    committed_spaceman_allocations_.clear();
-    committed_spaceman_free_extents_.clear();
-    spaceman_free_bytes_.reset();
-    last_committed_inode_changes_.clear();
-    InvalidateCommittedObjectMapOrderCache();
-    InvalidateCommittedInodeOrderCache();
-    InvalidateCommittedReadExtentSnapshotCache();
-    pending_mutations_.clear();
-    pending_mutation_path_key_cache_.clear();
-    pending_write_object_ids_.clear();
-    pending_write_mutation_index_by_object_id_.clear();
-    pending_basic_info_mutation_index_by_object_id_.clear();
-    pending_object_map_updates_.clear();
-    pending_object_map_update_index_.clear();
-    pending_spaceman_allocations_.clear();
-    pending_spaceman_allocation_index_.clear();
-    pending_spaceman_deallocations_.clear();
-    pending_btree_records_.clear();
-    RebuildPendingBtreeFileMetadataIndex();
-    pending_read_extent_updates_.clear();
-    prepared_payload_ranges_.clear();
-    pending_written_ranges_.clear();
-    pending_payload_dirty_bytes_ = 0;
-    ClearPendingPayloadPathKeys();
-    ClearPendingPayloadObjectSummary();
-    ClearPendingCloseDelaySummary();
-    file_payload_provider_ = {};
-    file_payload_range_provider_ = {};
-    SyncWorkingStateFromCommitted();
-}
-
-bool MetadataStore::PrepareNativeSnapshotReadPath(
-    const catalog::ApfsSnapshotIdentity& expected, std::string& error)
-{
-    // Copy before clearing: expected may alias NativeSnapshot()->identity.
-    const auto identity = expected;
-    const bool fresh = !immutable_snapshot_view_ && !container_loaded_ &&
-        !native_write_ready_ && committed_inodes_.empty() && pending_mutations_.empty();
     error.clear();
-    if (!fresh)
+    if (immutable_snapshot_view_ || container_loaded_ || native_write_ready_ || !committed_inodes_.empty() ||
+        !pending_mutations_.empty())
     {
-        error = "ImmutableSnapshotRequiresFreshStore";
+        error = "SnapshotRequiresFreshStore";
         return false;
     }
-    immutable_snapshot_view_ = true;
-    ClearSnapshotReadState();
-    // Release any private/general device before acquiring the stricter lease.
-    // An externally retained writer still prevents the stable open.
-    device_ = std::make_shared<BlockDevice>(L"");
-    if (context_.device_offset_bytes != identity.scope.store_offset_bytes ||
-        context_.volume_object_id != identity.scope.volume_oid || identity.scope.volume_oid == 0 ||
-        (!context_.container_uuid_hex.empty() && context_.container_uuid_hex != identity.scope.container_uuid_hex) ||
-        (!context_.volume_uuid_hex.empty() && context_.volume_uuid_hex != identity.scope.volume_uuid_hex))
+    NativeSnapshotSelection wanted{context_.container_uuid_hex, context_.volume_object_id, xid, name_utf8, {}};
+    NativeApfsVolumeProjection projection;
+    std::wstring reason;
+    // The volume may be in use. Saves can move the lists on the way to the snapshot, but not the snapshot:
+    // starting again from the newest checkpoint finds it.
+    bool loaded = false;
+    for (int attempt = 0; attempt < 5 && !loaded; ++attempt)
     {
-        error = "SnapshotContextIdentityMismatch";
+        if (attempt) Sleep(50u << attempt);
+        loaded = NativeApfsReader::TryLoadSnapshotProjection(*device_, wanted, projection, reason);
+        if (!loaded && (reason == L"SnapshotNotFound" || reason == L"SnapshotContainerMismatch")) break;
+    }
+    const bool installed = loaded && InstallVolumeProjection(projection);
+    immutable_snapshot_view_ = true; // whatever came of it, nothing is ever changed through this store
+    if (!installed)
+    {
+        error = loaded ? "SnapshotInodeGraphInvalid" : std::string(reason.begin(), reason.end());
         return false;
     }
-    auto lease = BlockDevice::OpenStableReadOnlyImage(context_.device_path, error);
-    if (!lease) return false;
-    MetadataStoreDeviceSource source(*lease); // whole image; reader applies store offset once
-    std::shared_ptr<const NativeApfsSnapshotProjection> projection;
-    if (!NativeApfsReader::TryLoadSnapshotProjection(source, identity, projection, error)) return false;
-    try
-    {
-        const auto& view = projection->View();
-        context_.container_uuid_hex = identity.scope.container_uuid_hex;
-        context_.volume_uuid_hex = identity.scope.volume_uuid_hex;
-        context_.incompatible_features = view.incompatible_features;
-        // Reuse the existing graph builder, including hardlink path aliases.
-        // Copy from the immutable view; its xattr extent snapshots stay shared const.
-        if (!BuildNativeProjectionInodeGraph(view,
-                [this](const std::wstring& path) { return CanonicalPathKeyFromNormalizedPath(path); },
-                committed_inodes_, committed_path_index_, committed_directory_links_))
-        {
-            ClearSnapshotReadState();
-            error = "SnapshotInodeGraphInvalid";
-            return false;
-        }
-        committed_extended_attributes_ = view.extended_attributes_by_inode;
-        committed_attribute_stream_extents_ = view.attribute_stream_extents;
-        committed_read_extents_ = view.read_extents_by_inode;
-        RebuildCommittedDirectoryLinkIndex();
-        block_size_ = view.block_size;
-        total_blocks_ = view.total_blocks;
-        // The catalog checkpoint remains in NativeSnapshot(). The query generation
-        // is the selected historical XID, never the current container checkpoint.
-        checkpoint_xid_ = identity.snapshot_xid;
-        last_committed_xid_ = identity.snapshot_xid;
-        root_directory_object_id_ = view.root_directory_inode;
-        if (!lease->RevalidateStableReadOnlyImage())
-        {
-            ClearSnapshotReadState();
-            error = "SnapshotFinalImageIdentityMismatch";
-            return false;
-        }
-        device_ = std::move(lease);
-        native_snapshot_projection_ = std::move(projection);
-        container_loaded_ = object_map_loaded_ = true;
-        return true;
-    }
-    catch (const std::exception&)
-    {
-        ClearSnapshotReadState();
-        error = "SnapshotProjectionInstallFailed";
-        return false;
-    }
+    // File contents are addressed from the start of the container, which on a real drive is a partition.
+    if (wanted.store_offset_bytes != 0)
+        device_ = std::make_shared<BlockDevice>(context_.device_path, device_->BaseOffsetBytes() + wanted.store_offset_bytes);
+    RebuildCommittedDirectoryLinkIndex();
+    block_size_ = projection.block_size;
+    total_blocks_ = projection.total_blocks;
+    checkpoint_xid_ = wanted.xid;
+    snapshot_name_ = wanted.name_utf8;
+    snapshot_volume_name_ = wanted.volume_name_utf8;
+    container_loaded_ = true;
+    return true;
 }
 
 bool MetadataStore::AdmitRawDeviceWriter(std::string& out_error)
@@ -7236,9 +2352,26 @@ bool MetadataStore::AdmitRawDeviceWriter(std::string& out_error)
     return true;
 }
 
+// True when everything was loaded and checked before and the drive still has the
+// same checkpoint, so that preparing again would only repeat that work.
+bool MetadataStore::IsPreparedForDriveAsItIs() const
+{
+    if (!canonical_state_loaded_ || !commit_path_ready_ || recovery_required_ || !pending_mutations_.empty() ||
+        !authoritative_apple_checkpoint_view_ || !CanUseAppleTransactionWriter())
+    {
+        return false;
+    }
+    std::string error;
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
+    const auto current = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
+    return current && current->container.superblock.xid == authoritative_apple_checkpoint_view_->container.superblock.xid;
+}
+
 bool MetadataStore::PrepareNativeWritePath()
 {
     ++state_epoch_;
+    // Preparing again means something went wrong: trust nothing kept in memory.
+    if (canonical_state_loaded_) known_chunks_.reset();
     if (immutable_snapshot_view_) return false;
     const auto fail_prepare = [this](std::wstring reason) -> bool
     {
@@ -7247,7 +2380,6 @@ bool MetadataStore::PrepareNativeWritePath()
         canonical_state_loaded_ = false;
         canonical_commit_ready_ = false;
         write_device_allowed_ = false;
-        SyncCommitBlobTelemetryWithMode();
         if (!reason.empty())
         {
             if (recovery_reason_.empty())
@@ -7266,18 +2398,13 @@ bool MetadataStore::PrepareNativeWritePath()
     {
         return fail_prepare(L"NativeAppleTransactionSourceNotRegularFile");
     }
-    const auto allow_legacy_test_writer =
-        context_.allow_legacy_private_checkpoint_writer_for_tests;
-
     if (!container_loaded_ && !LoadContainerState())
     {
         return fail_prepare(L"ContainerStateLoadFailed");
     }
     if (!device_->IsRegularFile())
     {
-        // Explicit raw-device admission only; the default path stays refused
-        // above with the historical reason. The legacy test writer can never
-        // take this branch (regular files only, enforced at its own gate).
+        // Explicit raw-device admission only; the default path stays refused above.
         std::string admit_error;
         if (!AdmitRawDeviceWriter(admit_error))
         {
@@ -7286,10 +2413,7 @@ bool MetadataStore::PrepareNativeWritePath()
         }
     }
     std::wstring apple_writer_reason;
-    const auto use_apple_writer =
-        CanUseAppleTransactionWriter(&apple_writer_reason);
-    if (RequiresCanonicalNonFixtureCommitPath() &&
-        !use_apple_writer && !allow_legacy_test_writer)
+    if (!CanUseAppleTransactionWriter(&apple_writer_reason))
     {
         return fail_prepare(
             apple_writer_reason.empty()
@@ -7304,12 +2428,6 @@ bool MetadataStore::PrepareNativeWritePath()
         }
         return fail_prepare(L"CanonicalStateNotLoaded");
     }
-    if (!use_apple_writer &&
-        !persistent_state_loaded_ && !LoadPersistentState())
-    {
-        return fail_prepare(L"PersistentStateLoadFailed");
-    }
-
     native_write_ready_ = true;
     write_device_allowed_ = device_->IsWritable() &&
         (device_->IsRegularFile() || device_->IsRawWriterAccepted());
@@ -7318,32 +2436,13 @@ bool MetadataStore::PrepareNativeWritePath()
     canonical_commit_ready_ = CanReportCanonicalCommitReady(
         canonical_state_loaded_,
         commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    // LoadCanonicalState already prepared and verified the same Apple graph.
-    // Legacy preparation may load persistent state afterward, so it still
-    // needs these checks against that replacement state.
-    if (!use_apple_writer || !authoritative_apple_checkpoint_view_)
-    {
-        if (!EnsureRootState())
-        {
-            return fail_prepare(L"RootStateInvalid");
-        }
-        if (context_.integrity_check_on_mount && !VerifyIntegrity())
-        {
-            return fail_prepare(ResolveIntegrityCheckFailureRecoveryReason());
-        }
-    }
+        recovery_required_);
 
-    working_inodes_ = committed_inodes_;
+    working_inodes_.StartFrom(committed_inodes_);
     working_path_index_ = committed_path_index_;
     working_directory_links_ = committed_directory_links_;
-    working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-    working_free_extents_sanitized_ = false;
-    working_next_ephemeral_extent_ = next_ephemeral_extent_;
     RebuildWorkingDirectoryIndexes();
-    pending_mutations_.clear();
-    pending_mutation_path_key_cache_.clear();
+    pending_mutations_.Clear();
     pending_write_object_ids_.clear();
     pending_write_mutation_index_by_object_id_.clear();
     pending_basic_info_mutation_index_by_object_id_.clear();
@@ -7358,16 +2457,6 @@ bool MetadataStore::PrepareNativeWritePath()
     tracking_spaceman_free_extent_delta_ = false;
     pending_spaceman_untracked_free_extent_delta_ = false;
     pending_spaceman_released_existing_allocation_ = false;
-    pending_btree_records_.clear();
-    pending_btree_inode_record_count_by_object_.clear();
-    pending_btree_file_inode_index_.clear();
-    pending_btree_file_extent_index_.clear();
-    pending_btree_file_extent_offsets_by_object_.clear();
-    pending_btree_file_extent_record_count_by_object_.clear();
-    pending_btree_directory_record_count_by_child_object_.clear();
-    pending_btree_tombstone_record_count_ = 0;
-    pending_btree_directory_inode_record_count_ = 0;
-    pending_btree_untracked_record_count_ = 0;
     pending_read_extent_updates_.clear();
     prepared_payload_ranges_.clear();
     pending_written_ranges_.clear();
@@ -7377,10 +2466,26 @@ bool MetadataStore::PrepareNativeWritePath()
     canonical_commit_ready_ = CanReportCanonicalCommitReady(
         canonical_state_loaded_,
         commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    SyncCommitBlobTelemetryWithMode();
+        recovery_required_);
     return true;
+}
+
+bool MetadataStore::FollowOtherVolumes()
+{
+    const auto superblock = [this] {
+        std::pair<std::uint64_t, std::uint64_t> found;
+        if (authoritative_apple_checkpoint_view_)
+            for (const auto& volume : authoritative_apple_checkpoint_view_->volumes)
+                if (volume.superblock.object_id == context_.volume_object_id)
+                    found = {volume.superblock.xid, volume.superblock_object.physical_block};
+        return found;
+    };
+    if (!canonical_commit_ready_ || !IsNativeWriteReady() || PendingMutationCount() || HasUncommittedAllocatorState()) return false;
+    const auto before = superblock();
+    ++state_epoch_;
+    const MetadataStoreDeviceSource source(*device_, known_chunks_);
+    if (!before.second || !AdoptCommittedChange(source, {}, {}) || superblock() != before) return false;
+    return !verify_adopted_changes_for_test_ || DifferenceFromReload().empty();
 }
 
 bool MetadataStore::IsNativeWriteReady() const noexcept
@@ -7433,87 +2538,6 @@ void MetadataStore::InvalidateCommittedInodeOrderCache() const noexcept
     committed_inode_order_cache_valid_ = false;
     committed_inode_checkpoint_required_bytes_cache_.reset();
     ++committed_inode_order_generation_;
-}
-
-const std::vector<MetadataStore::CommittedObjectMapOrderEntry>* MetadataStore::OrderedCommittedObjectMapEntries() const
-{
-    if (committed_object_map_order_cache_valid_)
-    {
-        if (committed_object_map_order_cache_generation_ == committed_object_map_order_generation_ &&
-            committed_object_map_order_cache_.size() == committed_object_map_.size())
-        {
-            object_map_checkpoint_order_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-            return &committed_object_map_order_cache_;
-        }
-
-        committed_object_map_order_cache_valid_ = false;
-    }
-
-    committed_object_map_order_cache_.clear();
-    committed_object_map_order_cache_.reserve(committed_object_map_.size());
-    for (const auto& [object_id, update] : committed_object_map_)
-    {
-        if (HasPhysicalObjectMapping(update))
-        {
-            committed_object_map_order_cache_.push_back(CommittedObjectMapOrderEntry{object_id, &update});
-        }
-    }
-    std::sort(committed_object_map_order_cache_.begin(), committed_object_map_order_cache_.end(), [](const auto& lhs, const auto& rhs)
-    {
-        return lhs.object_id < rhs.object_id;
-    });
-    committed_object_map_order_cache_valid_ = true;
-    committed_object_map_order_cache_generation_ = committed_object_map_order_generation_;
-    object_map_checkpoint_order_rebuild_count_.fetch_add(1, std::memory_order_relaxed);
-    return &committed_object_map_order_cache_;
-}
-
-bool MetadataStore::TryUpdateCommittedObjectMapOrderCacheForObject(std::uint64_t object_id) const
-{
-    if (object_id == 0 ||
-        !committed_object_map_order_cache_valid_ ||
-        committed_object_map_order_cache_generation_ != committed_object_map_order_generation_)
-    {
-        object_map_checkpoint_order_delta_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-
-    const auto erase_begin = std::lower_bound(
-        committed_object_map_order_cache_.begin(),
-        committed_object_map_order_cache_.end(),
-        object_id,
-        [](const CommittedObjectMapOrderEntry& entry, std::uint64_t id)
-        {
-            return entry.object_id < id;
-        });
-    auto erase_end = erase_begin;
-    while (erase_end != committed_object_map_order_cache_.end() &&
-           erase_end->object_id == object_id)
-    {
-        ++erase_end;
-    }
-    if (erase_end != erase_begin)
-    {
-        committed_object_map_order_cache_.erase(erase_begin, erase_end);
-    }
-
-    auto map_it = committed_object_map_.find(object_id);
-    if (map_it != committed_object_map_.end() && HasPhysicalObjectMapping(map_it->second))
-    {
-        const auto insert_at = std::lower_bound(
-            committed_object_map_order_cache_.begin(),
-            committed_object_map_order_cache_.end(),
-            object_id,
-            [](const CommittedObjectMapOrderEntry& entry, std::uint64_t id)
-            {
-                return entry.object_id < id;
-            });
-        committed_object_map_order_cache_.insert(insert_at, CommittedObjectMapOrderEntry{object_id, &map_it->second});
-    }
-
-    committed_object_map_order_cache_generation_ = ++committed_object_map_order_generation_;
-    object_map_checkpoint_order_delta_update_count_.fetch_add(1, std::memory_order_relaxed);
-    return true;
 }
 
 const std::vector<MetadataStore::CommittedInodeOrderEntry>* MetadataStore::OrderedCommittedInodeEntries() const
@@ -7614,151 +2638,6 @@ const std::vector<MetadataStore::CommittedInodeOrderEntry>* MetadataStore::Order
     return &committed_inode_order_cache_;
 }
 
-bool MetadataStore::TryUpdateCommittedInodeOrderCacheForObject(
-    std::uint64_t object_id,
-    const std::wstring* previous_path_key,
-    const std::wstring* current_path_key) const
-{
-    const auto fallback = [&]()
-    {
-        inode_checkpoint_order_delta_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    };
-    if (object_id == 0 ||
-        !committed_inode_order_cache_valid_ ||
-        committed_inode_order_cache_generation_ != committed_inode_order_generation_)
-    {
-        return fallback();
-    }
-
-    const auto find_entry = [&](const std::wstring& path_key)
-    {
-        const auto lower = std::lower_bound(
-            committed_inode_order_cache_.begin(),
-            committed_inode_order_cache_.end(),
-            std::make_pair(&path_key, object_id),
-            [](const CommittedInodeOrderEntry& entry, const std::pair<const std::wstring*, std::uint64_t>& key)
-            {
-                if (entry.path_key == *key.first)
-                {
-                    return entry.object_id < key.second;
-                }
-                return entry.path_key < *key.first;
-            });
-        if (lower != committed_inode_order_cache_.end() &&
-            lower->object_id == object_id &&
-            lower->path_key == path_key)
-        {
-            return lower;
-        }
-        return committed_inode_order_cache_.end();
-    };
-
-    auto erase_it = committed_inode_order_cache_.end();
-    if (previous_path_key != nullptr && !previous_path_key->empty())
-    {
-        erase_it = find_entry(*previous_path_key);
-        if (erase_it == committed_inode_order_cache_.end())
-        {
-            return fallback();
-        }
-    }
-
-    std::optional<CommittedInodeOrderEntry> inserted_entry;
-    if (current_path_key != nullptr && !current_path_key->empty())
-    {
-        auto inode_it = committed_inodes_.find(object_id);
-        if (inode_it == committed_inodes_.end() ||
-            CanonicalPathKeyFromNormalizedPath(inode_it->second.full_path) != *current_path_key)
-        {
-            return fallback();
-        }
-
-        constexpr std::size_t kInodeCheckpointRecordFixedBytes = 60;
-        const auto persist_full_path = ShouldPersistCommittedInodeFullPath(inode_it->second);
-        const auto name_bytes = inode_it->second.name.size() * sizeof(wchar_t);
-        const auto path_bytes = persist_full_path
-            ? inode_it->second.full_path.size() * sizeof(wchar_t)
-            : 0;
-        if (path_bytes > (std::numeric_limits<std::size_t>::max() - kInodeCheckpointRecordFixedBytes) ||
-            name_bytes > (std::numeric_limits<std::size_t>::max() - kInodeCheckpointRecordFixedBytes - path_bytes))
-        {
-            return fallback();
-        }
-        inserted_entry = CommittedInodeOrderEntry{
-            object_id,
-            *current_path_key,
-            &inode_it->second,
-            persist_full_path,
-            kInodeCheckpointRecordFixedBytes + name_bytes + path_bytes,
-        };
-    }
-
-    auto required_bytes_cache = committed_inode_checkpoint_required_bytes_cache_;
-    if (required_bytes_cache.has_value() &&
-        erase_it != committed_inode_order_cache_.end())
-    {
-        if (required_bytes_cache.value() < erase_it->serialized_record_bytes)
-        {
-            required_bytes_cache.reset();
-        }
-        else
-        {
-            required_bytes_cache = required_bytes_cache.value() - erase_it->serialized_record_bytes;
-        }
-    }
-    if (required_bytes_cache.has_value() &&
-        inserted_entry.has_value())
-    {
-        if (required_bytes_cache.value() >
-            (std::numeric_limits<std::size_t>::max() - inserted_entry->serialized_record_bytes))
-        {
-            required_bytes_cache.reset();
-        }
-        else
-        {
-            required_bytes_cache = required_bytes_cache.value() + inserted_entry->serialized_record_bytes;
-        }
-    }
-
-    if (erase_it != committed_inode_order_cache_.end())
-    {
-        committed_inode_order_cache_.erase(erase_it);
-    }
-    if (inserted_entry.has_value())
-    {
-        const auto insert_at = std::lower_bound(
-            committed_inode_order_cache_.begin(),
-            committed_inode_order_cache_.end(),
-            *inserted_entry,
-            [](const CommittedInodeOrderEntry& lhs, const CommittedInodeOrderEntry& rhs)
-            {
-                if (lhs.path_key == rhs.path_key)
-                {
-                    return lhs.object_id < rhs.object_id;
-                }
-                return lhs.path_key < rhs.path_key;
-            });
-        committed_inode_order_cache_.insert(insert_at, *inserted_entry);
-    }
-
-    committed_inode_checkpoint_required_bytes_cache_ = required_bytes_cache;
-    committed_inode_order_cache_generation_ = ++committed_inode_order_generation_;
-    inode_checkpoint_order_delta_update_count_.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-std::optional<std::size_t> MetadataStore::CommittedInodeCheckpointRequiredBytesFromCache() const
-{
-    if (!committed_inode_order_cache_valid_ ||
-        committed_inode_order_cache_generation_ != committed_inode_order_generation_)
-    {
-        return std::nullopt;
-    }
-
-    return committed_inode_checkpoint_required_bytes_cache_;
-}
-
 bool MetadataStore::ShouldPersistCommittedInodeFullPath(const InodeRecord& inode) const
 {
     if (IsRootPath(inode.full_path))
@@ -7818,18 +2697,6 @@ void MetadataStore::RefreshCanonicalGateState() const
         return;
     }
 
-    if (legacy_fixture_fallback_used_)
-    {
-        last_canonical_gate_failure_ = L"FixtureLegacyFallbackActive";
-        return;
-    }
-
-    if (uses_scaffold_commit_blob_)
-    {
-        last_canonical_gate_failure_ = L"ScaffoldCommitBlobActive";
-        return;
-    }
-
     if (!canonical_commit_ready_)
     {
         last_canonical_gate_failure_ = L"CanonicalCommitNotReady";
@@ -7885,7 +2752,7 @@ std::string MetadataStore::LastReplayStage() const
 
 std::string MetadataStore::LastCommitBlobMagic() const
 {
-    return last_commit_blob_magic_;
+    return context_.shared_container_session ? "APFSRWCANON4" : "APFSRWCANON3";
 }
 
 void MetadataStore::RecordIntegrityFailure(std::wstring reason, std::uint64_t object_id) const
@@ -7911,23 +2778,9 @@ std::wstring MetadataStore::ResolveIntegrityCheckFailureRecoveryReason() const
     return L"IntegrityCheckFailedOnMount";
 }
 
-bool MetadataStore::LastReplayCheckpointCandidatePresent() const noexcept
-{
-    return last_replay_checkpoint_candidate_present_;
-}
-
-bool MetadataStore::LastReplayCheckpointPendingWindow() const noexcept
-{
-    return last_replay_checkpoint_pending_window_;
-}
-
 MetadataStore::NativeWriteCommitModel MetadataStore::ActiveCommitModel() const noexcept
 {
-    // Commit model reports the active commit-blob format, independent of
-    // readiness. Readiness/canonical gate state is exposed separately.
-    return uses_scaffold_commit_blob_
-        ? NativeWriteCommitModel::ScaffoldCheckpoint
-        : NativeWriteCommitModel::CanonicalApfsCheckpoint;
+    return NativeWriteCommitModel::CanonicalApfsCheckpoint;
 }
 
 MetadataStore::NativeWriteValidationState MetadataStore::ValidationState() const noexcept
@@ -7937,7 +2790,7 @@ MetadataStore::NativeWriteValidationState MetadataStore::ValidationState() const
         return NativeWriteValidationState::Scaffold;
     }
 
-    if (legacy_fixture_fallback_used_ || !canonical_state_loaded_)
+    if (!canonical_state_loaded_)
     {
         return NativeWriteValidationState::Scaffold;
     }
@@ -7955,23 +2808,28 @@ MetadataStore::NativeWriteValidationState MetadataStore::ValidationState() const
     return NativeWriteValidationState::CanonicalImageValidated;
 }
 
-bool MetadataStore::IsFixtureLegacyFallbackActive() const noexcept
+bool MetadataStore::RefreshCheckpointAnchor(std::string& error)
 {
-    return legacy_fixture_fallback_used_;
-}
-
-bool MetadataStore::IsFixtureCompatibilityPathActive() const noexcept
-{
-    // Fixture compatibility path activity is fixture-scoped. Non-fixture media can
-    // still surface scaffold telemetry via UsesScaffoldCommitBlob(), but should not
-    // be reported as "fixture compatibility path active".
-    return legacy_fixture_fallback_used_ ||
-           (uses_scaffold_commit_blob_ && IsLegacyFixtureFallbackAllowedForCurrentContext());
-}
-
-bool MetadataStore::UsesScaffoldCommitBlob() const noexcept
-{
-    return uses_scaffold_commit_blob_;
+    error.clear();
+    if (recovery_required_ || !pending_mutations_.empty() || !commit_path_ready_ || !device_ ||
+        !authoritative_apple_checkpoint_view_ || authoritative_apple_checkpoint_view_->container.checkpoint_map_blocks.empty())
+        return true;
+    // Another volume of this container may have saved since this one did, so the drive decides.
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
+    const auto newest = catalog::LoadContainerCheckpointView(source, 0, source.SizeBytes(), error);
+    if (!newest) return false;
+    const auto& nx = newest->superblock;
+    if (nx.fusion_uuid != decltype(nx.fusion_uuid){}) return true;
+    std::vector<std::byte> anchor;
+    if (!device_->Read(0, nx.block_size, anchor)) { error = "AnchorUnreadable"; return false; }
+    if (anchor == newest->superblock_bytes) return true;
+    if (!device_->Write(0, newest->superblock_bytes) || !device_->Flush()) { error = "AnchorWriteFailed"; return false; }
+    if (!device_->Read(0, nx.block_size, anchor) || anchor != newest->superblock_bytes)
+    {
+        error = "AnchorVerifyFailed";
+        return false;
+    }
+    return true;
 }
 
 bool MetadataStore::IsRecoveryRequired() const noexcept
@@ -8009,7 +2867,7 @@ MetadataStore::MutationStatus MetadataStore::StageMutation(
 
 void MetadataStore::SyncWorkingStateFromCommitted()
 {
-    working_inodes_ = committed_inodes_;
+    working_inodes_.StartFrom(committed_inodes_);
     working_path_index_ = committed_path_index_;
     working_directory_links_ = committed_directory_links_;
     working_read_extents_ = committed_read_extents_;
@@ -8122,26 +2980,6 @@ std::string MetadataStore::PerformanceJson() const
     buffer << ",";
     append_counter(buffer, "freeListLookup", free_list_lookup_perf_);
     buffer << ",";
-    append_counter(buffer, "buildCommitBlob", build_commit_blob_perf_);
-    buffer << ",\"commitBlobReserve\":{\"precise\":"
-           << commit_blob_precise_reserve_count_.load(std::memory_order_relaxed)
-           << ",\"fallback\":"
-           << commit_blob_reserve_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"directFill\":"
-           << commit_blob_direct_fill_count_.load(std::memory_order_relaxed)
-           << "},";
-    append_counter(buffer, "persistObjectMapCheckpoint", persist_object_map_checkpoint_perf_);
-    buffer << ",";
-    append_counter(buffer, "persistSpacemanCheckpoint", persist_spaceman_checkpoint_perf_);
-    buffer << ",";
-    append_counter(buffer, "persistInodeCheckpoint", persist_inode_checkpoint_perf_);
-    buffer << ",";
-    append_counter(buffer, "persistBtreeCheckpoint", persist_btree_checkpoint_perf_);
-    buffer << ",";
-    append_counter(buffer, "persistReplayCheckpoint", persist_replay_checkpoint_perf_);
-    buffer << ",";
-    append_counter(buffer, "persistSuperblockCheckpoint", persist_superblock_checkpoint_perf_);
-    buffer << ",";
     append_counter(buffer, "takeLastCommittedInodeChanges", take_last_committed_inode_changes_perf_);
     buffer << ",\"pendingWriteCoalesce\":{\"scans\":"
            << pending_write_coalesce_scan_count_.load(std::memory_order_relaxed)
@@ -8153,17 +2991,6 @@ std::string MetadataStore::PerformanceJson() const
            << "}";
     buffer << ",\"pendingSetFileSizeCoalesce\":{\"pathFallbacks\":"
            << pending_set_file_size_coalesce_path_fallback_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"pendingRenamePathKeyCache\":{\"hits\":"
-           << pending_rename_path_key_cache_hit_count_.load(std::memory_order_relaxed)
-           << ",\"misses\":"
-           << pending_rename_path_key_cache_miss_count_.load(std::memory_order_relaxed)
-           << ",\"trackedMutations\":" << pending_mutation_path_key_cache_.size()
-           << "}";
-    buffer << ",\"directoryRenameDescendants\":{\"pathLookups\":"
-           << directory_rename_descendant_path_lookup_count_.load(std::memory_order_relaxed)
-           << ",\"directoryLinkUpdates\":"
-           << directory_rename_descendant_directory_link_update_count_.load(std::memory_order_relaxed)
            << "}";
     buffer << ",\"pendingPayloadRename\":{\"pathScans\":"
            << pending_payload_rename_path_scan_count_.load(std::memory_order_relaxed)
@@ -8190,28 +3017,6 @@ std::string MetadataStore::PerformanceJson() const
            << pending_object_map_update_scan_count_.load(std::memory_order_relaxed)
            << ",\"trackedObjects\":" << pending_object_map_update_index_.size()
            << "}";
-    buffer << ",\"pendingBtreeFileMetadataIndex\":{\"fallbackScans\":"
-           << pending_btree_file_metadata_scan_count_.load(std::memory_order_relaxed)
-           << ",\"rebuilds\":" << pending_btree_file_metadata_rebuild_count_.load(std::memory_order_relaxed)
-           << ",\"localErases\":" << pending_btree_file_metadata_local_erase_count_.load(std::memory_order_relaxed)
-           << ",\"touchedInodeIndexReuse\":"
-           << pending_btree_touched_inode_index_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"touchedInodeFallbackScans\":"
-           << pending_btree_touched_inode_fallback_scan_count_.load(std::memory_order_relaxed)
-           << ",\"touchedInodeDedupeFastPaths\":"
-           << commit_touched_inode_dedupe_fast_path_count_.load(std::memory_order_relaxed)
-           << ",\"touchedInodeSortFallbacks\":"
-           << commit_touched_inode_sort_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"trackedTouchedInodes\":" << pending_btree_inode_record_count_by_object_.size()
-           << ",\"trackedInodes\":" << pending_btree_file_inode_index_.size()
-           << ",\"trackedExtents\":" << pending_btree_file_extent_index_.size()
-           << ",\"trackedExtentObjects\":" << pending_btree_file_extent_offsets_by_object_.size()
-           << ",\"trackedExtentRecordObjects\":" << pending_btree_file_extent_record_count_by_object_.size()
-           << ",\"trackedDirectoryChildren\":" << pending_btree_directory_record_count_by_child_object_.size()
-           << ",\"tombstones\":" << pending_btree_tombstone_record_count_
-           << ",\"directoryInodes\":" << pending_btree_directory_inode_record_count_
-           << ",\"untrackedRecords\":" << pending_btree_untracked_record_count_
-           << "}";
     buffer << ",\"pendingCloseDelaySummary\":{\"rebuilds\":"
            << pending_close_delay_summary_rebuild_count_.load(std::memory_order_relaxed)
            << ",\"createdFiles\":" << pending_close_delay_created_file_object_ids_.size()
@@ -8229,9 +3034,6 @@ std::string MetadataStore::PerformanceJson() const
            << free_extent_sanitize_count_.load(std::memory_order_relaxed)
            << ",\"skipped\":" << free_extent_sanitize_skip_count_.load(std::memory_order_relaxed)
            << "}";
-    buffer << ",\"commitRestoreDedupe\":{\"linearScans\":"
-           << commit_restore_dedupe_linear_scan_count_.load(std::memory_order_relaxed)
-           << "}";
     buffer << ",\"mutationRestoreDedupe\":{\"hashFastPaths\":"
            << mutation_restore_dedupe_hash_fast_path_count_.load(std::memory_order_relaxed)
            << "}";
@@ -8240,61 +3042,8 @@ std::string MetadataStore::PerformanceJson() const
            << ",\"trackedLinks\":" << committed_directory_link_index_.size()
            << ",\"rebuildUs\":" << committed_directory_link_index_rebuild_perf_.total_us.load(std::memory_order_relaxed)
            << "}";
-    buffer << ",\"committedBtreeIndex\":{\"rebuilds\":"
-           << committed_btree_index_rebuild_count_.load(std::memory_order_relaxed)
-           << ",\"trackedRecords\":" << committed_btree_index_by_key_.size()
-           << ",\"trackedInodes\":" << committed_btree_inode_key_by_object_id_.size()
-           << ",\"rebuildUs\":" << committed_btree_index_rebuild_perf_.total_us.load(std::memory_order_relaxed)
-           << "}";
     buffer << ",";
     append_counter(buffer, "ensureRootState", ensure_root_state_perf_);
-    buffer << ",\"commitBtreeRollback\":{\"fullSnapshots\":"
-           << commit_btree_full_snapshot_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"commitPreflight\":{\"inodeGraphSkips\":"
-           << commit_inode_graph_validation_skip_count_.load(std::memory_order_relaxed)
-           << ",\"projectedBtreeStateSkips\":"
-           << commit_projected_btree_validation_skip_count_.load(std::memory_order_relaxed)
-           << ",\"freshIngestOverlayOnly\":"
-           << commit_fresh_ingest_overlay_preflight_count_.load(std::memory_order_relaxed)
-           << ",\"fullObjectSweeps\":"
-           << commit_full_object_preflight_sweep_count_.load(std::memory_order_relaxed)
-           << ",\"objectMapIndexLookups\":"
-           << commit_object_map_preflight_index_lookup_count_.load(std::memory_order_relaxed)
-           << ",\"freshIngestPhysicalOrderFastPaths\":"
-           << commit_fresh_ingest_physical_order_fast_path_count_.load(std::memory_order_relaxed)
-           << ",\"freshIngestPhysicalSetFallbacks\":"
-           << commit_fresh_ingest_physical_set_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"freshIngestMappingRecheckSkips\":"
-           << commit_fresh_ingest_mapping_recheck_skip_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"pendingAllocationValidation\":{\"sortedPasses\":"
-           << pending_allocation_validation_sorted_count_.load(std::memory_order_relaxed)
-           << ",\"fallbackScans\":"
-           << pending_allocation_validation_fallback_scan_count_.load(std::memory_order_relaxed)
-           << ",\"committedSortedReuse\":"
-           << pending_allocation_validation_committed_sorted_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"committedIndexFallbacks\":"
-           << pending_allocation_validation_committed_index_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"pendingSortedReuse\":"
-           << pending_allocation_validation_pending_sorted_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"pendingIndexReuse\":"
-           << pending_allocation_validation_pending_index_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"pendingSortFallbacks\":"
-           << pending_allocation_validation_pending_sort_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"commitExtentFast\":"
-           << commit_extent_fast_validation_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"projectedSpacemanValidation\":{\"fast\":"
-           << projected_spaceman_validation_fast_count_.load(std::memory_order_relaxed)
-           << ",\"full\":"
-           << projected_spaceman_validation_full_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"commitExtentRollback\":{\"workingFreeSnapshots\":"
-           << commit_extent_working_free_snapshot_count_.load(std::memory_order_relaxed)
-           << ",\"workingFreeLocalRollbacks\":"
-           << commit_extent_working_free_local_rollback_count_.load(std::memory_order_relaxed)
-           << "}";
     buffer << ",\"mutationWorkingFreeRollback\":{\"workingFreeSnapshots\":"
            << mutation_working_free_snapshot_count_.load(std::memory_order_relaxed)
            << ",\"workingFreeLocalUndos\":"
@@ -8307,42 +3056,6 @@ std::string MetadataStore::PerformanceJson() const
            << ",\"localResizes\":"
            << pending_spaceman_allocation_index_local_resize_count_.load(std::memory_order_relaxed)
            << ",\"trackedAllocations\":" << pending_spaceman_allocation_index_.size()
-           << "}";
-    buffer << ",\"chunkedCheckpointSelection\":{\"attempts\":"
-           << chunked_checkpoint_selection_count_.load(std::memory_order_relaxed)
-           << ",\"indexedWritableChecks\":"
-           << checkpoint_slot_validation_indexed_count_.load(std::memory_order_relaxed)
-           << ",\"fallbackWritableChecks\":"
-           << checkpoint_slot_validation_fallback_scan_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"checkpointBlockIndices\":{\"cacheHits\":"
-           << checkpoint_block_index_cache_hit_count_.load(std::memory_order_relaxed)
-           << ",\"cacheBuilds\":"
-           << checkpoint_block_index_cache_build_count_.load(std::memory_order_relaxed)
-           << ",\"bypassBuilds\":"
-           << checkpoint_block_index_cache_bypass_build_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"checkpointFamilyBatch\":{\"count\":"
-           << checkpoint_family_batch_count_.load(std::memory_order_relaxed)
-           << ",\"writes\":" << checkpoint_family_batch_write_count_.load(std::memory_order_relaxed)
-           << "}";
-    const auto checkpoint_serialization_capacity =
-        static_cast<std::uint64_t>(object_map_checkpoint_serialization_buffer_.capacity()) +
-        static_cast<std::uint64_t>(spaceman_checkpoint_serialization_buffer_.capacity()) +
-        static_cast<std::uint64_t>(inode_checkpoint_serialization_buffer_.capacity()) +
-        static_cast<std::uint64_t>(btree_checkpoint_serialization_buffer_.capacity()) +
-        static_cast<std::uint64_t>(replay_checkpoint_serialization_buffer_.capacity());
-    buffer << ",\"checkpointSerializationBuffers\":{\"growths\":"
-           << checkpoint_serialization_buffer_growth_count_.load(std::memory_order_relaxed)
-           << ",\"reuses\":"
-           << checkpoint_serialization_buffer_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"capacityBytes\":" << checkpoint_serialization_capacity
-           << "}";
-    buffer << ",\"checkpointWritePadding\":{\"pads\":"
-           << checkpoint_write_pad_count_.load(std::memory_order_relaxed)
-           << ",\"padBytes\":" << checkpoint_write_pad_bytes_.load(std::memory_order_relaxed)
-           << ",\"partialMaterializations\":"
-           << checkpoint_write_partial_materialization_count_.load(std::memory_order_relaxed)
            << "}";
     buffer << ",\"preparedPayloadRangeWrites\":{\"singleExtentDirect\":"
            << prepared_payload_single_extent_direct_write_count_.load(std::memory_order_relaxed)
@@ -8359,98 +3072,15 @@ std::string MetadataStore::PerformanceJson() const
            << ",\"bytes\":"
            << committed_read_extent_snapshot_cache_bytes_
            << "}";
-    buffer << ",\"payloadWriteAlignment\":{\"tailZeroPads\":"
-           << payload_tail_zero_pad_count_.load(std::memory_order_relaxed)
-           << ",\"tailZeroPadBytes\":"
-           << payload_tail_zero_pad_bytes_.load(std::memory_order_relaxed)
-           << ",\"rangeMaterializedChunks\":"
-           << payload_range_materialized_chunk_count_.load(std::memory_order_relaxed)
-           << ",\"rangeMaterializedChunkBytes\":"
-           << payload_range_materialized_chunk_bytes_.load(std::memory_order_relaxed)
-           << ",\"rangeMaterializedBufferResizes\":"
-           << payload_range_materialized_buffer_resize_count_.load(std::memory_order_relaxed)
-           << ",\"rangeMaterializedBufferReuses\":"
-           << payload_range_materialized_buffer_reuse_count_.load(std::memory_order_relaxed)
-           << ",\"windowBatches\":"
-           << payload_window_batch_count_.load(std::memory_order_relaxed)
-           << ",\"windowBatchBytes\":"
-           << payload_window_batch_bytes_.load(std::memory_order_relaxed)
-           << ",\"orderedFastPaths\":"
-           << pending_payload_write_order_fast_count_.load(std::memory_order_relaxed)
-           << ",\"sorts\":"
-           << pending_payload_write_sort_count_.load(std::memory_order_relaxed)
-           << ",\"writeViewReserveExtraPasses\":"
-           << pending_payload_write_reserve_extra_pass_count_.load(std::memory_order_relaxed)
-           << ",\"writeViewReserveExtraEntries\":"
-           << pending_payload_write_reserve_extra_entry_count_.load(std::memory_order_relaxed)
-           << ",\"coalesceInPlacePasses\":"
-           << pending_payload_write_coalesce_in_place_count_.load(std::memory_order_relaxed)
-           << ",\"coalescedEntries\":"
-           << pending_payload_write_coalesced_entry_count_.load(std::memory_order_relaxed)
-           << "}";
     buffer << ",\"pendingPayloadRanges\":{\"localMerges\":"
            << pending_payload_range_local_merge_count_.load(std::memory_order_relaxed)
            << ",\"fullMerges\":"
            << pending_payload_range_full_merge_count_.load(std::memory_order_relaxed)
            << "}";
-    buffer << ",\"committedSpacemanApply\":{\"full\":"
-           << committed_spaceman_apply_count_.load(std::memory_order_relaxed)
-           << ",\"local\":" << committed_spaceman_apply_local_count_.load(std::memory_order_relaxed)
-           << ",\"freeFull\":"
-           << committed_spaceman_free_apply_count_.load(std::memory_order_relaxed)
-           << ",\"freeLocal\":"
-           << committed_spaceman_free_apply_local_count_.load(std::memory_order_relaxed)
-           << ",\"freeLocalInPlace\":"
-           << committed_spaceman_free_apply_in_place_count_.load(std::memory_order_relaxed)
-           << ",\"freeFullVerifies\":"
-           << committed_spaceman_free_verify_full_count_.load(std::memory_order_relaxed)
-           << ",\"freeFullVerifySkips\":"
-           << committed_spaceman_free_verify_skip_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"committedSpacemanRollback\":{\"fullSnapshots\":"
-           << committed_spaceman_full_snapshot_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"spacemanCheckpoint\":{\"fastPath\":"
-           << spaceman_checkpoint_fast_path_count_.load(std::memory_order_relaxed)
-           << ",\"normalizeFallback\":"
-           << spaceman_checkpoint_normalize_fallback_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"objectMapCheckpoint\":{\"orderRebuilds\":"
-           << object_map_checkpoint_order_rebuild_count_.load(std::memory_order_relaxed)
-           << ",\"orderCacheHits\":"
-           << object_map_checkpoint_order_cache_hit_count_.load(std::memory_order_relaxed)
-           << ",\"orderDeltaUpdates\":"
-           << object_map_checkpoint_order_delta_update_count_.load(std::memory_order_relaxed)
-           << ",\"orderDeltaFallbacks\":"
-           << object_map_checkpoint_order_delta_fallback_count_.load(std::memory_order_relaxed)
-           << "}";
     buffer << ",\"inodeCheckpoint\":{\"orderRebuilds\":"
            << inode_checkpoint_order_rebuild_count_.load(std::memory_order_relaxed)
            << ",\"orderCacheHits\":"
            << inode_checkpoint_order_cache_hit_count_.load(std::memory_order_relaxed)
-           << ",\"orderDeltaUpdates\":"
-           << inode_checkpoint_order_delta_update_count_.load(std::memory_order_relaxed)
-           << ",\"orderDeltaFallbacks\":"
-           << inode_checkpoint_order_delta_fallback_count_.load(std::memory_order_relaxed)
-           << ",\"sizeCacheHits\":"
-           << inode_checkpoint_size_cache_hit_count_.load(std::memory_order_relaxed)
-           << "}";
-    buffer << ",\"btreeCheckpoint\":{\"sizePreScans\":"
-           << btree_checkpoint_size_prescan_count_.load(std::memory_order_relaxed)
-           << "}";
-    const auto checkpoint_delta_shadow_bytes =
-        checkpoint_delta_shadow_bytes_.load(std::memory_order_relaxed);
-    const auto checkpoint_delta_shadow_full_bytes =
-        checkpoint_delta_shadow_full_bytes_.load(std::memory_order_relaxed);
-    buffer << ",\"checkpointDeltaShadow\":{\"count\":"
-           << checkpoint_delta_shadow_count_.load(std::memory_order_relaxed)
-           << ",\"records\":" << checkpoint_delta_shadow_record_count_.load(std::memory_order_relaxed)
-           << ",\"bytes\":" << checkpoint_delta_shadow_bytes
-           << ",\"fullCheckpointBytes\":" << checkpoint_delta_shadow_full_bytes
-           << ",\"ratioTimes1000\":"
-           << (checkpoint_delta_shadow_full_bytes == 0
-               ? 0
-               : (checkpoint_delta_shadow_bytes * 1000) / checkpoint_delta_shadow_full_bytes)
            << "}";
     std::uint64_t committed_extent_file_count = 0;
     std::uint64_t committed_extent_count = 0;
@@ -8511,14 +3141,15 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutation(
 MetadataStore::CommitStatus MetadataStore::CheckPendingAppleCapacity(
     const std::vector<std::uint64_t>& required_checkpoint_xids)
 {
-    return CheckPendingAppleCapacity(required_checkpoint_xids, nullptr, false, true);
+    return CheckPendingAppleCapacity(required_checkpoint_xids, nullptr);
 }
 
 MetadataStore::CommitStatus MetadataStore::CheckPendingAppleCapacity(
     const std::vector<std::uint64_t>& required_checkpoint_xids,
-    std::shared_ptr<PreparedAppleMetadataPlan>* out_prepared, bool accepted_worker_handoff, bool compact_plain_layout)
+    std::shared_ptr<PreparedAppleMetadataPlan>* out_prepared)
 {
     if (out_prepared) out_prepared->reset();
+    last_capacity_plan_blocks_.reset();
     if (immutable_snapshot_view_) return CommitStatus::NotWritable;
     if (!authoritative_apple_checkpoint_view_ || pending_mutations_.empty()) return CommitStatus::NothingToCommit;
     auto pins = required_checkpoint_xids;
@@ -8526,7 +3157,7 @@ MetadataStore::CommitStatus MetadataStore::CheckPendingAppleCapacity(
     // retention even though acceptance has not happened yet.
     const auto xid = authoritative_apple_checkpoint_view_->container.superblock.xid;
     if (std::find(pins.begin(), pins.end(), xid) == pins.end()) pins.push_back(xid);
-    return CommitApplePendingMutations(pins, true, out_prepared, {}, accepted_worker_handoff, nullptr, nullptr, compact_plain_layout);
+    return CommitApplePendingMutations(pins, true, out_prepared);
 }
 
 MetadataStore::MutationStatus MetadataStore::PreflightNativeCapacityMutation(const MutationRequest& request,
@@ -8564,6 +3195,10 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
     bool capacity_preview, std::span<const MutationRequest> capacity_tail,
     const std::vector<std::uint64_t>& capacity_pins)
 {
+    // The folder's own spelling counts: Windows writes the folders of a new name in capitals.
+    const auto path_below = [](const InodeRecord& folder, const std::wstring& name) {
+        return (IsRootPath(folder.full_path) ? std::wstring() : folder.full_path) + L"\\" + name;
+    };
     ScopedPerfTimer perf_scope(apply_mutation_perf_);
 
     if (out_unlink_outcome) out_unlink_outcome->reset();
@@ -8611,8 +3246,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             return L"SetAllocationSize";
         case MutationOperation::RestoreDirectoryFromSymbolicLink:
             return L"RestoreDirectoryFromSymbolicLink";
-        case MutationOperation::CloneFile:
-            return L"CloneFile";
         case MutationOperation::RewriteCompressedContent:
             return L"RewriteCompressedContent";
         default:
@@ -8635,64 +3268,14 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
     if (!request.inline_payload.empty() && request.operation != MutationOperation::SetExtendedAttribute &&
         request.operation != MutationOperation::SetInodeMetadata &&
         request.operation != MutationOperation::RewriteCompressedContent &&
-        request.operation != MutationOperation::CloneFile &&
         request.operation != MutationOperation::RenameVolume &&
-        request.operation != MutationOperation::CreateSnapshot && request.operation != MutationOperation::DeleteSnapshot &&
-        request.operation != MutationOperation::SetVolumeQuotaReserve &&
-        request.operation != MutationOperation::RepairVolumeFileCount)
+        request.operation != MutationOperation::SetVolumeQuotaReserve)
     {
         return reject(L"AttributePayloadOnOtherMutation");
     }
 
-    if (std::any_of(pending_mutations_.begin(),pending_mutations_.end(),[](const auto& m){return m.operation==MutationOperation::CloneFile;}))
-        return reject(L"CloneRequiresIsolatedTransaction");
-    if (std::any_of(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& m) {
-            return m.operation == MutationOperation::RenameVolume || m.operation == MutationOperation::SetVolumeQuotaReserve || m.operation == MutationOperation::RepairVolumeFileCount; }))
+    if (pending_mutations_.Has(MutationOperation::RenameVolume) || pending_mutations_.Has(MutationOperation::SetVolumeQuotaReserve))
         return reject(L"VolumeRenameRequiresIsolatedTransaction");
-    if (std::any_of(pending_mutations_.begin(),pending_mutations_.end(),[](const auto& m){return m.operation==MutationOperation::CreateSnapshot||m.operation==MutationOperation::DeleteSnapshot;}))
-        return reject(L"SnapshotRuntimeRequiresIsolatedTransaction");
-    if (request.operation==MutationOperation::CreateSnapshot||request.operation==MutationOperation::DeleteSnapshot) {
-        std::string error;
-        if(!pending_mutations_.empty()||!CanUseAppleTransactionWriter()||!ValidateSnapshotMutation(*this,request,error))return reject(L"SnapshotRuntimePreimageInvalid");
-        if(capacity_preview) {
-            if(!capacity_tail.empty())return MutationStatus::UnsupportedOperation;
-            NativeSnapshotIntent intent;AppleVolumeTransactionPlan plan;
-            if(DecodeNativeSnapshotIntent(request.inline_payload,intent)&&PlanSnapshotRuntimeCheckpoint(*this,*authoritative_apple_checkpoint_view_,intent,capacity_pins,plan,error))return MutationStatus::Applied;
-            return MutationStatus::CapacityBlocked;
-        }
-        pending_mutations_.push_back(request);pending_mutation_path_key_cache_.emplace_back();
-        if(out_staged_payload_identity)*out_staged_payload_identity={request.object_id,request.generation};
-        return MutationStatus::Applied;
-    }
-    if (request.operation == MutationOperation::RepairVolumeFileCount)
-    {
-        std::string error;
-        if (!pending_mutations_.empty() || !CanUseAppleTransactionWriter() ||
-            !ValidateCountRepairMutation(*this, request, error))
-            return reject(L"CountRepairPreimageInvalid");
-        last_mutation_failure_reason_.clear();
-        if (capacity_preview)
-        {
-            if (!capacity_tail.empty()) return MutationStatus::UnsupportedOperation;
-            NativeCountRepair rename;
-            AppleVolumeTransactionPlan plan;
-            auto pins = capacity_pins;
-            pins.push_back(checkpoint_xid_);
-            MetadataStoreDeviceSource source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-                ? &authoritative_apple_checkpoint_view_->container.superblock : nullptr);
-            if (DecodeNativeCountRepair(request.inline_payload, rename) &&
-                PlanCountRepairCheckpoint(source, *authoritative_apple_checkpoint_view_, rename, pins, plan, error))
-                return MutationStatus::Applied;
-            return error == "AppleSpacemanMainPoolExhausted" || error == "AppleVolumeQuotaExceeded" ||
-                error == "AppleVolumeSiblingReserveProtected" || error == "AppleVolumeReserveCapacityProtected"
-                ? MutationStatus::CapacityBlocked : MutationStatus::UnsupportedOperation;
-        }
-        pending_mutations_.push_back(request);
-        pending_mutation_path_key_cache_.emplace_back();
-        if (out_staged_payload_identity)
-            *out_staged_payload_identity = {request.object_id, request.generation};
-        return MutationStatus::Applied;
-    }
     if (request.operation == MutationOperation::RenameVolume || request.operation == MutationOperation::SetVolumeQuotaReserve)
     {
         std::string error;
@@ -8707,8 +3290,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             AppleVolumeTransactionPlan plan;
             auto pins = capacity_pins;
             pins.push_back(checkpoint_xid_);
-            MetadataStoreDeviceSource source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-                ? &authoritative_apple_checkpoint_view_->container.superblock : nullptr);
+            MetadataStoreDeviceSource source(*device_, known_chunks_);
             if (DecodeNativeVolumeMetadata(request.inline_payload, rename) &&
                 PlanVolumeMetadataCheckpoint(source, *authoritative_apple_checkpoint_view_, rename, pins, plan, error))
                 return MutationStatus::Applied;
@@ -8716,18 +3298,17 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 error == "AppleVolumeSiblingReserveProtected" || error == "AppleVolumeReserveCapacityProtected"
                 ? MutationStatus::CapacityBlocked : MutationStatus::UnsupportedOperation;
         }
-        pending_mutations_.push_back(request);
-        pending_mutation_path_key_cache_.emplace_back();
+        AddPendingMutation(request);
         if (out_staged_payload_identity)
             *out_staged_payload_identity = {request.object_id, request.generation};
         return MutationStatus::Applied;
     }
     last_mutation_failure_reason_.clear();
-    const auto rewrite = std::find_if(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& mutation) {
-        return mutation.operation == MutationOperation::RewriteCompressedContent;
-    });
-    if (rewrite != pending_mutations_.end())
+    if (pending_mutations_.Has(MutationOperation::RewriteCompressedContent))
     {
+        const auto rewrite = std::find_if(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& mutation) {
+            return mutation.operation == MutationOperation::RewriteCompressedContent;
+        });
         const auto target = LookupWorkingInodeByPath(request.path);
         // Host content times may precede or follow a write, but never the
         // conversion. The normal staging path still binds replay identity.
@@ -8853,16 +3434,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         std::uint64_t object_id = 0;
         std::optional<std::vector<PreparedPayloadRange>> previous;
     };
-    struct PendingBtreeRecordRestoreEntry
-    {
-        std::size_t index = 0;
-        BtreeRecord previous;
-    };
-    struct PendingBtreeRecordEraseRestoreEntry
-    {
-        std::size_t index = 0;
-        BtreeRecord erased;
-    };
     alignas(std::max_align_t) std::array<std::byte, 24 * 1024> mutation_undo_storage{};
     std::pmr::monotonic_buffer_resource mutation_undo_resource(
         mutation_undo_storage.data(),
@@ -8873,7 +3444,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         std::size_t pending_object_map_updates_size = 0;
         std::size_t pending_spaceman_allocations_size = 0;
         std::size_t pending_spaceman_deallocations_size = 0;
-        std::size_t pending_btree_records_size = 0;
         std::uint64_t working_next_ephemeral_extent = 0;
         bool working_free_extents_sanitized = false;
         bool pending_spaceman_untracked_free_extent_delta = false;
@@ -8888,15 +3458,12 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         std::pmr::vector<PendingAllocationResizeRestoreEntry> resized_pending_allocations;
         std::pmr::vector<PreparedPayloadRangesRestoreEntry> prepared_payload_range_restores;
         std::pmr::vector<PendingWrittenRangesRestoreEntry> pending_written_range_restores;
-        std::pmr::vector<PendingBtreeRecordRestoreEntry> pending_btree_record_restores;
-        std::pmr::vector<PendingBtreeRecordEraseRestoreEntry> erased_pending_btree_records;
         std::optional<std::pmr::unordered_set<std::uint64_t>> inode_restore_ids;
         std::optional<std::pmr::unordered_set<std::wstring>> path_index_restore_keys;
         std::optional<std::pmr::unordered_set<std::uint64_t>> pending_object_map_restore_ids;
         std::optional<std::pmr::unordered_set<std::uint64_t>> read_extent_restore_ids;
         std::optional<std::pmr::unordered_set<std::uint64_t>> prepared_payload_range_restore_ids;
         std::optional<std::pmr::unordered_set<std::uint64_t>> pending_written_range_restore_ids;
-        std::optional<std::pmr::unordered_set<std::size_t>> pending_btree_record_restore_indexes;
         std::optional<std::pmr::unordered_set<DirectoryLinkRestoreKey, DirectoryLinkRestoreKeyHash>> directory_link_restore_keys;
         std::pmr::vector<ExtentAllocator::ContiguousAllocationUndo> working_spaceman_allocation_undos;
         std::pmr::vector<ExtentAllocator::AddFreeExtentUndo> working_spaceman_free_extent_add_undos;
@@ -8908,7 +3475,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             std::size_t pending_object_map_updates_size_value,
             std::size_t pending_spaceman_allocations_size_value,
             std::size_t pending_spaceman_deallocations_size_value,
-            std::size_t pending_btree_records_size_value,
             std::uint64_t working_next_ephemeral_extent_value,
             bool working_free_extents_sanitized_value,
             bool pending_spaceman_untracked_free_extent_delta_value,
@@ -8917,7 +3483,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
               pending_object_map_updates_size(pending_object_map_updates_size_value),
               pending_spaceman_allocations_size(pending_spaceman_allocations_size_value),
               pending_spaceman_deallocations_size(pending_spaceman_deallocations_size_value),
-              pending_btree_records_size(pending_btree_records_size_value),
               working_next_ephemeral_extent(working_next_ephemeral_extent_value),
               working_free_extents_sanitized(working_free_extents_sanitized_value),
               pending_spaceman_untracked_free_extent_delta(pending_spaceman_untracked_free_extent_delta_value),
@@ -8932,8 +3497,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
               resized_pending_allocations(resource),
               prepared_payload_range_restores(resource),
               pending_written_range_restores(resource),
-              pending_btree_record_restores(resource),
-              erased_pending_btree_records(resource),
               working_spaceman_allocation_undos(resource),
               working_spaceman_free_extent_add_undos(resource)
         {
@@ -8945,7 +3508,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         pending_object_map_updates_.size(),
         pending_spaceman_allocations_.size(),
         pending_spaceman_deallocations_.size(),
-        pending_btree_records_.size(),
         working_next_ephemeral_extent_,
         working_free_extents_sanitized_,
         pending_spaceman_untracked_free_extent_delta_,
@@ -9153,64 +3715,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             });
         track_restored_uint64(object_id, undo_log.pending_written_range_restore_ids);
     };
-    const auto remember_pending_btree_record = [&](std::size_t index)
-    {
-        if (index >= undo_log.pending_btree_records_size ||
-            index >= pending_btree_records_.size())
-        {
-            return;
-        }
-        if (undo_log.pending_btree_record_restore_indexes.has_value())
-        {
-            mutation_restore_dedupe_hash_fast_path_count_.fetch_add(1, std::memory_order_relaxed);
-            if (undo_log.pending_btree_record_restore_indexes->find(index) !=
-                undo_log.pending_btree_record_restore_indexes->end())
-            {
-                return;
-            }
-        }
-        else if (undo_log.pending_btree_record_restores.size() >= kMutationRestoreHashThreshold)
-        {
-            undo_log.pending_btree_record_restore_indexes.emplace(&mutation_undo_resource);
-            undo_log.pending_btree_record_restore_indexes->reserve(undo_log.pending_btree_record_restores.size() + 1);
-            for (const auto& entry : undo_log.pending_btree_record_restores)
-            {
-                undo_log.pending_btree_record_restore_indexes->insert(entry.index);
-            }
-            mutation_restore_dedupe_hash_fast_path_count_.fetch_add(1, std::memory_order_relaxed);
-            if (undo_log.pending_btree_record_restore_indexes->find(index) !=
-                undo_log.pending_btree_record_restore_indexes->end())
-            {
-                return;
-            }
-        }
-        else
-        {
-            if (std::any_of(
-                    undo_log.pending_btree_record_restores.begin(),
-                    undo_log.pending_btree_record_restores.end(),
-                    [&](const PendingBtreeRecordRestoreEntry& entry) { return entry.index == index; }))
-            {
-                return;
-            }
-        }
-
-        undo_log.pending_btree_record_restores.push_back({ index, pending_btree_records_[index] });
-        if (undo_log.pending_btree_record_restore_indexes.has_value())
-        {
-            undo_log.pending_btree_record_restore_indexes->insert(index);
-        }
-    };
-    const auto remember_erased_pending_btree_record = [&](std::size_t index)
-    {
-        if (index >= undo_log.pending_btree_records_size ||
-            index >= pending_btree_records_.size())
-        {
-            return;
-        }
-
-        undo_log.erased_pending_btree_records.push_back({ index, pending_btree_records_[index] });
-    };
     const auto clear_prepared_payload_ranges = [&](std::uint64_t object_id)
     {
         remember_prepared_payload_ranges(object_id);
@@ -9322,7 +3826,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
     const auto set_working_inode = [&](const InodeRecord& inode)
     {
         remember_inode(inode.object_id);
-        working_inodes_[inode.object_id] = inode;
+        working_inodes_.Edit(inode.object_id) = inode;
     };
     const auto erase_working_inode = [&](std::uint64_t object_id)
     {
@@ -9332,7 +3836,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
     const auto mutable_working_inode = [&](std::uint64_t object_id) -> InodeRecord&
     {
         remember_inode(object_id);
-        return working_inodes_[object_id];
+        return working_inodes_.Edit(object_id);
     };
     const auto remove_working_directory_link = [&](std::uint64_t parent_object_id, const std::wstring& entry_name)
     {
@@ -9733,14 +4237,12 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
     // Successful coalescers can overwrite or reorder existing requests. A
     // preview must restore that exact stream, not merely truncate appends.
     std::optional<decltype(pending_mutations_)> preview_requests;
-    std::optional<decltype(pending_mutation_path_key_cache_)> preview_path_keys;
     const auto preview_next_object_id = next_generated_object_id_;
     const bool reserve_replay_create_id = identity_bound && authoritative_apple_checkpoint_view_ &&
         (request.operation == MutationOperation::CreateFile || request.operation == MutationOperation::CreateDirectory);
     if (capacity_preview)
     {
         preview_requests.emplace(pending_mutations_);
-        preview_path_keys.emplace(pending_mutation_path_key_cache_);
     }
     const auto finish_capacity_preview = [&]() -> MutationStatus
     {
@@ -9763,21 +4265,16 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 return;
             }
 
-            if (request.operation == MutationOperation::CloneFile || reserve_replay_create_id)
+            if (reserve_replay_create_id)
                 next_generated_object_id_ = preview_next_object_id;
             if (preview_requests)
             {
-                pending_mutations_.swap(*preview_requests);
-                pending_mutation_path_key_cache_.swap(*preview_path_keys);
+                pending_mutations_ = std::move(*preview_requests);
                 next_generated_object_id_ = preview_next_object_id;
             }
             else if (pending_mutations_.size() > undo_log.pending_mutations_size)
             {
-                pending_mutations_.resize(undo_log.pending_mutations_size);
-                if (pending_mutation_path_key_cache_.size() > pending_mutations_.size())
-                {
-                    pending_mutation_path_key_cache_.resize(pending_mutations_.size());
-                }
+                pending_mutations_.Truncate(undo_log.pending_mutations_size);
             }
             if (pending_object_map_updates_.size() > undo_log.pending_object_map_updates_size)
             {
@@ -9793,44 +4290,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 undo_log.pending_spaceman_untracked_free_extent_delta;
             pending_spaceman_released_existing_allocation_ =
                 undo_log.pending_spaceman_released_existing_allocation;
-            bool rebuild_pending_btree_index = false;
-            const auto erased_pending_btree_records_count = undo_log.erased_pending_btree_records.size();
-            const auto pending_btree_records_size_before_erase =
-                erased_pending_btree_records_count > undo_log.pending_btree_records_size
-                    ? 0
-                    : undo_log.pending_btree_records_size - erased_pending_btree_records_count;
-            if (pending_btree_records_.size() > pending_btree_records_size_before_erase)
-            {
-                pending_btree_records_.resize(pending_btree_records_size_before_erase);
-                rebuild_pending_btree_index = true;
-            }
-            std::sort(
-                undo_log.erased_pending_btree_records.begin(),
-                undo_log.erased_pending_btree_records.end(),
-                [](const PendingBtreeRecordEraseRestoreEntry& lhs, const PendingBtreeRecordEraseRestoreEntry& rhs)
-                {
-                    return lhs.index < rhs.index;
-                });
-            for (const auto& restore : undo_log.erased_pending_btree_records)
-            {
-                const auto index = std::min(restore.index, pending_btree_records_.size());
-                pending_btree_records_.insert(
-                    pending_btree_records_.begin() + static_cast<std::ptrdiff_t>(index),
-                    restore.erased);
-                rebuild_pending_btree_index = true;
-            }
-            for (const auto& restore : undo_log.pending_btree_record_restores)
-            {
-                if (restore.index < pending_btree_records_.size())
-                {
-                    pending_btree_records_[restore.index] = restore.previous;
-                    rebuild_pending_btree_index = true;
-                }
-            }
-            if (rebuild_pending_btree_index)
-            {
-                RebuildPendingBtreeFileMetadataIndex();
-            }
             for (const auto& restore : undo_log.pending_object_map_restores)
             {
                 auto existing_index = pending_object_map_update_index_.find(restore.object_id);
@@ -9950,7 +4409,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             {
                 if (restore.previous.has_value())
                 {
-                    working_inodes_[restore.object_id] = restore.previous.value();
+                    working_inodes_.Edit(restore.object_id) = restore.previous.value();
                 }
                 else
                 {
@@ -9963,122 +4422,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             RebuildPendingPayloadSummary();
             RebuildPendingCloseDelaySummary();
         }};
-    const auto stage_pending_btree_record = [&](BtreeRecord record)
-    {
-        if (!record.tombstone && record.kind == BtreeRecordKind::Inode)
-        {
-            DecodedBtreeInode decoded{};
-            if (DecodeBtreeInodeRecord(record, decoded) && !decoded.is_directory)
-            {
-                auto existing = pending_btree_file_inode_index_.find(decoded.object_id);
-                if (existing != pending_btree_file_inode_index_.end() &&
-                    existing->second < pending_btree_records_.size())
-                {
-                    const auto existing_index = existing->second;
-                    DecodedBtreeInode existing_decoded{};
-                    const auto& existing_record = pending_btree_records_[existing_index];
-                    if (!existing_record.tombstone &&
-                        existing_record.kind == BtreeRecordKind::Inode &&
-                        DecodeBtreeInodeRecord(existing_record, existing_decoded) &&
-                        !existing_decoded.is_directory &&
-                        existing_decoded.object_id == decoded.object_id)
-                    {
-                        remember_pending_btree_record(existing_index);
-                        UntrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                        pending_btree_records_[existing_index] = std::move(record);
-                        TrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                        return;
-                    }
-                }
-            }
-        }
-        else if (record.tombstone && record.kind == BtreeRecordKind::FileExtent)
-        {
-            constexpr std::size_t kExpectedExtentKeyBytes = 1 + 8 + 8;
-            std::uint64_t object_id = 0;
-            std::uint64_t logical_offset = 0;
-            if (record.key.size() == kExpectedExtentKeyBytes &&
-                TryReadLe64(record.key, 1, object_id) &&
-                TryReadLe64(record.key, 9, logical_offset) &&
-                object_id != 0)
-            {
-                const PendingBtreeExtentKey key{ object_id, logical_offset };
-                auto existing = pending_btree_file_extent_index_.find(key);
-                if (existing != pending_btree_file_extent_index_.end() &&
-                    existing->second < pending_btree_records_.size())
-                {
-                    const auto existing_index = existing->second;
-                    remember_pending_btree_record(existing_index);
-                    UntrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                    pending_btree_records_[existing_index] = std::move(record);
-                    TrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                    return;
-                }
-            }
-        }
-        else if (!record.tombstone && record.kind == BtreeRecordKind::FileExtent)
-        {
-            DecodedBtreeExtent decoded{};
-            if (DecodeBtreeExtentRecord(record, decoded))
-            {
-                const PendingBtreeExtentKey key{ decoded.object_id, decoded.logical_offset };
-                auto existing = pending_btree_file_extent_index_.find(key);
-                if (existing != pending_btree_file_extent_index_.end() &&
-                    existing->second < pending_btree_records_.size())
-                {
-                    const auto existing_index = existing->second;
-                    DecodedBtreeExtent existing_decoded{};
-                    const auto& existing_record = pending_btree_records_[existing_index];
-                    if (!existing_record.tombstone &&
-                        existing_record.kind == BtreeRecordKind::FileExtent &&
-                        DecodeBtreeExtentRecord(existing_record, existing_decoded) &&
-                        existing_decoded.object_id == decoded.object_id &&
-                        existing_decoded.logical_offset == decoded.logical_offset)
-                    {
-                        remember_pending_btree_record(existing_index);
-                        UntrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                        pending_btree_records_[existing_index] = std::move(record);
-                        TrackPendingBtreeRecordIndex(pending_btree_records_[existing_index], existing_index);
-                        return;
-                    }
-                }
-            }
-        }
-
-        StagePendingBtreeRecord(std::move(record));
-    };
-    const auto stage_inode_record = [&](const InodeRecord& inode, bool tombstone)
-    {
-        stage_pending_btree_record(BtreeMutationCodec::EncodeInodeRecord(
-            inode.object_id,
-            inode.parent_object_id,
-            inode.name,
-            inode.is_directory,
-            inode.logical_size,
-            inode.data_physical_address,
-            inode.timestamp_utc,
-            tombstone ? target_xid : inode.xid,
-            tombstone));
-    };
-    const auto stage_directory_record = [&](std::uint64_t parent_object_id, const std::wstring& name, std::uint64_t child_object_id, bool tombstone)
-    {
-        stage_pending_btree_record(BtreeMutationCodec::EncodeDirectoryRecord(
-            parent_object_id,
-            name,
-            child_object_id,
-            target_xid,
-            tombstone));
-    };
-    const auto stage_extent_record = [&](std::uint64_t object_id, std::uint64_t logical_offset, std::uint64_t physical_address, std::uint64_t extent_bytes, bool tombstone)
-    {
-        stage_pending_btree_record(BtreeMutationCodec::EncodeExtentRecord(
-            object_id,
-            logical_offset,
-            physical_address,
-            extent_bytes,
-            target_xid,
-            tombstone));
-    };
     const auto stage_file_extents = [&](std::uint64_t object_id, const std::vector<FileExtent>& extents) -> bool
     {
         remember_read_extents(object_id);
@@ -10093,15 +4436,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
 
         working_read_extents_[object_id] = extents;
         pending_read_extent_updates_[object_id] = extents;
-        for (const auto& extent : extents)
-        {
-            stage_extent_record(
-                object_id,
-                extent.logical_offset,
-                extent.physical_address,
-                extent.bytes,
-                false);
-        }
         return true;
     };
     const auto try_consume_free_extent_for_pending_extension =
@@ -10186,13 +4520,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             remember_read_extents(object_id);
             clear_prepared_payload_ranges(object_id);
             const auto updated_extent_bytes = std::max(extent.bytes, required_logical_size);
-            const bool extent_changed = updated_extent_bytes != extent.bytes;
             extent.bytes = updated_extent_bytes;
             working_read_extents_[object_id] = extents_it->second;
-            if (extent_changed)
-            {
-                stage_extent_record(object_id, 0, extent.physical_address, extent.bytes, false);
-            }
             return true;
         }
 
@@ -10270,7 +4599,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         clear_prepared_payload_ranges(object_id);
         extent.bytes = next_reserved;
         working_read_extents_[object_id] = extents_it->second;
-        stage_extent_record(object_id, 0, extent.physical_address, extent.bytes, false);
         return true;
     };
     const auto stage_committed_file_extents_for_removal = [&](const InodeRecord& inode) -> bool
@@ -10282,35 +4610,13 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         {
             return false;
         }
-        for (const auto& extent : extents->file_extents)
-        {
-            stage_extent_record(
-                inode.object_id,
-                extent.logical_offset,
-                extent.physical_address,
-                extent.bytes,
-                true);
-        }
         working_read_extents_.erase(inode.object_id);
         pending_read_extent_updates_.erase(inode.object_id);
         return true;
     };
-    const auto stage_committed_file_extent_tombstones = [&](std::uint64_t object_id, const std::vector<FileExtent>& extents)
-    {
-        for (const auto& extent : extents)
-        {
-            stage_extent_record(
-                object_id,
-                extent.logical_offset,
-                extent.physical_address,
-                extent.bytes,
-                true);
-        }
-    };
     const auto stage_retained_committed_file_extents_for_removal =
-        [&](std::uint64_t object_id, const std::vector<FileExtent>& extents)
+        [&](const std::vector<FileExtent>& extents)
     {
-        stage_committed_file_extent_tombstones(object_id, extents);
         for (const auto& extent : extents)
         {
             if (extent.physical_address != 0 && !StageSpacemanDeallocation(extent.physical_address, extent.bytes))
@@ -10352,6 +4658,61 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         return allocation.physical_address == allocation_it->first &&
                PhysicalRangeContains(allocation.physical_address, allocation.bytes, physical_address, bytes);
     };
+    // A saved file that keeps growing: only the new end needs space.
+    // Keeps the blocks a file already has, saved or waiting, and adds only
+    // what is missing at its end. Apple's layout is built when saving, so an
+    // uneven end or a write into saved blocks needs nothing reserved here.
+    const auto try_append_file_extent = [&](const InodeRecord& inode, std::uint64_t required_bytes) -> bool
+    {
+        const auto object_id = inode.object_id;
+        const auto found = pending_read_extent_updates_.find(object_id);
+        std::vector<FileExtent> extents;
+        if (found != pending_read_extent_updates_.end())
+        {
+            extents = found->second;
+            // The old test layout keeps what it reserved, so it only adds to blocks not saved yet.
+            if (extents.empty() || (!CanUseAppleTransactionWriter() && (extents.size() < 2 ||
+                    !std::ranges::all_of(extents, [&](const FileExtent& extent) {
+                        return pending_allocation_contains_range(extent.physical_address, extent.bytes); })))) return false;
+        }
+        else
+        {
+            if (!CanUseAppleTransactionWriter()) return false;
+            auto saved = CommittedFileExtentsForMutation(inode);
+            if (!saved || saved->file_extents.empty()) return false;
+            extents = std::move(saved->file_extents);
+            extents.back().bytes = AlignExtentBytes(extents.back().bytes);
+        }
+        std::uint64_t end = 0;
+        for (const auto& extent : extents)
+        {
+            if (extent.logical_offset != end || extent.physical_address == 0 || extent.bytes == 0 ||
+                extent.bytes > UINT64_MAX - end) return false;
+            end += extent.bytes;
+        }
+        if (required_bytes <= end) return stage_file_extents(object_id, extents);
+        auto& last = extents.back();
+        const auto in_last = required_bytes - last.logical_offset;
+        if (pending_allocation_contains_range(last.physical_address, in_last)) last.bytes = in_last;
+        else
+        {
+            // Reserve ahead, so that a long run of small appends takes few extents.
+            const auto missing = required_bytes - end;
+            auto tail = allocate_file_extents(StreamingGrowthReservationBytes(AlignExtentBytes(last.bytes), AlignExtentBytes(missing)));
+            if (!tail || tail->empty()) tail = allocate_file_extents(missing);
+            if (!tail || tail->empty()) return false;
+            for (const auto& extent : *tail)
+            {
+                if (!stage_spaceman_allocation(extent.physical_address, extent.bytes)) return false;
+                if (end >= required_bytes) continue;
+                const auto used = (std::min)(extent.bytes, required_bytes - end);
+                extents.push_back({end, extent.physical_address, used});
+                end += used;
+            }
+            if (end < required_bytes) return false;
+        }
+        return stage_file_extents(object_id, extents);
+    };
     const auto try_stage_partial_committed_overwrite = [&](const InodeRecord& inode,
                                                              std::uint64_t previous_size,
                                                              std::uint64_t offset,
@@ -10363,14 +4724,17 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             return PartialCommittedOverwriteResult::NotApplicable;
         }
 
-        const auto request_end = offset + length;
+        auto request_end = offset + length;
         if (request_end > previous_size || block_size_ == 0)
         {
             return PartialCommittedOverwriteResult::NotApplicable;
         }
 
         const auto block_bytes = static_cast<std::uint64_t>(block_size_);
-        if ((offset % block_bytes) != 0 || (length % block_bytes) != 0)
+        // The Apple writer saves whole blocks and reads the untouched part of
+        // them itself, so only the touched blocks need new space.
+        const bool whole_blocks = CanUseAppleTransactionWriter();
+        if (!whole_blocks && ((offset % block_bytes) != 0 || (length % block_bytes) != 0))
         {
             return PartialCommittedOverwriteResult::NotApplicable;
         }
@@ -10379,6 +4743,21 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         if (!source.has_value() || source->file_extents.empty())
         {
             return PartialCommittedOverwriteResult::NotApplicable;
+        }
+        auto stored_size = previous_size;
+        if (whole_blocks)
+        {
+            const auto& last = source->file_extents.back();
+            if (last.logical_offset > (std::numeric_limits<std::uint64_t>::max() - last.bytes) ||
+                last.logical_offset + last.bytes < previous_size)
+            {
+                return PartialCommittedOverwriteResult::NotApplicable;
+            }
+            stored_size = last.logical_offset + last.bytes;
+            offset -= offset % block_bytes;
+            const auto rest = request_end % block_bytes;
+            request_end = rest == 0 || stored_size - request_end < block_bytes - rest
+                ? (rest == 0 ? request_end : stored_size) : request_end + (block_bytes - rest);
         }
 
         std::vector<FileExtent> final_extents;
@@ -10392,8 +4771,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             if (extent.bytes == 0 || extent.physical_address == 0 ||
                 extent.logical_offset != covered_until ||
                 extent.logical_offset > (std::numeric_limits<std::uint64_t>::max() - extent.bytes) ||
-                extent.logical_offset >= previous_size ||
-                extent.bytes > (previous_size - extent.logical_offset) ||
+                extent.logical_offset >= stored_size ||
+                extent.bytes > (stored_size - extent.logical_offset) ||
                 (extent.logical_offset % block_bytes) != 0 ||
                 (extent.physical_address % block_bytes) != 0 ||
                 extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
@@ -10495,7 +4874,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             covered_until = extent_end;
         }
 
-        if (!intersects_request || covered_until != previous_size)
+        if (!intersects_request || covered_until != stored_size)
         {
             return PartialCommittedOverwriteResult::NotApplicable;
         }
@@ -10510,12 +4889,11 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             }
             final_coverage += extent.bytes;
         }
-        if (final_coverage != previous_size)
+        if (final_coverage != stored_size)
         {
             return PartialCommittedOverwriteResult::Failed;
         }
 
-        stage_committed_file_extent_tombstones(inode.object_id, replaced_committed_extents);
         for (const auto& extent : replaced_committed_extents)
         {
             if (extent.physical_address != 0 && !StageSpacemanDeallocation(extent.physical_address, extent.bytes))
@@ -10594,201 +4972,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
 
         return stage_file_extents(inode.object_id, combined);
     };
-    const auto remove_pending_file_extent_records = [&](std::uint64_t object_id)
-    {
-        const auto compact_pending_btree_records = [&](std::span<const std::size_t> removal_indices)
-        {
-            if (removal_indices.empty())
-            {
-                return;
-            }
-
-            for (const auto record_index : removal_indices)
-            {
-                if (record_index >= pending_btree_records_.size())
-                {
-                    return;
-                }
-            }
-            for (const auto record_index : removal_indices)
-            {
-                remember_erased_pending_btree_record(record_index);
-                UntrackPendingBtreeRecordIndex(pending_btree_records_[record_index], record_index);
-            }
-
-            std::size_t removal_cursor = 0;
-            std::size_t output_index = 0;
-            for (std::size_t input_index = 0; input_index < pending_btree_records_.size(); ++input_index)
-            {
-                if (removal_cursor < removal_indices.size() &&
-                    removal_indices[removal_cursor] == input_index)
-                {
-                    ++removal_cursor;
-                    continue;
-                }
-
-                if (output_index != input_index)
-                {
-                    pending_btree_records_[output_index] = std::move(pending_btree_records_[input_index]);
-                }
-                ++output_index;
-            }
-            pending_btree_records_.resize(output_index);
-
-            const auto adjust_index_after_compaction = [&](std::size_t& index)
-            {
-                const auto removed_before = static_cast<std::size_t>(std::lower_bound(
-                    removal_indices.begin(),
-                    removal_indices.end(),
-                    index) - removal_indices.begin());
-                if (removed_before <= index)
-                {
-                    index -= removed_before;
-                }
-            };
-            for (auto& [_, index] : pending_btree_file_inode_index_)
-            {
-                adjust_index_after_compaction(index);
-            }
-            for (auto& [_, index] : pending_btree_file_extent_index_)
-            {
-                adjust_index_after_compaction(index);
-            }
-            pending_btree_file_metadata_local_erase_count_.fetch_add(
-                static_cast<std::uint64_t>(removal_indices.size()),
-                std::memory_order_relaxed);
-        };
-        std::vector<std::size_t> removal_indices;
-        if (auto offsets_it = pending_btree_file_extent_offsets_by_object_.find(object_id);
-            offsets_it != pending_btree_file_extent_offsets_by_object_.end())
-        {
-            if (offsets_it->second.size() == 1)
-            {
-                const auto logical_offset = *offsets_it->second.begin();
-                const PendingBtreeExtentKey key{ object_id, logical_offset };
-                const auto extent_it = pending_btree_file_extent_index_.find(key);
-                bool index_valid = extent_it != pending_btree_file_extent_index_.end() &&
-                                   extent_it->second < pending_btree_records_.size();
-                if (index_valid)
-                {
-                    DecodedBtreeExtent decoded{};
-                    const auto& record = pending_btree_records_[extent_it->second];
-                    index_valid = !record.tombstone &&
-                                  record.kind == BtreeRecordKind::FileExtent &&
-                                  DecodeBtreeExtentRecord(record, decoded) &&
-                                  decoded.object_id == object_id &&
-                                  decoded.logical_offset == logical_offset;
-                }
-                if (const auto record_count_it = pending_btree_file_extent_record_count_by_object_.find(object_id);
-                    record_count_it == pending_btree_file_extent_record_count_by_object_.end() ||
-                    record_count_it->second != 1)
-                {
-                    index_valid = false;
-                }
-
-                if (index_valid)
-                {
-                    const std::array<std::size_t, 1> single_removal{ extent_it->second };
-                    compact_pending_btree_records(single_removal);
-                    return;
-                }
-            }
-
-            std::vector<std::pair<std::size_t, PendingBtreeExtentKey>> indexed_extents;
-            indexed_extents.reserve(offsets_it->second.size());
-            bool index_valid = true;
-            for (const auto logical_offset : offsets_it->second)
-            {
-                const PendingBtreeExtentKey key{ object_id, logical_offset };
-                const auto extent_it = pending_btree_file_extent_index_.find(key);
-                if (extent_it == pending_btree_file_extent_index_.end() ||
-                    extent_it->second >= pending_btree_records_.size())
-                {
-                    index_valid = false;
-                    break;
-                }
-
-                DecodedBtreeExtent decoded{};
-                const auto& record = pending_btree_records_[extent_it->second];
-                if (record.tombstone ||
-                    record.kind != BtreeRecordKind::FileExtent ||
-                    !DecodeBtreeExtentRecord(record, decoded) ||
-                    decoded.object_id != object_id ||
-                    decoded.logical_offset != logical_offset)
-                {
-                    index_valid = false;
-                    break;
-                }
-                indexed_extents.emplace_back(extent_it->second, key);
-            }
-            if (const auto record_count_it = pending_btree_file_extent_record_count_by_object_.find(object_id);
-                record_count_it == pending_btree_file_extent_record_count_by_object_.end() ||
-                record_count_it->second != indexed_extents.size())
-            {
-                index_valid = false;
-            }
-
-            if (index_valid)
-            {
-                std::sort(
-                    indexed_extents.begin(),
-                    indexed_extents.end(),
-                    [](const auto& lhs, const auto& rhs)
-                    {
-                        return lhs.first > rhs.first;
-                    });
-
-                std::optional<std::size_t> previous_index;
-                for (const auto& [record_index, key] : indexed_extents)
-                {
-                    if (previous_index.has_value() && *previous_index == record_index)
-                    {
-                        index_valid = false;
-                        break;
-                    }
-                    previous_index = record_index;
-                    if (record_index >= pending_btree_records_.size())
-                    {
-                        index_valid = false;
-                        break;
-                    }
-                }
-            }
-
-            if (index_valid)
-            {
-                removal_indices.reserve(indexed_extents.size());
-                for (const auto& [record_index, key] : indexed_extents)
-                {
-                    removal_indices.push_back(record_index);
-                }
-                std::sort(removal_indices.begin(), removal_indices.end());
-                removal_indices.erase(
-                    std::unique(removal_indices.begin(), removal_indices.end()),
-                    removal_indices.end());
-                compact_pending_btree_records(removal_indices);
-                return;
-            }
-        }
-
-        removal_indices.clear();
-        for (std::size_t record_index = 0; record_index < pending_btree_records_.size(); ++record_index)
-        {
-            const auto& record = pending_btree_records_[record_index];
-            if (record.kind != BtreeRecordKind::FileExtent)
-            {
-                continue;
-            }
-
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded) || decoded.object_id != object_id)
-            {
-                continue;
-            }
-            removal_indices.push_back(record_index);
-        }
-        compact_pending_btree_records(removal_indices);
-    };
 
     // Deletion and replacement share one alias-aware unlink operation. The
     // caller's undo log owns all namespace, inode and extent changes.
@@ -10821,7 +5004,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         const auto removed_link = working_directory_links_[index->second];
         remove_working_directory_link(removed_link.parent_object_id, removed_link.entry_name);
         erase_working_path_index(entry_key);
-        stage_directory_record(removed_link.parent_object_id, removed_link.entry_name, snapshot.object_id, true);
         if (after_unlink_hook_for_tests_ && !after_unlink_hook_for_tests_())
         {
             return MutationStatus::AllocationFailed;
@@ -10876,7 +5058,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 remaining.name_utf8 = replacement->entry_name_utf8;
                 remaining.full_path = std::move(replacement_path);
             }
-            stage_inode_record(remaining, false);
             return stage_object_map_update(remaining.object_id, remaining.data_physical_address, remaining.logical_size)
                 ? MutationStatus::Applied : MutationStatus::AllocationFailed;
         }
@@ -10892,9 +5073,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 {
                     return MutationStatus::AllocationFailed;
                 }
-                remove_pending_file_extent_records(snapshot.object_id);
                 clear_pending_written_ranges(snapshot.object_id);
-                if (!stage_retained_committed_file_extents_for_removal(snapshot.object_id, retained_committed_extents))
+                if (!stage_retained_committed_file_extents_for_removal(retained_committed_extents))
                 {
                     return MutationStatus::AllocationFailed;
                 }
@@ -10904,14 +5084,12 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 return MutationStatus::AllocationFailed;
             }
         }
-        stage_inode_record(snapshot, true);
         return stage_object_map_update(snapshot.object_id, 0, 0)
             ? MutationStatus::Applied : MutationStatus::AllocationFailed;
     };
 
     switch (request.operation)
     {
-    case MutationOperation::CloneFile:
     case MutationOperation::CreateFile:
     case MutationOperation::CreateDirectory:
     {
@@ -10993,14 +5171,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             }
         }
 
-        const bool cloning=request.operation==MutationOperation::CloneFile;
-        MutationRequest validated;
-        if(cloning && (!identity_bound || request.offset || request.length!=request.inline_payload.size() ||
-            request.replace_if_exists || request.timestamp_utc || !pending_mutations_.empty() ||
-            !PrepareNativeClone(request.secondary_path,request.path,validated) || validated.object_id!=request.object_id ||
-            validated.generation!=request.generation || validated.inline_payload!=request.inline_payload))
-            return reject(L"NativeCloneSourceMismatch");
-        InodeRecord inode=cloning ? *LookupCommittedInodeByPath(request.secondary_path) : InodeRecord{};
+        InodeRecord inode{};
         inode.object_id = identity_bound
             ? request.object_id
             : replacement_id ? *replacement_id : ResolveUniqueObjectId(normalized_path);
@@ -11012,7 +5183,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         inode.parent_object_id = parent_inode->object_id;
         inode.name = leaf_name;
         inode.name_utf8 = *encoded_leaf_name.value;
-        inode.full_path = normalized_path;
+        inode.full_path = path_below(*parent_inode, leaf_name);
         inode.is_directory = request.operation == MutationOperation::CreateDirectory;
         inode.node_type = inode.is_directory ? NodeType::Directory : NodeType::RegularFile;
         if (CanUseAppleTransactionWriter())
@@ -11024,25 +5195,9 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         }
         inode.directory_symlink_metadata_safe = inode.is_directory && CanUseAppleTransactionWriter() &&
             !committed_inodes_.contains(inode.object_id);
-        if(!cloning) {
-            inode.logical_size = 0;
-            if (!inode.is_directory && CanUseAppleTransactionWriter()) inode.allocation_size = 0;
-            inode.data_physical_address = 0;
-        } else {
-            inode.mode=LookupCommittedInodeByPath(request.secondary_path)->mode;
-            inode.link_count=1;
-            NativeCloneProof proof;
-            if(!DecodeNativeClone(request.inline_payload,proof))return reject(L"NativeCloneProofInvalid");
-            std::vector<FileExtent> extents;
-            for(const auto& record:proof.records)if((catalog::ReadU64LE(record.key,0).value()>>60)==kAppleFsRecordTypeFileExtent){
-                AppleFileExtentRecord extent;
-                if(!DecodeAppleFileExtentRecord(record,extent,block_size_))return reject(L"NativeCloneExtentInvalid");
-                extents.push_back({extent.logical_address,extent.physical_block*block_size_,extent.length_bytes});
-            }
-            std::sort(extents.begin(),extents.end(),[](const auto& a,const auto& b){return a.logical_offset<b.logical_offset;});
-            if(extents.empty() || !stage_file_extents(inode.object_id,extents))return reject(L"NativeCloneExtentInvalid");
-            inode.data_physical_address=extents.front().physical_address;
-        }
+        inode.logical_size = 0;
+        if (!inode.is_directory && CanUseAppleTransactionWriter()) inode.allocation_size = 0;
+        inode.data_physical_address = 0;
         inode.xid = target_xid;
 
         set_working_inode(inode);
@@ -11058,11 +5213,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         {
             return MutationStatus::AllocationFailed;
         }
-        stage_inode_record(inode, false);
-        stage_directory_record(inode.parent_object_id, inode.name, inode.object_id, false);
         resolved_mutation_object_id = inode.object_id;
         set_staged_identity(inode.object_id, inode.xid);
-        if(cloning) next_generated_object_id_=inode.object_id+1;
         if (reserve_replay_create_id)
         {
             // Replayed IDs must reserve the same namespace as normal creates,
@@ -11087,7 +5239,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         inode.bsd_flags &= ~kAppleBsdCompressedFlag;
         inode.allocation_size = AlignExtentBytes(inode.logical_size);
         inode.xid = target_xid;
-        stage_inode_record(inode, false);
         resolved_mutation_object_id = inode.object_id;
         set_staged_identity(inode.object_id, inode.xid);
         break;
@@ -11153,7 +5304,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             (!previous_extent_is_pending && !pending_extents_cover_request)))
         {
             if (can_extend_pending_extents &&
-                try_extend_single_pending_file_extent(inode_ref.object_id, target_storage_size))
+                (try_extend_single_pending_file_extent(inode_ref.object_id, target_storage_size) ||
+                    try_append_file_extent(inode_ref, target_storage_size)))
             {
                 next_physical = pending_read_extent_updates_.at(inode_ref.object_id).front().physical_address;
             }
@@ -11183,6 +5335,13 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 {
                     next_physical = pending_read_extent_updates_.at(inode_ref.object_id).front().physical_address;
                 }
+                else if (partial_overwrite_result == PartialCommittedOverwriteResult::NotApplicable &&
+                         !pending_read_extent_updates_.contains(inode_ref.object_id) &&
+                         !previous_extent_is_pending && previous_size > 0 &&
+                         try_append_file_extent(inode_ref, target_storage_size))
+                {
+                    next_physical = pending_read_extent_updates_.at(inode_ref.object_id).front().physical_address;
+                }
                 else
                 {
                     if (partial_overwrite_result == PartialCommittedOverwriteResult::Failed)
@@ -11201,9 +5360,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                     }
                     if (old_extents_were_pending)
                     {
-                        remove_pending_file_extent_records(inode_ref.object_id);
                         if (!stage_retained_committed_file_extents_for_removal(
-                                inode_ref.object_id,
                                 retained_committed_extents))
                         {
                             return MutationStatus::AllocationFailed;
@@ -11274,11 +5431,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 return MutationStatus::AllocationFailed;
             }
         }
-        if (!native_sparse && !working_read_extents_.contains(inode_ref.object_id))
-        {
-            stage_extent_record(inode_ref.object_id, 0, inode_ref.data_physical_address, inode_ref.logical_size, false);
-        }
-        stage_inode_record(inode_ref, false);
         (void)CoalescePendingWriteMutation(
             inode_ref.object_id,
             request,
@@ -11300,15 +5452,14 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 inode_ref.xid == 0 ? inode_ref.object_id : inode_ref.xid,
             };
         }
-        CoalescePendingBtreeFileMetadata(inode_ref.object_id);
         if (capacity_preview)
         {
             const auto admission = finish_capacity_preview();
             if (admission != MutationStatus::Applied) return admission;
         }
         mutation_applied = !capacity_preview;
+        if (mutation_applied) pending_mutations_.NoteContent(inode_ref);
         return MutationStatus::Applied;
-        break;
     }
     case MutationOperation::SetAllocationSize:
     case MutationOperation::SetFileSize:
@@ -11381,7 +5532,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 // Retain a zeroed tail so later regrowth cannot expose truncated bytes.
                 if (rewrite_tail)
                     mark_pending_written_range(object_id, retained_end / block_size_ * block_size_, retained_end % block_size_);
-                stage_inode_record(next, false);
                 resolved_mutation_object_id = next.object_id;
                 set_staged_identity(next.object_id, next.xid);
             }
@@ -11427,10 +5577,8 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                     {
                         return MutationStatus::AllocationFailed;
                     }
-                    remove_pending_file_extent_records(inode_ref.object_id);
                     clear_pending_written_ranges(inode_ref.object_id);
                     if (!stage_retained_committed_file_extents_for_removal(
-                            inode_ref.object_id,
                             retained_committed_extents))
                     {
                         return MutationStatus::AllocationFailed;
@@ -11467,9 +5615,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 }
                 if (old_extents_were_pending)
                 {
-                    remove_pending_file_extent_records(inode_ref.object_id);
                     if (!stage_retained_committed_file_extents_for_removal(
-                            inode_ref.object_id,
                             retained_committed_extents))
                     {
                         return MutationStatus::AllocationFailed;
@@ -11523,6 +5669,16 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                 inode_ref.data_physical_address = extents->front().physical_address;
             }
         }
+        if (const auto dirty = pending_written_ranges_.find(inode_ref.object_id);
+            new_logical_size < inode_ref.logical_size && dirty != pending_written_ranges_.end())
+        {
+            // What was written past the new end is gone, also if the file grows again later.
+            auto kept = dirty->second;
+            std::erase_if(kept, [&](const auto& range) { return range.offset >= new_logical_size; });
+            for (auto& range : kept) range.bytes = (std::min)(range.bytes, new_logical_size - range.offset);
+            remember_pending_written_ranges(inode_ref.object_id);
+            ReplacePendingWrittenRanges(inode_ref.object_id, std::move(kept));
+        }
         inode_ref.logical_size = new_logical_size;
         if (inode_ref.allocation_size.has_value())
             inode_ref.allocation_size = storage_size == 0 ? 0 : AlignExtentBytes(storage_size);
@@ -11531,7 +5687,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         {
             return MutationStatus::AllocationFailed;
         }
-        stage_inode_record(inode_ref, false);
         pending_mutation_recorded = !allocation_request &&
             CoalescePendingSetFileSizeMutation(inode_ref.object_id, request, &path_key);
         if (pending_mutation_recorded && !preserve_committed_extents_for_same_size)
@@ -11612,6 +5767,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             return reject(L"RenameDirectoryIntoSelf");
         }
 
+        const auto destination_path = path_below(*destination_parent, destination_leaf_name);
         const auto* destination_inode = LookupWorkingInodeByCanonicalPathKeyView(secondary_key_storage);
         const auto destination_is_same_object = destination_inode != nullptr &&
                                                 destination_inode->object_id == inode->object_id;
@@ -11692,18 +5848,13 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
                     descendant_renames.push_back(DescendantRename{
                         object_id,
                         child_path,
-                        normalized_secondary + L"\\" + child_path.substr(source_prefix.size()) });
+                        destination_path + L"\\" + child_path.substr(source_prefix.size()) });
                 }
             }
         }
 
         remove_working_directory_link(source_link.parent_object_id, source_link.entry_name);
         erase_working_path_index(source_path_key);
-        stage_directory_record(
-            source_link.parent_object_id,
-            source_link.entry_name,
-            inode->object_id,
-            true);
 
         auto& inode_ref = mutable_working_inode(inode->object_id);
         const auto source_is_primary =
@@ -11715,7 +5866,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             inode_ref.parent_object_id = destination_parent->object_id;
             inode_ref.name = destination_leaf_name;
             inode_ref.name_utf8 = *encoded_destination_name.value;
-            inode_ref.full_path = normalized_secondary;
+            inode_ref.full_path = destination_path;
         }
         inode_ref.xid = target_xid;
         set_working_path_index(destination_path_key, inode_ref.object_id);
@@ -11728,12 +5879,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             source_link.sibling_id,
             source_link.date_added,
             source_link.flags);
-        stage_directory_record(
-            destination_parent->object_id,
-            destination_leaf_name,
-            inode_ref.object_id,
-            false);
-        stage_inode_record(inode_ref, false);
 
         for (const auto& rename : descendant_renames)
         {
@@ -11751,7 +5896,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
             {
                 return MutationStatus::AllocationFailed;
             }
-            stage_inode_record(descendant_inode, false);
         }
 
         if (!stage_object_map_update(inode_ref.object_id, inode_ref.data_physical_address, inode_ref.logical_size))
@@ -11794,7 +5938,19 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         }
         if (inode->is_directory && HasWorkingChildren(inode->object_id))
         {
-            return reject(L"DeleteDirectoryNotEmpty");
+            // Name the first remaining entries: the failure report is the only
+            // evidence of which child the working view still holds.
+            std::wstring reason = L"DeleteDirectoryNotEmpty";
+            std::size_t named = 0;
+            for (const auto& link : working_directory_links_)
+            {
+                if (link.parent_object_id != inode->object_id) continue;
+                reason += named == 0 ? L": " : L", ";
+                if (++named > 3) { reason += L"..."; break; }
+                reason += link.entry_name + L"#" + std::to_wstring(link.child_object_id);
+            }
+            if (named == 0) reason += L": index-only";
+            return reject(reason.c_str());
         }
 
         const auto inode_snapshot = *inode;
@@ -11852,9 +6008,7 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         inode_ref.xid = target_xid;
         inode_ref.timestamp_utc = request.timestamp_utc;
         inode_ref.modification_time_utc = request.timestamp_utc;
-        stage_inode_record(inode_ref, false);
         pending_mutation_recorded = CoalescePendingBasicInfoMutation(inode_ref.object_id, request, &path_key);
-        CoalescePendingBtreeFileMetadata(inode_ref.object_id);
         resolved_mutation_object_id = inode_ref.object_id;
         set_staged_identity(inode_ref.object_id, inode_ref.xid);
         break;
@@ -11890,8 +6044,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         if (patch.mask & InodeMetadataPatch::ChangeTime) updated.change_time_utc = patch.change_time_utc;
         if (patch.mask & InodeMetadataPatch::AccessTime) updated.access_time_utc = patch.access_time_utc;
         updated.xid = target_xid;
-        stage_inode_record(updated, false);
-        CoalescePendingBtreeFileMetadata(updated.object_id);
         resolved_mutation_object_id = updated.object_id;
         set_staged_identity(updated.object_id, updated.xid);
         break;
@@ -11948,7 +6100,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         auto& inode_ref = mutable_working_inode(inode->object_id);
         inode_ref.xid = target_xid;
         if (request.timestamp_utc != 0) inode_ref.change_time_utc = request.timestamp_utc;
-        stage_inode_record(inode_ref, false);
         set_staged_identity(inode_ref.object_id, inode_ref.xid);
         break;
     }
@@ -12044,7 +6195,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         // the reader refuses (AppleCommitReopenFailed).
         inode_ref.internal_flags |= kAppleInodeHasUncompressedSize;
         inode_ref.xid = target_xid;
-        stage_inode_record(inode_ref, false);
         resolved_mutation_object_id = inode_ref.object_id;
         set_staged_identity(inode_ref.object_id, inode_ref.xid);
         break;
@@ -12079,7 +6229,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         inode_ref.allocation_size.reset();
         inode_ref.data_physical_address = 0;
         inode_ref.xid = target_xid;
-        stage_inode_record(inode_ref, false);
         resolved_mutation_object_id = inode_ref.object_id;
         set_staged_identity(inode_ref.object_id, inode_ref.xid);
         break;
@@ -12115,7 +6264,6 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         inode_ref.allocation_size = 0;
         inode_ref.data_physical_address = 0;
         inode_ref.xid = target_xid;
-        stage_inode_record(inode_ref, false);
         resolved_mutation_object_id = inode_ref.object_id;
         set_staged_identity(inode_ref.object_id, inode_ref.xid);
         break;
@@ -12126,23 +6274,17 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
 
     if (!pending_mutation_recorded)
     {
-        pending_mutations_.push_back(request);
+        AddPendingMutation(request);
         if (request.operation == MutationOperation::SetExtendedAttribute ||
             request.operation == MutationOperation::RemoveExtendedAttribute ||
             request.operation == MutationOperation::SetInodeMetadata ||
             request.operation == MutationOperation::SetAllocationSize ||
+            // A save has to know how short a file was in between: see NativeSparseRetainedSize.
+            (request.operation == MutationOperation::SetFileSize && resolved_mutation_object_id) ||
             request.operation == MutationOperation::RestoreDirectoryFromSymbolicLink)
         {
-            pending_mutations_.back().object_id = *resolved_mutation_object_id;
-            pending_mutations_.back().generation = target_xid;
+            pending_mutations_.BindLast(*resolved_mutation_object_id, target_xid);
         }
-        if (request.operation == MutationOperation::SetFileSize && resolved_mutation_object_id &&
-            IsCommittedNativeSparseFile(*resolved_mutation_object_id))
-        {
-            pending_mutations_.back().object_id = *resolved_mutation_object_id;
-            pending_mutations_.back().generation = target_xid;
-        }
-        pending_mutation_path_key_cache_.emplace_back();
         TrackPendingPayloadSummaryMutation(
             request,
             normalized_path,
@@ -12171,6 +6313,12 @@ MetadataStore::MutationStatus MetadataStore::ApplyMutationCore(
         if (admission != MutationStatus::Applied) return admission;
     }
     mutation_applied = !capacity_preview;
+    if (mutation_applied && (request.operation == MutationOperation::CreateFile || request.operation == MutationOperation::Write ||
+        request.operation == MutationOperation::SetFileSize || request.operation == MutationOperation::SetAllocationSize))
+    {
+        if (const auto* inode = LookupWorkingInodeByCanonicalPathKeyView(path_key))
+            pending_mutations_.NoteContent(*inode);
+    }
     if (out_unlink_outcome) *out_unlink_outcome = std::move(staged_unlink_outcome);
     return MutationStatus::Applied;
 }
@@ -12188,30 +6336,12 @@ struct MetadataStore::PreparedAppleMetadataPlan
     AppleCheckpointPublicationPlan publication;
     std::vector<MutationRequest> mutations;
     bool consumed = false;
-    bool accepted_snapshot_atime = false;
-
-    static bool AtimePending(const std::deque<MutationRequest>& pending)
-    {
-        return !pending.empty() && std::all_of(pending.begin(), pending.end(), [](const auto& mutation) {
-            InodeMetadataPatch patch;
-            return mutation.operation == MutationOperation::SetInodeMetadata &&
-                DecodeInodeMetadataPatch(mutation.inline_payload, patch) && patch.mask == InodeMetadataPatch::AccessTime &&
-                mutation.offset == 0 && mutation.length == mutation.inline_payload.size() && mutation.timestamp_utc == 0 &&
-                !mutation.replace_if_exists && mutation.secondary_path.empty() && !mutation.expected_unlink_outcome &&
-                mutation.deferred_payload.empty() && !mutation.deferred_payload_bound;
-        });
-    }
-
-    static bool AtimeRequest(const AppleVolumeTransactionRequest& request)
-    {
-        return MetadataOnly(request) && !request.file_count_delta && !request.directory_count_delta &&
-            !request.symlink_count_delta && !request.other_object_count_delta;
-    }
+    bool only_changed_objects = false; // how the request and the publication were made
 
     static bool MetadataOnly(const AppleVolumeTransactionRequest& request)
     {
         return !request.volume_reserve_quota && request.data_writes.empty() &&
-            request.clones.empty() && request.compression_rewrites.empty() &&
+            request.compression_rewrites.empty() &&
             request.released_data_blocks.empty();
     }
 
@@ -12239,7 +6369,7 @@ struct MetadataStore::PreparedAppleMetadataPlan
         return contains(left, right) && contains(right, left);
     }
 
-    bool MatchesMutations(const std::deque<MutationRequest>& pending) const
+    bool MatchesMutations(const PendingMutationList& pending) const
     {
         return std::equal(mutations.begin(), mutations.end(), pending.begin(), pending.end());
     }
@@ -12290,10 +6420,10 @@ struct MetadataStore::PreparedAppleMetadataPlan
         const auto& published = publication.published_checkpoint;
         if (!charge(sizeof(PreparedAppleMetadataPlan) + 1024) || !bytes(checkpoint) ||
             !bytes(request.required_checkpoint_xids) || !records(request.filesystem_records) ||
-            !bytes(request.data_writes) || !bytes(request.clones) || !bytes(request.compression_rewrites) ||
+            !bytes(request.data_writes) || !bytes(request.compression_rewrites) ||
             !bytes(request.released_data_blocks) || !writes(publication.guard_blocks) ||
             !writes(publication.before_superblock_writes) || !bytes(publication.superblock_write.bytes) ||
-            publication.fusion_tier2_anchor_write || !bytes(published.superblock_bytes) ||
+            !bytes(published.superblock_bytes) ||
             !bytes(published.checkpoint_map_blocks) || !bytes(published.mappings) ||
             !bytes(published.superblock.fs_oids) || !bytes(published.superblock.uuid_hex)) return false;
         if constexpr (requires { pending.capacity(); })
@@ -12314,9 +6444,8 @@ struct MetadataStore::PreparedAppleMetadataPlan
 MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     const std::vector<std::uint64_t>& required_checkpoint_xids, bool capacity_only,
     std::shared_ptr<PreparedAppleMetadataPlan>* out_prepared,
-    std::shared_ptr<PreparedAppleMetadataPlan> prepared, bool accepted_worker_handoff,
-    AppleCheckpointPublicationPlan* retained_replay_plan,
-    const catalog::RandomAccessSource* retained_replay_source, bool compact_plain_layout)
+    std::shared_ptr<PreparedAppleMetadataPlan> prepared,
+    bool only_changed_objects)
 {
     const auto fail = [this](
         CommitStatus status,
@@ -12338,27 +6467,15 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         return status;
     };
 
-    if ((retained_replay_plan == nullptr) != (retained_replay_source == nullptr) ||
-        (retained_replay_plan && (capacity_only || prepared || out_prepared || accepted_worker_handoff)))
-        return fail(CommitStatus::InvariantFailed, "apple-retained-proof-invalid", L"AppleRetainedProofInvalid");
     if (!authoritative_apple_checkpoint_view_.has_value())
     {
         return fail(CommitStatus::NotReady, "apple-checkpoint-missing",
             L"NativeAppleTransactionWriterUnavailable");
     }
-    const auto snapshot_cohort = [&] {
-        if (!authoritative_apple_checkpoint_view_) return false;
-        return std::any_of(authoritative_apple_checkpoint_view_->volumes.begin(), authoritative_apple_checkpoint_view_->volumes.end(),
-            [](const auto& volume) { return volume.object_map.snapshot_tree_oid != 0; });
-    };
-    const auto prepared_profile_current = [&] {
-        return prepared && prepared->accepted_snapshot_atime == UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) &&
-            (!prepared->accepted_snapshot_atime || (snapshot_cohort() && PreparedAppleMetadataPlan::AtimePending(pending_mutations_)));
-    };
     if (prepared)
     {
         if (capacity_only || prepared->consumed || prepared->store != this || prepared->device != device_.get() ||
-            prepared->state_epoch != StateEpoch() || !prepared_profile_current() ||
+            prepared->state_epoch != StateEpoch() ||
             prepared->checkpoint_bytes != authoritative_apple_checkpoint_view_->container.superblock_bytes)
             return fail(CommitStatus::InvariantFailed, "apple-prepared-owner-changed", L"ApplePreparedPlanOwnerChanged", {}, true);
         prepared->consumed = true;
@@ -12369,35 +6486,21 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     }
     // The coordinator supplies an output ticket only for eligible immediate
     // publication. Keep the existing accepted-worker proof path as well.
-    const bool snapshot_handoff = (accepted_worker_handoff || (capacity_only && out_prepared)) &&
-        UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && snapshot_cohort() &&
-        PreparedAppleMetadataPlan::AtimePending(pending_mutations_);
-    const auto planning_source = capacity_only && out_prepared && (!UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) || snapshot_handoff)
+    const auto planning_source = capacity_only && out_prepared
         ? device_->CaptureExclusiveWriteSourceObservation() : std::nullopt;
     const auto planning_state_epoch = StateEpoch();
     const auto prepared_owner_current = [&] {
         return prepared && prepared->store == this && prepared->device == device_.get() &&
-            prepared->state_epoch == StateEpoch() && prepared_profile_current() &&
+            prepared->state_epoch == StateEpoch() &&
             authoritative_apple_checkpoint_view_ &&
             prepared->checkpoint_bytes == authoritative_apple_checkpoint_view_->container.superblock_bytes;
     };
-    if (!capacity_only && !retained_replay_plan && !AllowCommitStage("before-apple-preflight"))
+    if (!capacity_only && !AllowCommitStage("before-apple-preflight"))
     {
         return fail(CommitStatus::InvariantFailed,
             "apple-preflight-stage-blocked",
             L"AppleCommitInterruptedBeforePreflight");
     }
-    if (!ValidateInodeGraphState(
-            committed_inodes_, committed_path_index_,
-            committed_directory_links_, true) ||
-        !ValidateInodeGraphState(
-            working_inodes_, working_path_index_,
-            working_directory_links_, true))
-    {
-        return fail(CommitStatus::InvariantFailed,
-            "apple-inode-graph-invalid", L"AppleCommitInodeGraphInvalid");
-    }
-
     const auto& checkpoint = authoritative_apple_checkpoint_view_.value();
     const auto volume_it = std::find_if(
         checkpoint.volumes.begin(), checkpoint.volumes.end(),
@@ -12411,18 +6514,14 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             "apple-volume-missing", L"AppleCommitVolumeMissing");
     }
     const auto& volume = *volume_it;
-    compact_plain_layout = compact_plain_layout &&
+    const bool compact_plain_layout =
         (volume.superblock.fs_flags & catalog::kFsFlagUnencrypted) &&
-        !SoftwareTransitionMetadataScope::Find(this) && volume.superblock.role_raw != 0x0180 &&
-        std::none_of(checkpoint.volumes.begin(), checkpoint.volumes.end(), [](const auto& v) {
-            return v.object_map.snapshot_tree_oid != 0;
-        });
+        volume.superblock.role_raw != 0x0180;
     const auto name_policy = ApfsNamePolicy::FromIncompatibleFeatures(
         volume.superblock.incompatible_features);
     const auto block_size = checkpoint.container.superblock.block_size;
-    MetadataStoreDeviceSource device_source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint.container.superblock : nullptr);
-    const catalog::RandomAccessSource& source = retained_replay_source ? *retained_replay_source : device_source;
+    MetadataStoreDeviceSource device_source(*device_, known_chunks_);
+    const catalog::RandomAccessSource& source = device_source;
 
     const auto read_tree = [&](
         const catalog::AppleObjectLocation& root,
@@ -12445,11 +6544,234 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     };
 
     std::string apple_error;
+    // Only touched objects can differ from the last save.
+    std::unordered_set<std::uint64_t> every_object;
+    const auto* touched = working_inodes_.Touched();
+    if (!touched)
+    {
+        for (const auto& [id, _] : committed_inodes_) every_object.insert(id);
+        for (const auto& [id, _] : working_inodes_) every_object.insert(id);
+        touched = &every_object;
+    }
+    const auto committed_links = LinksOf(*touched, committed_inodes_, committed_directory_links_, committed_directory_link_index_);
+    const auto working_links = LinksOf(*touched, working_inodes_, working_directory_links_, working_directory_link_index_);
+    const bool everything = touched == &every_object || verify_adopted_changes_for_test_;
+    if ((everything && (!ValidateInodeGraphState(committed_inodes_, committed_path_index_, committed_directory_links_, true) ||
+            !ValidateInodeGraphState(working_inodes_, working_path_index_, working_directory_links_, true))) ||
+        (touched != &every_object && !ValidateTouchedInodes(*touched, committed_links, working_links)))
+        return fail(CommitStatus::InvariantFailed,
+            "apple-inode-graph-invalid", L"AppleCommitInodeGraphInvalid");
+    if (verify_adopted_changes_for_test_ && touched != &every_object)
+        if (const auto id = UntrackedChange())
+            return fail(CommitStatus::InvariantFailed, "apple-untracked-change", L"AppleCommitUntrackedChange", std::to_wstring(id));
+
+    std::unordered_set<std::uint64_t> inode_changes;
+    std::unordered_set<std::uint64_t> drec_changes;
+    std::unordered_set<std::uint64_t> deleted_objects;
+    std::unordered_set<std::uint64_t> symlink_changes;
+    std::unordered_set<std::uint64_t> content_changes =
+        pending_payload_object_ids_;
+    // Sparse staging retains physical addresses: dirty bytes themselves are content changes.
+    for (const auto& [id, ranges] : pending_written_ranges_)
+        if (!ranges.empty() && IsCommittedNativeSparseFile(id) && working_inodes_.contains(id)) content_changes.insert(id);
+    for (const auto& mutation : pending_mutations_)
+        if (mutation.operation == MutationOperation::SetFileSize && IsCommittedNativeSparseFile(mutation.object_id) &&
+            working_inodes_.contains(mutation.object_id)) content_changes.insert(mutation.object_id);
+    inode_changes.reserve(touched->size());
+    std::int64_t file_count_delta = 0, directory_count_delta = 0;
+    for (const auto object_id : *touched)
+    {
+        const auto original = committed_inodes_.find(object_id);
+        const auto current = working_inodes_.find(object_id);
+        const auto* committed = original == committed_inodes_.end() ? nullptr : &original->second;
+        const auto* working = current == working_inodes_.end() ? nullptr : &current->second;
+        for (const auto [inode, sign] : {std::pair{working, 1}, std::pair{committed, -1}})
+            if (inode) (inode->is_directory ? directory_count_delta : file_count_delta) += sign;
+        if (!committed && !working) continue;
+        if (!working) deleted_objects.insert(object_id);
+        if (!working || !committed || !SameProjectedInode(*committed, *working)) inode_changes.insert(object_id);
+        if (working && working->node_type == NodeType::RegularFile &&
+            (committed ? committed->node_type == NodeType::RegularFile &&
+                (committed->logical_size != working->logical_size || committed->allocation_size != working->allocation_size)
+                : working->logical_size != 0 || working->allocation_size.value_or(0) != 0)) content_changes.insert(object_id);
+        const auto is_link = [](const InodeRecord* inode) { return inode && inode->node_type == NodeType::SymbolicLink; };
+        const bool new_type = committed && working && committed->node_type != working->node_type;
+        if (new_type || (committed && working ? is_link(committed) && committed->symlink_target_utf8 != working->symlink_target_utf8
+                : is_link(committed) || is_link(working))) symlink_changes.insert(object_id);
+        if (new_type) drec_changes.insert(object_id);
+    }
+    // Made longer and back again without a write: only its record is new, not its contents.
+    if (compact_plain_layout) std::erase_if(content_changes, [&](auto id) {
+        const auto original = committed_inodes_.find(id);
+        const auto current = working_inodes_.find(id);
+        const auto& changes = pending_mutations_.WithObject(id);
+        const bool same = original != committed_inodes_.end() && current != working_inodes_.end() && !changes.empty() &&
+            original->second.logical_size == current->second.logical_size &&
+            original->second.allocation_size == current->second.allocation_size &&
+            !pending_written_ranges_.contains(id) && !IsCommittedNativeSparseFile(id) &&
+            std::all_of(changes.begin(), changes.end(), [&](auto index) {
+                const auto& change = pending_mutations_[index];
+                return change.operation == MutationOperation::SetInodeMetadata ||
+                    (change.operation == MutationOperation::SetFileSize && change.length >= original->second.logical_size); });
+        if (same) inode_changes.insert(id);
+        return same; });
+
+    using AttributeKey = std::pair<std::uint64_t, std::string>;
+    std::map<AttributeKey, std::optional<AppleXattrRecord>> attribute_changes;
+    std::map<std::uint64_t, CompressionRewrite> compression_rewrites;
+    std::map<std::uint64_t, CommittedFileReadPlan> compression_sources;
+    for (const auto& mutation : pending_mutations_)
+    {
+        if (mutation.operation != MutationOperation::RewriteCompressedContent) continue;
+        MutationRequest validated;
+        CompressionRewrite proof;
+        if (!PrepareCompressionRewrite(mutation.path, validated) ||
+            mutation.inline_payload != validated.inline_payload ||
+            !DecodeCompressionRewrite(mutation.inline_payload, proof) ||
+            !working_inodes_.contains(proof.object) ||
+            working_inodes_.at(proof.object).node_type != NodeType::RegularFile ||
+            working_inodes_.at(proof.object).logical_size > CompressionRewrite::MaxLogicalBytes ||
+            !compression_rewrites.emplace(proof.object, proof).second)
+            return fail(CommitStatus::InvariantFailed, "apple-compression-source-stale", L"CompressionRewriteSourceMismatch");
+        compression_sources.emplace(proof.object, *SnapshotCommittedFileReadPlan(CanonicalPathKeyFromPath(mutation.path)));
+        attribute_changes[{proof.object, "com.apple.decmpfs"}] = std::nullopt;
+        if (CompressionRewrite::UsesResourceFork(proof.type))
+            attribute_changes[{proof.object, "com.apple.ResourceFork"}] = std::nullopt;
+        content_changes.insert(proof.object);
+        inode_changes.insert(proof.object);
+    }
+    const auto compression_owned = [&](const AppleXattrRecord& attribute) {
+        const auto found = compression_rewrites.find(attribute.object_id);
+        return found != compression_rewrites.end() &&
+            (attribute.name_utf8 == "com.apple.decmpfs" ||
+                (CompressionRewrite::UsesResourceFork(found->second.type) && attribute.name_utf8 == "com.apple.ResourceFork"));
+    };
+    const auto independent_attribute = [&](const AppleXattrRecord& attribute, bool deleted = false) {
+        if (IsContentIndependentAttributeForOwner(attribute, deleted)) return true;
+        const auto found = compression_rewrites.find(attribute.object_id);
+        return found != compression_rewrites.end() && !CompressionRewrite::UsesResourceFork(found->second.type) &&
+            attribute.name_utf8 == "com.apple.ResourceFork";
+    };
+    for (const auto& mutation : pending_mutations_)
+    {
+        if (mutation.operation != MutationOperation::SetExtendedAttribute &&
+            mutation.operation != MutationOperation::RemoveExtendedAttribute) continue;
+        if (!working_inodes_.contains(mutation.object_id)) continue;
+        std::string name;
+        if (mutation.object_id == 0 || !WideToUtf8Strict(mutation.secondary_path, name))
+            return fail(CommitStatus::InvariantFailed,
+                "apple-xattr-identity-invalid", L"AppleCommitXattrIdentityInvalid");
+        const AttributeKey key{mutation.object_id, name};
+        if (mutation.operation == MutationOperation::SetExtendedAttribute)
+            attribute_changes[key] = AppleXattrRecord{mutation.object_id, name,
+                kAppleXattrDataEmbedded, mutation.inline_payload};
+        else
+            attribute_changes[key] = std::nullopt;
+        inode_changes.insert(mutation.object_id);
+    }
+
+    for (const auto& [key, attribute] : attribute_changes)
+    {
+        if (key.second == "com.apple.ResourceFork" && !IsResourceForkOwnerSupported(key.first) &&
+            !compression_rewrites.contains(key.first))
+            return fail(CommitStatus::InvariantFailed,
+                "apple-fork-owner-unsupported", L"AppleCommitResourceForkOwnerUnsupported");
+        if (attribute && content_changes.contains(key.first) &&
+            !IsContentIndependentAttributeForOwner(*attribute))
+            return fail(CommitStatus::InvariantFailed,
+                "apple-content-record-unsupported",
+                L"AppleCommitContentExtendedRecordsUnsupported",
+                std::to_wstring(key.first));
+    }
+
+    for (const auto object_id : *touched)
+    {
+        const auto committed = committed_links.find(object_id);
+        const auto working = working_links.find(object_id);
+        if (committed == committed_links.end() && working == working_links.end()) continue;
+        const auto same_link_set = committed != committed_links.end() &&
+            working != working_links.end() &&
+            committed->second.size() == working->second.size() &&
+            std::equal(
+                committed->second.begin(), committed->second.end(),
+                working->second.begin(), working->second.end(),
+                [](const auto& left, const auto& right)
+                {
+                    return SameDirectoryLink(left, right);
+                });
+        if (same_link_set)
+        {
+            continue;
+        }
+        drec_changes.insert(object_id);
+        inode_changes.insert(object_id);
+        if (committed != committed_links.end())
+        {
+            for (const auto& link : committed->second)
+            {
+                inode_changes.insert(link.parent_object_id);
+            }
+        }
+        if (working != working_links.end())
+        {
+            for (const auto& link : working->second)
+            {
+                inode_changes.insert(link.parent_object_id);
+            }
+        }
+    }
+    for (const auto object_id : content_changes)
+    {
+        const auto original = committed_inodes_.find(object_id);
+        const auto working = working_inodes_.find(object_id);
+        if (!compression_rewrites.contains(object_id) && ((original != committed_inodes_.end() &&
+                (original->second.bsd_flags & kAppleBsdCompressedFlag) != 0) ||
+            (working != working_inodes_.end() &&
+                (working->second.bsd_flags & kAppleBsdCompressedFlag) != 0)))
+            return fail(CommitStatus::InvariantFailed,
+                "apple-content-record-unsupported", L"AppleCommitContentExtendedRecordsUnsupported",
+                std::to_wstring(object_id));
+        inode_changes.insert(object_id);
+    }
+
     std::vector<catalog::BtreeRecord> filesystem_records;
     // Explicit resets delimit inclusive phases without changing existing return paths.
     std::optional<ScopedPerfTimer> apple_phase_perf;
     apple_phase_perf.emplace(apple_filesystem_tree_read_perf_);
-    if (!read_tree(volume.root_tree, volume.superblock.omap_oid,
+    // An ordinary volume needs only the records of the objects that change, and the planner then
+    // rewrites only their tree nodes. A ticket's publication belongs to the way it was planned.
+    only_changed_objects = only_changed_objects && compact_plain_layout && (!prepared || prepared->only_changed_objects) &&
+        !LegacyRecordLayoutScope::Active() &&
+        std::none_of(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& mutation) {
+            return mutation.operation == MutationOperation::RenameVolume || mutation.operation == MutationOperation::SetVolumeQuotaReserve;
+        });
+    std::vector<catalog::BtreeRecord> changed_references;
+    if (only_changed_objects)
+    {
+        std::set<std::uint64_t> objects(inode_changes.begin(), inode_changes.end());
+        if (objects.empty()) objects.insert(RootDirectoryObjectId()); // the planner needs a record to write again
+        for (const auto& [key, _] : attribute_changes) objects.insert(key.first);
+        for (const auto id : inode_changes)
+            if (const auto inode = committed_inodes_.find(id); inode != committed_inodes_.end() && inode->second.private_id)
+                objects.insert(inode->second.private_id);
+        std::vector<catalog::BtreeRecord> entries;
+        for (const auto id : drec_changes)
+            if (const auto links = committed_links.find(id); links != committed_links.end())
+                for (const auto& link : links->second)
+                {
+                    AppleDirectoryRecord entry;
+                    entry.parent_id = link.parent_object_id;
+                    entry.file_id = id;
+                    entry.name_utf8 = link.entry_name_utf8;
+                    entries.emplace_back();
+                    if (entry.name_utf8.empty() ||
+                        !EncodeAppleDirectoryRecord(entry, name_policy, entries.back(), apple_error)) only_changed_objects = false;
+                }
+        only_changed_objects = only_changed_objects && ReadPlainVolumeObjects(source, checkpoint, context_.volume_object_id,
+            objects, entries, filesystem_records, changed_references, apple_error);
+        apple_error.clear();
+    }
+    if (!only_changed_objects && !read_tree(volume.root_tree, volume.superblock.omap_oid,
             filesystem_records, apple_error))
     {
         return fail(CommitStatus::InvariantFailed,
@@ -12458,7 +6780,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     }
     apple_phase_perf.reset();
     apple_phase_perf.emplace(apple_record_preparation_perf_);
-    if (volume.file_extent_tree.has_value())
+    if (!only_changed_objects && volume.file_extent_tree.has_value())
     {
         std::vector<catalog::BtreeRecord> file_extent_records;
         if (!read_tree(volume.file_extent_tree.value(), 0,
@@ -12484,8 +6806,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     std::unordered_map<std::uint64_t, std::vector<AppleFileExtentRecord>> raw_extents;
     std::unordered_map<std::uint64_t, std::size_t> raw_private_owners;
     std::unordered_map<std::uint64_t, std::uint32_t> raw_stream_references;
-    raw_inodes.reserve(committed_inodes_.size());
-    raw_drecs_by_child.reserve(committed_directory_links_.size());
     for (const auto& record : filesystem_records)
     {
         std::uint64_t object_id = 0;
@@ -12584,243 +6904,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             "apple-sibling-map-orphaned", L"AppleCommitSiblingMapOrphaned");
     }
 
-    std::unordered_map<std::uint64_t, std::vector<DirectoryLink>> committed_links;
-    std::unordered_map<std::uint64_t, std::vector<DirectoryLink>> working_links;
-    const auto index_links = [](const auto& links, auto& index)
-    {
-        for (const auto& link : links)
-        {
-            if (link.child_object_id == 0)
-            {
-                return false;
-            }
-            index[link.child_object_id].push_back(link);
-        }
-        for (auto& [_, object_links] : index)
-        {
-            std::sort(object_links.begin(), object_links.end(), [](const auto& left, const auto& right)
-            {
-                if (left.parent_object_id != right.parent_object_id)
-                {
-                    return left.parent_object_id < right.parent_object_id;
-                }
-                if (left.entry_name_utf8 != right.entry_name_utf8)
-                {
-                    return left.entry_name_utf8 < right.entry_name_utf8;
-                }
-                return left.entry_name < right.entry_name;
-            });
-        }
-        return true;
-    };
-    if (!index_links(committed_directory_links_, committed_links) ||
-        !index_links(working_directory_links_, working_links))
-    {
-        return fail(CommitStatus::InvariantFailed,
-            "apple-directory-link-invalid", L"AppleCommitDirectoryLinkInvalid");
-    }
-
-    std::unordered_set<std::uint64_t> inode_changes;
-    std::unordered_set<std::uint64_t> drec_changes;
-    std::unordered_set<std::uint64_t> deleted_objects;
-    std::unordered_set<std::uint64_t> symlink_changes;
-    std::unordered_set<std::uint64_t> content_changes =
-        pending_payload_object_ids_;
-    // Sparse staging retains physical addresses: dirty bytes themselves are content changes.
-    for (const auto& [id, ranges] : pending_written_ranges_)
-        if (!ranges.empty() && IsCommittedNativeSparseFile(id) && working_inodes_.contains(id)) content_changes.insert(id);
-    for (const auto& mutation : pending_mutations_)
-        if (mutation.operation == MutationOperation::SetFileSize && IsCommittedNativeSparseFile(mutation.object_id) &&
-            working_inodes_.contains(mutation.object_id)) content_changes.insert(mutation.object_id);
-    inode_changes.reserve(committed_inodes_.size() + working_inodes_.size());
-    for (const auto& [object_id, committed] : committed_inodes_)
-    {
-        const auto working = working_inodes_.find(object_id);
-        if (working == working_inodes_.end())
-        {
-            inode_changes.insert(object_id);
-            deleted_objects.insert(object_id);
-            if (committed.node_type == NodeType::SymbolicLink)
-            {
-                symlink_changes.insert(object_id);
-            }
-            continue;
-        }
-        if (!SameProjectedInode(committed, working->second))
-        {
-            inode_changes.insert(object_id);
-        }
-        if (committed.node_type == NodeType::RegularFile &&
-            working->second.node_type == NodeType::RegularFile &&
-            (committed.logical_size != working->second.logical_size ||
-             committed.allocation_size != working->second.allocation_size))
-        {
-            content_changes.insert(object_id);
-        }
-        if (committed.node_type != working->second.node_type ||
-            (committed.node_type == NodeType::SymbolicLink &&
-             committed.symlink_target_utf8 != working->second.symlink_target_utf8))
-        {
-            symlink_changes.insert(object_id);
-        }
-        if (committed.node_type != working->second.node_type)
-        {
-            drec_changes.insert(object_id);
-        }
-    }
-    for (const auto& [object_id, working] : working_inodes_)
-    {
-        if (!committed_inodes_.contains(object_id))
-        {
-            inode_changes.insert(object_id);
-            if (working.node_type == NodeType::RegularFile &&
-                (working.logical_size != 0 || working.allocation_size.value_or(0) != 0))
-            {
-                content_changes.insert(object_id);
-            }
-            if (working.node_type == NodeType::SymbolicLink)
-            {
-                symlink_changes.insert(object_id);
-            }
-        }
-    }
-
-    std::map<std::uint64_t,NativeCloneProof> native_clones;
-    for(const auto& mutation:pending_mutations_) if(mutation.operation==MutationOperation::CloneFile) {
-        MutationRequest validated; NativeCloneProof proof;
-        if(pending_mutations_.size()!=1 || !PrepareNativeCloneCore(mutation.secondary_path,mutation.path,validated,true) ||
-            validated.inline_payload!=mutation.inline_payload || !DecodeNativeClone(mutation.inline_payload,proof) ||
-            !working_inodes_.contains(proof.target))
-            return fail(CommitStatus::InvariantFailed,"apple-clone-source-stale",L"NativeCloneSourceMismatch");
-        native_clones.emplace(proof.target,proof); content_changes.erase(proof.target);
-    }
-    using AttributeKey = std::pair<std::uint64_t, std::string>;
-    std::map<AttributeKey, std::optional<AppleXattrRecord>> attribute_changes;
-    std::map<std::uint64_t, CompressionRewrite> compression_rewrites;
-    std::map<std::uint64_t, CommittedFileReadPlan> compression_sources;
-    for (const auto& mutation : pending_mutations_)
-    {
-        if (mutation.operation != MutationOperation::RewriteCompressedContent) continue;
-        MutationRequest validated;
-        CompressionRewrite proof;
-        if (!PrepareCompressionRewrite(mutation.path, validated) ||
-            mutation.inline_payload != validated.inline_payload ||
-            !DecodeCompressionRewrite(mutation.inline_payload, proof) ||
-            !working_inodes_.contains(proof.object) ||
-            working_inodes_.at(proof.object).node_type != NodeType::RegularFile ||
-            working_inodes_.at(proof.object).logical_size > CompressionRewrite::MaxLogicalBytes ||
-            !compression_rewrites.emplace(proof.object, proof).second)
-            return fail(CommitStatus::InvariantFailed, "apple-compression-source-stale", L"CompressionRewriteSourceMismatch");
-        compression_sources.emplace(proof.object, *SnapshotCommittedFileReadPlan(CanonicalPathKeyFromPath(mutation.path)));
-        attribute_changes[{proof.object, "com.apple.decmpfs"}] = std::nullopt;
-        if (CompressionRewrite::UsesResourceFork(proof.type))
-            attribute_changes[{proof.object, "com.apple.ResourceFork"}] = std::nullopt;
-        content_changes.insert(proof.object);
-        inode_changes.insert(proof.object);
-    }
-    const auto compression_owned = [&](const AppleXattrRecord& attribute) {
-        const auto found = compression_rewrites.find(attribute.object_id);
-        return found != compression_rewrites.end() &&
-            (attribute.name_utf8 == "com.apple.decmpfs" ||
-                (CompressionRewrite::UsesResourceFork(found->second.type) && attribute.name_utf8 == "com.apple.ResourceFork"));
-    };
-    const auto independent_attribute = [&](const AppleXattrRecord& attribute, bool deleted = false) {
-        if (IsContentIndependentAttributeForOwner(attribute, deleted)) return true;
-        const auto found = compression_rewrites.find(attribute.object_id);
-        return found != compression_rewrites.end() && !CompressionRewrite::UsesResourceFork(found->second.type) &&
-            attribute.name_utf8 == "com.apple.ResourceFork";
-    };
-    for (const auto& mutation : pending_mutations_)
-    {
-        if (mutation.operation != MutationOperation::SetExtendedAttribute &&
-            mutation.operation != MutationOperation::RemoveExtendedAttribute) continue;
-        if (!working_inodes_.contains(mutation.object_id)) continue;
-        std::string name;
-        if (mutation.object_id == 0 || !WideToUtf8Strict(mutation.secondary_path, name))
-            return fail(CommitStatus::InvariantFailed,
-                "apple-xattr-identity-invalid", L"AppleCommitXattrIdentityInvalid");
-        const AttributeKey key{mutation.object_id, name};
-        if (mutation.operation == MutationOperation::SetExtendedAttribute)
-            attribute_changes[key] = AppleXattrRecord{mutation.object_id, name,
-                kAppleXattrDataEmbedded, mutation.inline_payload};
-        else
-            attribute_changes[key] = std::nullopt;
-        inode_changes.insert(mutation.object_id);
-    }
-
-    for (const auto& [key, attribute] : attribute_changes)
-    {
-        if (key.second == "com.apple.ResourceFork" && !IsResourceForkOwnerSupported(key.first) &&
-            !compression_rewrites.contains(key.first))
-            return fail(CommitStatus::InvariantFailed,
-                "apple-fork-owner-unsupported", L"AppleCommitResourceForkOwnerUnsupported");
-        if (attribute && content_changes.contains(key.first) &&
-            !IsContentIndependentAttributeForOwner(*attribute))
-            return fail(CommitStatus::InvariantFailed,
-                "apple-content-record-unsupported",
-                L"AppleCommitContentExtendedRecordsUnsupported",
-                std::to_wstring(key.first));
-    }
-
-    std::unordered_set<std::uint64_t> link_object_ids;
-    link_object_ids.reserve(committed_links.size() + working_links.size());
-    for (const auto& [object_id, _] : committed_links)
-    {
-        link_object_ids.insert(object_id);
-    }
-    for (const auto& [object_id, _] : working_links)
-    {
-        link_object_ids.insert(object_id);
-    }
-    for (const auto object_id : link_object_ids)
-    {
-        const auto committed = committed_links.find(object_id);
-        const auto working = working_links.find(object_id);
-        const auto same_link_set = committed != committed_links.end() &&
-            working != working_links.end() &&
-            committed->second.size() == working->second.size() &&
-            std::equal(
-                committed->second.begin(), committed->second.end(),
-                working->second.begin(), working->second.end(),
-                [](const auto& left, const auto& right)
-                {
-                    return SameDirectoryLink(left, right);
-                });
-        if (same_link_set)
-        {
-            continue;
-        }
-        drec_changes.insert(object_id);
-        inode_changes.insert(object_id);
-        if (committed != committed_links.end())
-        {
-            for (const auto& link : committed->second)
-            {
-                inode_changes.insert(link.parent_object_id);
-            }
-        }
-        if (working != working_links.end())
-        {
-            for (const auto& link : working->second)
-            {
-                inode_changes.insert(link.parent_object_id);
-            }
-        }
-    }
-    for (const auto object_id : content_changes)
-    {
-        const auto original = committed_inodes_.find(object_id);
-        const auto working = working_inodes_.find(object_id);
-        if (!compression_rewrites.contains(object_id) && ((original != committed_inodes_.end() &&
-                (original->second.bsd_flags & kAppleBsdCompressedFlag) != 0) ||
-            (working != working_inodes_.end() &&
-                (working->second.bsd_flags & kAppleBsdCompressedFlag) != 0)))
-            return fail(CommitStatus::InvariantFailed,
-                "apple-content-record-unsupported", L"AppleCommitContentExtendedRecordsUnsupported",
-                std::to_wstring(object_id));
-        inode_changes.insert(object_id);
-    }
-
     for (const auto object_id : inode_changes)
     {
         if (committed_inodes_.contains(object_id) &&
@@ -12893,11 +6976,58 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     }
     const bool sparse_batch = !sparse_rewrites.empty();
     write_only_batch = sparse_batch || (write_only_batch && written_objects.size() == content_changes.size());
+    // The current layout decides file by file: one that was only written to,
+    // also past its old end, keeps every block it already has, whatever else
+    // is saved with it. An older publication keeps the all-or-nothing rule.
+    const bool by_file = compact_plain_layout && !sparse_batch;
+    std::unordered_set<std::uint64_t> plain_writes;
+    if (by_file)
+    {
+        written_objects.clear();
+        std::unordered_set<std::uint64_t> other_attributes;
+        for (const auto& [key, _] : attribute_changes) other_attributes.insert(key.first);
+        for (const auto id : content_changes)
+            if (committed_inodes_.contains(id) && working_inodes_.contains(id) && !drec_changes.contains(id) &&
+                !symlink_changes.contains(id) && !compression_rewrites.contains(id) &&
+                !other_attributes.contains(id))
+                plain_writes.insert(id);
+        const bool names_moved = std::any_of(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& mutation) {
+            return mutation.operation == MutationOperation::Rename || mutation.operation == MutationOperation::Delete; });
+        for (const auto& mutation : pending_mutations_)
+        {
+            auto id = mutation.object_id;
+            if (id == 0 && !names_moved)
+                if (const auto* found = LookupWorkingInodeByCanonicalPathKeyView(CanonicalPathKeyFromNormalizedPath(NormalizePath(mutation.path))))
+                    id = found->object_id;
+            if (id == 0) { plain_writes.clear(); break; } // A change that belongs to no known file proves nothing.
+            if (!plain_writes.contains(id) || mutation.operation == MutationOperation::SetInodeMetadata ||
+                mutation.operation == MutationOperation::SetBasicInfo) continue;
+            const auto& next = working_inodes_.at(id);
+            // Made longer, or never shorter than what is saved: every block it has stays.
+            if (mutation.operation == MutationOperation::SetFileSize &&
+                mutation.length >= committed_inodes_.at(id).logical_size) continue;
+            const auto ranges = pending_written_ranges_.find(id);
+            if (mutation.operation != MutationOperation::Write || mutation.length == 0 || next.xid != checkpoint_xid_ + 1 ||
+                (mutation.generation != 0 && mutation.generation != next.xid) || mutation.offset > next.logical_size ||
+                mutation.length > next.logical_size - mutation.offset || ranges == pending_written_ranges_.end() ||
+                std::none_of(ranges->second.begin(), ranges->second.end(), [&](const auto& range) {
+                    return range.offset <= mutation.offset && mutation.offset - range.offset < range.bytes &&
+                        mutation.length <= range.bytes - (mutation.offset - range.offset); }))
+                plain_writes.erase(id);
+            else written_objects.insert(id);
+        }
+        std::erase_if(plain_writes, [&](auto id) { return !written_objects.contains(id); });
+        write_only_batch = !plain_writes.empty();
+    }
+    const auto grew = [&](const InodeRecord& prior, const InodeRecord& next) {
+        return by_file && next.logical_size > prior.logical_size && prior.allocation_size && next.allocation_size &&
+            *next.allocation_size == (std::max)(*prior.allocation_size, AlignExtentBytes(next.logical_size)); };
     if (write_only_batch)
     {
         for (const auto object_id : content_changes)
         {
             if (sparse_batch && !sparse_rewrites.contains(object_id)) continue;
+            if (by_file && !plain_writes.contains(object_id)) continue;
             const auto prior = committed_inodes_.find(object_id);
             const auto next = working_inodes_.find(object_id);
             const auto raw = raw_inodes.find(object_id);
@@ -12956,72 +7086,73 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                     return fail(CommitStatus::InvariantFailed, "apple-sparse-allocation-invalid", L"NativeSparseAllocationInvalid");
                 continue;
             }
-            if (prior == committed_inodes_.end() || next == working_inodes_.end() ||
-                raw == raw_inodes.end() || ranges == pending_written_ranges_.end() || ranges->second.empty() ||
-                prior->second.node_type != NodeType::RegularFile || next->second.node_type != NodeType::RegularFile ||
-                prior->second.private_id != object_id || next->second.private_id != object_id ||
-                raw->second.private_id != object_id || raw_private_owners[object_id] != 1 ||
-                raw_stream_references[object_id] != 1 ||
-                !prior->second.allocation_size || prior->second.allocation_size != next->second.allocation_size ||
-                prior->second.logical_size != next->second.logical_size ||
-                ((prior->second.bsd_flags | next->second.bsd_flags) & kAppleBsdCompressedFlag) != 0 ||
-                LookupCommittedExtendedAttribute(object_id, "com.apple.decmpfs"))
+            const auto keeps_its_blocks = [&]() -> bool
             {
-                write_only_batch = false;
-                break;
-            }
-            const auto allocation = *prior->second.allocation_size;
-            const auto* stream = FindAppleExtendedField(raw->second.extended_fields, kAppleInodeDataStreamField);
-            auto extents = raw_extents.find(object_id);
-            if (allocation == 0 || block_size == 0 || allocation % block_size != 0 ||
-                allocation < prior->second.logical_size || !stream || stream->data.size() < 40 ||
-                catalog::ReadU64LE(stream->data, 0).value_or(UINT64_MAX) != prior->second.logical_size ||
-                catalog::ReadU64LE(stream->data, 8).value_or(UINT64_MAX) != allocation ||
-                catalog::ReadU64LE(stream->data, 16).value_or(1) != 0 ||
-                extents == raw_extents.end())
-            {
-                write_only_batch = false;
-                break;
-            }
-            std::uint64_t range_end = 0;
-            for (const auto& range : ranges->second)
-            {
-                if (range.bytes == 0 || range.offset < range_end || range.offset > prior->second.logical_size ||
-                    range.bytes > prior->second.logical_size - range.offset)
+                if (prior == committed_inodes_.end() || next == working_inodes_.end() ||
+                    raw == raw_inodes.end() || ranges == pending_written_ranges_.end() || ranges->second.empty() ||
+                    prior->second.node_type != NodeType::RegularFile || next->second.node_type != NodeType::RegularFile ||
+                    prior->second.private_id != object_id || next->second.private_id != object_id ||
+                    raw->second.private_id != object_id || raw_private_owners[object_id] != 1 ||
+                    raw_stream_references[object_id] != 1 ||
+                    !prior->second.allocation_size || (!grew(prior->second, next->second) &&
+                        (prior->second.allocation_size != next->second.allocation_size || prior->second.logical_size != next->second.logical_size)) ||
+                    ((prior->second.bsd_flags | next->second.bsd_flags) & kAppleBsdCompressedFlag) != 0 ||
+                    LookupCommittedExtendedAttribute(object_id, "com.apple.decmpfs"))
                 {
-                    write_only_batch = false;
-                    break;
+                    return false;
                 }
-                range_end = range.offset + range.bytes;
-            }
-            if (!write_only_batch) break;
-            std::sort(extents->second.begin(), extents->second.end(), [](const auto& a, const auto& b) {
-                return a.logical_address < b.logical_address;
-            });
-            std::uint64_t covered = 0;
-            std::size_t range_index = 0;
-            auto& replaced = partial_rewrites[object_id];
-            for (const auto& extent : extents->second)
-            {
-                if (extent.object_id != object_id || extent.logical_address != covered ||
-                    extent.logical_address % block_size != 0 || extent.length_bytes == 0 ||
-                    extent.length_bytes % block_size != 0 || covered > allocation ||
-                    extent.length_bytes > allocation - covered || extent.physical_block == 0 ||
-                    extent.crypto_id != 0 || extent.physical_block >= checkpoint.container.superblock.block_count ||
-                    extent.length_bytes / block_size > checkpoint.container.superblock.block_count - extent.physical_block)
+                const auto allocation = *prior->second.allocation_size;
+                const auto* stream = FindAppleExtendedField(raw->second.extended_fields, kAppleInodeDataStreamField);
+                auto extents = raw_extents.find(object_id);
+                if (allocation == 0 || block_size == 0 || allocation % block_size != 0 ||
+                    allocation < prior->second.logical_size || !stream || stream->data.size() < 40 ||
+                    catalog::ReadU64LE(stream->data, 0).value_or(UINT64_MAX) != prior->second.logical_size ||
+                    catalog::ReadU64LE(stream->data, 8).value_or(UINT64_MAX) != allocation ||
+                    catalog::ReadU64LE(stream->data, 16).value_or(1) != 0 ||
+                    extents == raw_extents.end())
                 {
-                    write_only_batch = false;
-                    break;
+                    return false;
                 }
-                covered += extent.length_bytes;
-                while (range_index < ranges->second.size() &&
-                    ranges->second[range_index].offset + ranges->second[range_index].bytes <= extent.logical_address)
-                    ++range_index;
-                if (range_index < ranges->second.size() && ranges->second[range_index].offset < covered)
-                    replaced.push_back({extent.logical_address, extent.length_bytes});
-            }
-            if (!write_only_batch || covered != allocation || replaced.empty())
+                std::uint64_t range_end = 0;
+                for (const auto& range : ranges->second)
+                {
+                    if (range.bytes == 0 || range.offset < range_end || range.offset > next->second.logical_size ||
+                        range.bytes > next->second.logical_size - range.offset)
+                    {
+                        return false;
+                    }
+                    range_end = range.offset + range.bytes;
+                }
+                std::sort(extents->second.begin(), extents->second.end(), [](const auto& a, const auto& b) {
+                    return a.logical_address < b.logical_address;
+                });
+                std::uint64_t covered = 0;
+                std::size_t range_index = 0;
+                auto& replaced = partial_rewrites[object_id];
+                for (const auto& extent : extents->second)
+                {
+                    if (extent.object_id != object_id || extent.logical_address != covered ||
+                        extent.logical_address % block_size != 0 || extent.length_bytes == 0 ||
+                        extent.length_bytes % block_size != 0 || covered > allocation ||
+                        extent.length_bytes > allocation - covered || extent.physical_block == 0 ||
+                        extent.crypto_id != 0 || extent.physical_block >= checkpoint.container.superblock.block_count ||
+                        extent.length_bytes / block_size > checkpoint.container.superblock.block_count - extent.physical_block)
+                    {
+                        return false;
+                    }
+                    covered += extent.length_bytes;
+                    while (range_index < ranges->second.size() &&
+                        ranges->second[range_index].offset + ranges->second[range_index].bytes <= extent.logical_address)
+                        ++range_index;
+                    if (range_index < ranges->second.size() && ranges->second[range_index].offset < covered)
+                        replaced.push_back({extent.logical_address, extent.length_bytes});
+                }
+                return covered == allocation && (!replaced.empty() || grew(prior->second, next->second));
+            };
+            if (!keeps_its_blocks())
             {
+                partial_rewrites.erase(object_id);
+                if (by_file) continue;
                 write_only_batch = false;
                 break;
             }
@@ -13035,10 +7166,9 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         // veto only; the planner still owns release/refcount/allocation authority.
         std::vector<catalog::BtreeRecord> reference_records;
         std::map<std::uint64_t, ApplePhysicalExtentRecord> references;
-        if (!volume.extentref_tree || !read_tree(*volume.extentref_tree, 0, reference_records, apple_error))
+        if (only_changed_objects) reference_records = changed_references;
+        else if (!volume.extentref_tree || !read_tree(*volume.extentref_tree, 0, reference_records, apple_error))
             write_only_batch = false;
-        if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && volume.object_map.snapshot_tree_oid &&
-            !LoadSnapshotRuntimeLiveReferences(source,checkpoint,context_.volume_object_id,reference_records,apple_error))write_only_batch=false;
         for (const auto& record : reference_records)
         {
             ApplePhysicalExtentRecord reference;
@@ -13065,8 +7195,9 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         }
         if (write_only_batch)
         {
-            for (const auto& [private_id, _] : partial_rewrites)
+            for (auto selected = partial_rewrites.begin(); selected != partial_rewrites.end();)
             {
+                const auto private_id = selected->first;
                 for (const auto& extent : raw_extents.at(private_id))
                 {
                     if (extent.physical_block == 0) continue;
@@ -13081,7 +7212,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                             reference->first >= checkpoint.container.superblock.block_count ||
                             reference->second.block_count > checkpoint.container.superblock.block_count - reference->first ||
                             reference->second.kind != kApplePhysicalExtentKindNew ||
-                            (reference->second.reference_count == 1 && reference->second.owning_object_id != private_id) ||
                             reference->first + reference->second.block_count <= physical)
                         {
                             write_only_batch = false;
@@ -13094,7 +7224,14 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                     }
                     if (!write_only_batch) break;
                 }
-                if (!write_only_batch) break;
+                if (write_only_batch) ++selected;
+                else if (by_file)
+                {
+                    block_partial_rewrites.erase(private_id);
+                    selected = partial_rewrites.erase(selected);
+                    write_only_batch = true;
+                }
+                else break;
             }
         }
     }
@@ -13117,7 +7254,17 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         if (sparse_rewrites.contains(object_id)) continue;
         auto& selected = partial_rewrites.at(object_id);
         selected.clear();
-        for (const auto& range : pending_written_ranges_.at(object_id))
+        std::vector<PreparedPayloadRange> changed;
+        for (const auto& range : pending_written_ranges_.at(object_id)) changed.push_back({range.offset, range.bytes});
+        const auto& prior = committed_inodes_.at(object_id);
+        const auto& next = working_inodes_.at(object_id);
+        // Everything after the old end is new, also what no write touched.
+        if (grew(prior, next))
+        {
+            changed.push_back({prior.logical_size, next.logical_size - prior.logical_size});
+            std::sort(changed.begin(), changed.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
+        }
+        for (const auto& range : changed)
         {
             const auto begin = range.offset / block_size * block_size;
             const auto finish = AlignExtentBytes(range.offset + range.bytes);
@@ -13275,15 +7422,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     AppleVolumeTransactionRequest request;
     request.volume_object_id = context_.volume_object_id;
     request.required_checkpoint_xids = required_checkpoint_xids;
-    for(const auto& [target,proof]:native_clones) {
-        request.clones.push_back({proof.source,target});
-        if(std::find(request.required_checkpoint_xids.begin(),request.required_checkpoint_xids.end(),proof.checkpoint)==request.required_checkpoint_xids.end())
-            request.required_checkpoint_xids.push_back(proof.checkpoint);
-        for(const auto& record:proof.records) if((catalog::ReadU64LE(record.key,0).value()>>60)==kAppleFsRecordTypeXattr) {
-            auto copy=record; WriteAppleFieldU64(copy.key,0,(kAppleFsRecordTypeXattr<<60)|target);
-            replacement_records.push_back(std::move(copy));
-        }
-    }
     for (const auto& [id, proof] : compression_rewrites)
         request.compression_rewrites.push_back(proof);
     for (const auto& record : filesystem_records)
@@ -13474,12 +7612,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         replacement_records.push_back(std::move(encoded));
     }
 
-    std::unordered_map<std::uint64_t, std::size_t> child_counts;
-    child_counts.reserve(working_inodes_.size());
-    for (const auto& link : working_directory_links_)
-    {
-        ++child_counts[link.parent_object_id];
-    }
     std::unordered_map<std::uint64_t, std::uint64_t> final_private_ids;
     final_private_ids.reserve(inode_changes.size());
     std::uint64_t latest_modification_time = 0;
@@ -13492,12 +7624,11 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         }
         const auto& projected = working->second;
         AppleInodeRecord inode;
-        const auto clone=native_clones.find(object_id);
-        const auto existing = raw_inodes.find(clone==native_clones.end()?object_id:clone->second.source);
+        const auto existing = raw_inodes.find(object_id);
         if (existing != raw_inodes.end())
         {
             inode = existing->second;
-            if (clone==native_clones.end() && inode.write_generation !=
+            if (inode.write_generation !=
                 std::numeric_limits<std::uint32_t>::max())
             {
                 ++inode.write_generation;
@@ -13517,7 +7648,10 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                 (projected.node_type == NodeType::Directory ? 0755 : 0644));
         }
         inode.object_id = object_id;
-        inode.parent_id = projected.parent_object_id;
+        // The projection reports root as its own parent; the record keeps
+        // Apple's ROOT_DIR_PARENT exactly as found on disk.
+        if (object_id != RootDirectoryObjectId() || existing == raw_inodes.end())
+            inode.parent_id = projected.parent_object_id;
         if (projected.private_id != 0)
         {
             inode.private_id = projected.private_id;
@@ -13527,6 +7661,15 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             inode.private_id = object_id;
         }
         inode.internal_flags = projected.internal_flags;
+        // Every xattr change rewrites its inode, so recomputing the flags from the xattrs as they
+        // stand after this transaction keeps them true for new and changed files alike.
+        const auto has_attribute = [&](const char* name) {
+            const auto change = attribute_changes.find({object_id, std::string(name)});
+            return change != attribute_changes.end() ? change->second.has_value() :
+                LookupCommittedExtendedAttribute(object_id, name).has_value();
+        };
+        ApplyAppleInodeAttributeFlags(inode, has_attribute("com.apple.ResourceFork"),
+            has_attribute("com.apple.system.Security"));
         inode.default_protection_class = projected.default_protection_class;
         inode.bsd_flags = projected.bsd_flags;
         inode.owner = projected.owner;
@@ -13541,7 +7684,8 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             AppleModeTypeForNode(projected.node_type));
         if (projected.is_directory)
         {
-            const auto count = child_counts[object_id];
+            const auto children = working_child_count_by_parent_.find(object_id);
+            const auto count = children == working_child_count_by_parent_.end() ? 0 : children->second;
             if (count > static_cast<std::size_t>(
                     std::numeric_limits<std::int32_t>::max()))
             {
@@ -13582,7 +7726,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             if ((inode.internal_flags & kAppleInodeHasUncompressedSize) != 0)
                 inode.uncompressed_size = projected.logical_size;
         }
-        const auto committed = committed_inodes_.find(clone==native_clones.end()?object_id:clone->second.source);
+        const auto committed = committed_inodes_.find(object_id);
         const auto* prior = committed == committed_inodes_.end() ? nullptr : &committed->second;
         // Windows exposes only 100 ns ticks. Keep the original nanoseconds for
         // untouched fields rather than rounding them on every metadata commit.
@@ -13629,6 +7773,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                     AppleExtendedField{kAppleInodeNameField, 0, {}});
                 name_field = &inode.extended_fields.back();
             }
+            ApplyAppleXfieldFlags(*name_field);
             name_field->data.assign(
                 reinterpret_cast<const std::byte*>(name_utf8.data()),
                 reinterpret_cast<const std::byte*>(
@@ -13651,6 +7796,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                         std::vector<std::byte>(40, std::byte{0})});
                 data_stream = &inode.extended_fields.back();
             }
+            ApplyAppleXfieldFlags(*data_stream);
             if (data_stream->data.size() < 40)
             {
                 return fail(CommitStatus::InvariantFailed,
@@ -13877,6 +8023,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     const bool geometry_only_capacity = capacity_only && compact_plain_layout && !out_prepared &&
         request.data_writes.empty();
     std::vector<std::uint64_t> capacity_payload_bytes;
+    std::wstring unavailable_path;
     for (const auto object_id : content_changes)
     {
         const auto working = working_inodes_.find(object_id);
@@ -13924,6 +8071,9 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                 return fail(CommitStatus::PersistFailed,
                     "apple-payload-unavailable", L"AppleCommitPayloadUnavailable", working->second.full_path);
         }
+        // Content that need not be looked at stays where it waits until the drive is written.
+        const bool copies_later = only_changed_objects && !capacity_only && range_provider_configured &&
+            !compression_rewrites.contains(object_id) && !sparse_rewrites.contains(object_id);
         const auto partial = partial_rewrites.find(private_id->second);
         const std::vector<PreparedPayloadRange> full_rewrite{{0, physical_size}};
         const auto& rewrite_ranges = partial == partial_rewrites.end() ? full_rewrite : partial->second;
@@ -13947,9 +8097,25 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
                 AppleVolumeDataWrite data;
                 data.file_private_id = private_id->second;
                 data.logical_address = offset;
+                const auto logical_count = offset < size ? (std::min)(count, size - offset) : 0;
+                if (copies_later)
+                {
+                    data.waiting_bytes = count;
+                    data.read = [this, &unavailable_path, path = working->second.full_path, identity, offset, logical_count](std::uint64_t at, std::span<std::byte> to) {
+                        const auto known = to.first(static_cast<std::size_t>((std::min<std::uint64_t>)(to.size(), logical_count - (std::min)(at, logical_count))));
+                        std::fill(to.begin() + static_cast<std::ptrdiff_t>(known.size()), to.end(), std::byte{0});
+                        std::unique_lock<std::mutex> store;
+                        if (others_read_) store = std::unique_lock(*read_store_);
+                        if (known.empty() || file_payload_range_provider_(path, identity, offset + at, known)) return true;
+                        unavailable_path = path;
+                        return false;
+                    };
+                    request.data_writes.push_back(std::move(data));
+                    offset += count;
+                    continue;
+                }
                 if (geometry_only_capacity) capacity_payload_bytes.push_back(count);
                 else data.bytes.assign(static_cast<std::size_t>(count), std::byte{0});
-                const auto logical_count = offset < size ? (std::min)(count, size - offset) : 0;
                 if (!capacity_only && logical_count != 0)
                 {
                     if (compression_rewrites.contains(object_id))
@@ -14007,21 +8173,8 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         }
     }
 
-    const auto count_kind = [](const auto& inodes, bool directories)
-    {
-        return static_cast<std::int64_t>(std::count_if(
-            inodes.begin(), inodes.end(),
-            [directories](const auto& pair)
-            {
-                return pair.second.is_directory == directories;
-            }));
-    };
-    request.file_count_delta =
-        count_kind(working_inodes_, false) -
-        count_kind(committed_inodes_, false);
-    request.directory_count_delta =
-        count_kind(working_inodes_, true) -
-        count_kind(committed_inodes_, true);
+    request.file_count_delta = file_count_delta;
+    request.directory_count_delta = directory_count_delta;
     request.last_modification_time = latest_modification_time;
     request.filesystem_records = std::move(replacement_records);
     apple_phase_perf.reset();
@@ -14037,56 +8190,41 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         (pending_mutations_.front().operation == MutationOperation::RenameVolume ||
          pending_mutations_.front().operation == MutationOperation::SetVolumeQuotaReserve);
     NativeVolumeRename rename;
-    NativeSnapshotIntent snapshot;
-    const bool snapshot_operation=pending_mutations_.size()==1 &&
-        (pending_mutations_.front().operation==MutationOperation::CreateSnapshot||pending_mutations_.front().operation==MutationOperation::DeleteSnapshot);
-    const bool snapshot_live=UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && volume.object_map.snapshot_tree_oid;
-    NativeCountRepair repair;
-    const bool count_repair = pending_mutations_.size() == 1 &&
-        pending_mutations_.front().operation == MutationOperation::RepairVolumeFileCount;
-    if (snapshot_handoff || (prepared && prepared->accepted_snapshot_atime)) {
-        const auto order = ApfsNamePolicy::FromIncompatibleFeatures(volume.superblock.incompatible_features).UsesHashedDirectoryKeys()
-            ? AppleBtreeKeyOrder::FileSystemHashedDirectory : AppleBtreeKeyOrder::FileSystemCaseSensitive;
-        if (!SortAppleBtreeRecords(request.filesystem_records, order, apple_error))
-            return fail(CommitStatus::InvariantFailed, "apple-prepared-request-invalid", L"ApplePreparedPlanRequestInvalid",
-                WidenAppleError(apple_error), !capacity_only);
-    }
     if (prepared && !prepared_owner_current())
         return fail(CommitStatus::InvariantFailed, "apple-prepared-owner-changed", L"ApplePreparedPlanOwnerChanged", {}, true);
     if (prepared && (!prepared->MatchesMutations(pending_mutations_) || !prepared->MatchesRequest(request)))
         return fail(CommitStatus::InvariantFailed, "apple-prepared-staging-changed", L"ApplePreparedPlanStagingChanged", {}, true);
     if (prepared && !device_->IsExclusiveWriteSourceObservationCurrent(prepared->source))
         return fail(CommitStatus::InvariantFailed, "apple-prepared-source-changed", L"ApplePreparedPlanSourceChanged", {}, true);
-    const auto* transition_plain = SoftwareTransitionMetadataScope::Find(this);
-    const bool reuse_plan = !transition_plain && prepared && !snapshot_operation && !count_repair && !volume_rename &&
+    const bool reuse_plan = prepared && !volume_rename &&
         PreparedAppleMetadataPlan::SamePins(prepared->request.required_checkpoint_xids, request.required_checkpoint_xids);
     if (reuse_plan) plan.commit.publication = std::move(prepared->publication);
     else apple_phase_perf.emplace(apple_transaction_planning_perf_);
-    const auto plan_full = [&] { return snapshot_operation
-        ? DecodeNativeSnapshotIntent(pending_mutations_.front().inline_payload,snapshot) &&
-            PlanSnapshotRuntimeCheckpoint(*this,checkpoint,snapshot,required_checkpoint_xids,plan,apple_error)
-        : count_repair
-        ? DecodeNativeCountRepair(pending_mutations_.front().inline_payload, repair) &&
-            PlanCountRepairCheckpoint(source, checkpoint, repair, required_checkpoint_xids, plan, apple_error)
-        : volume_rename
+    const auto plan_full = [&] { return volume_rename
         ? DecodeNativeVolumeMetadata(pending_mutations_.front().inline_payload, rename) &&
             PlanVolumeMetadataCheckpoint(source, checkpoint, rename, required_checkpoint_xids, plan, apple_error)
-        : transition_plain ? (retained_replay_plan
-            ? transition_plain->PlanCompletedVerification(source, checkpoint, request, plan, apple_error)
-            : transition_plain->Plan(checkpoint, request, plan, apple_error))
-        : context_.allow_native_snapshot_runtime && volume.superblock.role_raw == 0x0180
-        ? PlanAppleBackupImageTransaction(source, checkpoint, request, plan, apple_error)
-        : snapshot_live ? PlanAppleSnapshotLiveTransaction(source, checkpoint, request, plan, apple_error)
-        : compact_plain_layout ? PlanApplePlainCompactTransaction(source, checkpoint, request, plan, apple_error,
-            UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_))
-        : (UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) ? PlanAppleSnapshotSiblingTransaction : PlanAppleVolumeTransaction)
+        : (compact_plain_layout ? PlanApplePlainCompactTransaction : PlanAppleVolumeTransaction)
             (source, checkpoint, request, plan, apple_error); };
+    std::optional<std::uint64_t> capacity_preview_blocks;
+    bool needs_every_record = false;
     const auto plan_capacity_or_full = [&] {
-        if (geometry_only_capacity && !snapshot_operation && !count_repair && !volume_rename && !transition_plain) {
+        if (only_changed_objects) {
+            const std::span<const std::uint64_t> sizes(capacity_payload_bytes);
+            const auto result = PlanPlainVolumeSave(source, checkpoint, request, filesystem_records, plan, apple_error,
+                geometry_only_capacity ? &sizes : nullptr);
+            needs_every_record = result == PlainVolumeSaveResult::Unsupported;
+            return result == PlainVolumeSaveResult::Planned;
+        }
+        if (geometry_only_capacity && !volume_rename) {
             AppleVolumeCapacityPreview preview;
             const auto result = PreviewApplePlainCompactCapacity(source, checkpoint, request,
                 capacity_payload_bytes, preview, apple_error);
-            if (result == AppleCapacityPreviewResult::Planned) return true;
+            if (result == AppleCapacityPreviewResult::Planned)
+            {
+                capacity_preview_blocks = preview.allocation.allocated_main_blocks.size() +
+                    preview.allocation.allocated_internal_pool_blocks.size();
+                return true;
+            }
             if (result == AppleCapacityPreviewResult::Refused) return false;
         }
         if (geometry_only_capacity) {
@@ -14100,6 +8238,12 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     };
     const bool planned = reuse_plan || plan_capacity_or_full();
     apple_phase_perf.reset();
+    if (needs_every_record)
+    {
+        if (prepared) prepared->consumed = false;
+        return CommitApplePendingMutations(required_checkpoint_xids, capacity_only, out_prepared, std::move(prepared),
+            false);
+    }
     if (!planned)
     {
         if (apple_error == "AppleVolumeQuotaExceeded" ||
@@ -14121,12 +8265,14 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             "apple-plan-failed", L"AppleCommitPlanFailed",
             WidenAppleError(apple_error));
     }
-    // This path uses real identity-bound payload bytes but cannot publish.
-    if (retained_replay_plan)
-    {
-        *retained_replay_plan = std::move(plan.commit.publication);
-        return CommitStatus::NothingToCommit;
-    }
+    // Only the plain single-pool planners report their whole allocation in
+    // plan.allocation; every other profile leaves the measurement unset.
+    const bool plain_volume_plan = !reuse_plan && !volume_rename &&
+        (checkpoint.container.superblock.incompatible_features & 0x100 /* NX_INCOMPAT_FUSION */) == 0;
+    const auto measured_blocks = capacity_preview_blocks ? *capacity_preview_blocks :
+        plan.allocation.allocated_main_blocks.size() + plan.allocation.allocated_internal_pool_blocks.size();
+    last_capacity_plan_blocks_ = plain_volume_plan && measured_blocks != 0
+        ? std::optional<std::uint64_t>(measured_blocks) : std::nullopt;
     // Capacity previews use zero payload bytes solely to plan identical block
     // geometry. They must return before any publication hook or device write.
     if (capacity_only)
@@ -14134,9 +8280,8 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         if (planning_source &&
             (!device_->IsExclusiveWriteSourceObservationCurrent(*planning_source) || planning_state_epoch != StateEpoch()))
             return fail(CommitStatus::InvariantFailed, "apple-prepared-source-changed", L"ApplePreparedPlanSourceChanged");
-        if (planning_source && !snapshot_operation && !count_repair && !volume_rename &&
+        if (planning_source && !volume_rename &&
             PreparedAppleMetadataPlan::MetadataOnly(request) &&
-            (!UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) || PreparedAppleMetadataPlan::AtimeRequest(request)) &&
             PreparedAppleMetadataPlan::Fits(request, plan.commit.publication, pending_mutations_, checkpoint.container.superblock_bytes))
         {
             std::shared_ptr<PreparedAppleMetadataPlan> ticket;
@@ -14145,7 +8290,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             {
                 ticket = std::make_shared<PreparedAppleMetadataPlan>();
                 ticket->store = this; ticket->device = device_.get(); ticket->state_epoch = planning_state_epoch;
-                ticket->accepted_snapshot_atime = UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_);
+                ticket->only_changed_objects = only_changed_objects;
                 ticket->source = *planning_source;
                 ticket->checkpoint_bytes = checkpoint.container.superblock_bytes;
                 ticket->mutations.assign(pending_mutations_.begin(), pending_mutations_.end());
@@ -14158,8 +8303,7 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
             if (complete && !device_->IsExclusiveWriteSourceObservationCurrent(*planning_source))
                 return fail(CommitStatus::InvariantFailed, "apple-prepared-source-changed", L"ApplePreparedPlanSourceChanged");
             if (complete && (!ticket->MatchesMutations(pending_mutations_) ||
-                planning_state_epoch != StateEpoch() || ticket->accepted_snapshot_atime != UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) ||
-                (ticket->accepted_snapshot_atime && (!snapshot_cohort() || !PreparedAppleMetadataPlan::AtimePending(pending_mutations_))) ||
+                planning_state_epoch != StateEpoch() ||
                 !authoritative_apple_checkpoint_view_ ||
                 ticket->checkpoint_bytes != authoritative_apple_checkpoint_view_->container.superblock_bytes))
                 return fail(CommitStatus::InvariantFailed, "apple-prepared-staging-changed", L"ApplePreparedPlanStagingChanged");
@@ -14197,21 +8341,39 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     }
     apple_phase_perf.emplace(apple_checkpoint_publication_perf_);
     bool prepared_binding_changed = false;
-    if (!ExecuteAppleCheckpointPublication(
+    const auto let_others_read = [&](bool allowed) {
+        if (allowed == others_read_ || !read_gate_ || !read_store_) return;
+        if (allowed) { others_read_ = true; read_store_->unlock(); read_gate_->unlock(); }
+        else { read_gate_->lock(); read_store_->lock(); others_read_ = false; }
+    };
+    const ScopeExit keep_out{[&] { let_others_read(false); }};
+    const auto published = ExecuteAppleCheckpointPublication(
             *device_, plan.commit.publication, apple_error,
             [&](std::string_view stage)
             {
+                let_others_read(false);
+                const ScopeExit copying{[&] {
+                    if (stage == "before-apple-device-write" || stage == "before-apple-prepublication-flush") let_others_read(true); }};
                 const auto bound = [&] {
                     return !prepared || (prepared_owner_current() && prepared->MatchesMutations(pending_mutations_));
                 };
                 if (!bound()) { prepared_binding_changed = true; return false; }
                 const auto allowed = AllowCommitStage(stage);
+                std::array<std::uint8_t, 32> digest{};
+                if (allowed && publication_note_hook_ && stage == "before-apple-checkpoint-switch" &&
+                    Sha256(std::span<const std::byte>(plan.commit.publication.superblock_write.bytes), std::span(digest)))
+                    publication_note_hook_(plan.commit.publication.transaction_xid, digest);
                 if (!bound()) { prepared_binding_changed = true; return false; }
                 return allowed;
-            }))
+            });
+    let_others_read(false);
+    if (!published)
     {
         if (prepared_binding_changed)
             return fail(CommitStatus::InvariantFailed, "apple-prepared-staging-changed", L"ApplePreparedPlanStagingChanged", {}, true);
+        // Only free blocks were written so far.
+        if (apple_error == "AppleCheckpointFileDataUnavailable")
+            return fail(CommitStatus::PersistFailed, "apple-payload-unavailable", L"AppleCommitPayloadUnavailable", unavailable_path);
         const auto publication_stage = last_commit_stage_;
         return fail(CommitStatus::PersistFailed,
             publication_stage, L"AppleCommitPublishFailed",
@@ -14228,7 +8390,14 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         return fail(CommitStatus::InvariantFailed, "apple-prepared-staging-changed", L"ApplePreparedPlanStagingChanged", {}, true);
 
     apple_phase_perf.emplace(apple_canonical_state_reload_perf_);
-    if (!LoadCanonicalState())
+    const bool adopted = only_changed_objects && AdoptCommittedChange(source, *touched, inode_changes);
+    if (only_changed_objects && !adopted && verify_adopted_changes_for_test_)
+        return fail(CommitStatus::PersistFailed, "apple-adopted-change-declined", L"AppleCommitAdoptedChangeDeclined", {}, true);
+    if (adopted && verify_adopted_changes_for_test_)
+        if (const auto difference = DifferenceFromReload(); !difference.empty())
+            return fail(CommitStatus::PersistFailed, "apple-adopted-change-differs", L"AppleCommitAdoptedChangeDiffers",
+                WidenAppleError(difference), true);
+    if (!adopted && !LoadCanonicalState())
     {
         return fail(CommitStatus::PersistFailed,
             "apple-reopen-failed", L"AppleCommitReopenFailed",
@@ -14240,12 +8409,10 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         (context_.allow_raw_physical_write ||
          !IsLikelyRawDevicePath(context_.device_path));
     commit_path_ready_ = write_device_allowed_ && !recovery_required_;
-    persistent_state_loaded_ = true;
     ClearRecoveryRequired();
     canonical_state_loaded_ = true;
     canonical_commit_ready_ = CanReportCanonicalCommitReady(
-        canonical_state_loaded_, commit_path_ready_, recovery_required_,
-        legacy_fixture_fallback_used_);
+        canonical_state_loaded_, commit_path_ready_, recovery_required_);
 
     last_committed_inode_changes_.clear();
     last_committed_inode_changes_.reserve(inode_changes.size());
@@ -14265,7 +8432,6 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
         }
         last_committed_inode_changes_.push_back(std::move(change));
     }
-    SyncCommitBlobTelemetryWithMode();
     last_commit_failure_reason_.clear();
     last_commit_failure_detail_.clear();
     last_commit_failure_object_id_.reset();
@@ -14273,490 +8439,15 @@ MetadataStore::CommitStatus MetadataStore::CommitApplePendingMutations(
     return CommitStatus::Committed;
 }
 
-bool MetadataStore::ProveRetainedAcceptedPrefix(TransactionManager& journal, PayloadSpool& spool,
-    const std::filesystem::path& journal_path, const std::string& volume_identity,
-    std::vector<std::uint64_t>& applied_sequences, std::string& error) const
-try
-{
-    applied_sequences.clear();
-    error.clear();
-    const auto fail = [&](const char* reason) { applied_sequences.clear(); error = reason; return false; };
-    const auto* transition = SoftwareTransitionMetadataScope::Find(this);
-    if (transition && !transition->VerifyOriginal(journal, error)) return false;
-    const auto* supplied = AuthoritativeAppleCheckpointView();
-    if (!supplied || supplied->volumes.size() != 1 || UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) ||
-        context_.shared_container_session ||
-        !device_ || !device_->IsRegularFile() || (!transition && device_->BaseOffsetBytes() != 0) ||
-        PendingMutationCount() || journal.CurrentState() != TransactionManager::State::Idle ||
-        journal.PendingMutationCount() || !journal.RecoveryStateValid() || volume_identity.empty() ||
-        supplied->container.superblock.block_size != 4096 || supplied->container.superblock.block_count > 65536)
-        return fail("RetainedAcceptedProfileUnsupported");
-    // A general image's file identity does not exclude writers or stale cache
-    // contents. Only the original sole-owner ordinary image qualifies here.
-    const auto source_observation = device_->CaptureExclusiveWriteSourceObservation();
-    if (!source_observation) return fail("RetainedAcceptedSourceNotExclusive");
-    const auto lease = journal.ObservedJournalWriterLeaseGeneration();
-    const auto marks = journal.Watermarks();
-    std::vector<TransactionManager::AcceptedTransaction> batches;
-    TransactionManager::DurabilityWatermarks persisted_marks;
-    std::error_code file_error;
-    const auto journal_bytes = std::filesystem::file_size(journal_path, file_error);
-    // A retained append handle denies other writers and authenticates the
-    // original size/path. The existing read-only inspector never repairs tails,
-    // creates a journal or reseeds the real owner.
-    if (!lease || file_error || !journal_bytes || journal_bytes > (16ULL << 20) ||
-        !journal_path.is_absolute() || journal.ObservedJournalAppendLeaseGeneration() != lease ||
-        TransactionManager::WideToUtf8(journal.ConfiguredVolumeIdentity()) != volume_identity ||
-        !journal.OwnsJournalForMaintenance(journal_path.wstring(), journal.ConfiguredVolumeIdentity()) ||
-        !(transition ? journal.LoadAcceptedTransactionsSinceCleanup(batches, &error)
-            : TransactionManager::InspectAcceptedTransactionsReadOnly(journal_path, volume_identity, batches, persisted_marks, error)) ||
-        (!transition && (persisted_marks.accepted_sequence != marks.accepted_sequence ||
-        persisted_marks.apfs_durable_sequence != marks.apfs_durable_sequence ||
-        persisted_marks.cleanup_sequence != marks.cleanup_sequence)) ||
-        (transition && (batches.size() != 1 || batches.front().mutations.size() != 1)) ||
-        batches.empty() || batches.size() > 16) return fail("RetainedAcceptedJournalUnavailable");
-    const auto budget = std::make_shared<catalog::ApfsReadBudget>(65536, 256ULL << 20, 262144, 256ULL << 20);
-    class VerificationSource final : public catalog::RandomAccessSource
-    {
-    public:
-        explicit VerificationSource(const BlockDevice& device, std::uint64_t window = 0)
-            : device_(device), window_(window ? window : device.GetGeometry().total_bytes) {}
-        std::uint64_t SizeBytes() const override { return window_; }
-        bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& bytes) const override
-        {
-            bytes.clear();
-            const auto limit = SizeBytes();
-            if (offset > limit || size > limit - offset) return false;
-            if (!size) return true;
-            // Canonical readers also probe 32-byte object headers. Read their
-            // enclosing blocks from the held handle without populating cache.
-            const auto aligned = offset - offset % 4096;
-            const auto prefix = static_cast<std::size_t>(offset - aligned);
-            const auto length = (prefix + size + 4095) / 4096 * 4096;
-            if (length > limit - aligned || !device_.ReadForVerification(aligned, length, bytes)) return false;
-            if (prefix) bytes.erase(bytes.begin(), bytes.begin() + prefix);
-            bytes.resize(size);
-            return true;
-        }
-    private:
-        const BlockDevice& device_;
-        const std::uint64_t window_;
-    } device_source(*device_, transition ? supplied->container.superblock.block_count * 4096 : 0);
-    catalog::BudgetedRandomAccessSource source(device_source, budget);
-    const auto current = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
-    if (!current || current->container.superblock_bytes != supplied->container.superblock_bytes ||
-        current->container.superblock_physical_block != supplied->container.superblock_physical_block ||
-        current->volumes.size() != 1 || current->volumes.front().superblock.object_id != context_.volume_object_id)
-        return fail("RetainedAcceptedEndpointMismatch");
-    const auto current_xid = current->container.superblock.xid;
-    std::vector<std::uint64_t> pins;
-    std::uint64_t previous_sequence = marks.cleanup_sequence;
-    std::size_t mutation_count = 0;
-    for (std::size_t i = 0; i < batches.size(); ++i)
-    {
-        const auto& batch = batches[i];
-        if (!batch.preimage_checkpoint_xid || batch.preimage_checkpoint_xid > current_xid ||
-            batch.accepted_sequence <= previous_sequence || batch.accepted_sequence > marks.accepted_sequence ||
-            batch.mutations.empty() || batch.mutations.size() > 64 ||
-            batch.mutations.size() > 256 - mutation_count ||
-            (i && batch.preimage_checkpoint_xid != batches[i - 1].preimage_checkpoint_xid + 1))
-            return fail("RetainedAcceptedOrderUnproven");
-        previous_sequence = batch.accepted_sequence;
-        mutation_count += batch.mutations.size();
-        pins.push_back(batch.preimage_checkpoint_xid);
-    }
-    if (batches.front().preimage_checkpoint_xid >= current_xid ||
-        (batches.back().preimage_checkpoint_xid != current_xid &&
-            batches.back().preimage_checkpoint_xid + 1 != current_xid))
-        return fail("RetainedAcceptedPrefixUnavailable");
-    std::vector<AppleRecoveryCheckpointView> history;
-    if (!LoadAppleRecoveryCheckpoints(source, *current, pins, history, error))
-        return fail("RetainedAcceptedHistoryUnavailable");
-    const auto checkpoint = [&](std::uint64_t xid) -> const catalog::AppleCheckpointView* {
-        if (xid == current_xid) return &*current;
-        for (const auto& entry : history) if (entry.checkpoint.container.superblock.xid == xid) return &entry.checkpoint;
-        return nullptr;
-    };
-    // Keep the original historical bytes, not a mutable projection or a caller's
-    // claimed fingerprint, through reconstruction and the final readback.
-    std::map<std::uint64_t, std::vector<std::byte>> historical_bytes;
-    const auto retain = [&](std::uint64_t block) {
-        if (historical_bytes.contains(block)) return true;
-        if (historical_bytes.size() >= 8192) return false;
-        std::vector<std::byte> bytes;
-        if (!source.Read(block * 4096, 4096, bytes)) return false;
-        historical_bytes.emplace(block, std::move(bytes));
-        return true;
-    };
-    for (const auto& entry : history)
-    {
-        for (const auto block : entry.metadata_blocks) if (!retain(block)) return fail("RetainedAcceptedHistoryLimit");
-        for (const auto& extent : entry.payload_extents)
-            for (std::uint64_t i = 0; i < extent.block_count; ++i)
-                if (!retain(extent.physical_block + i)) return fail("RetainedAcceptedHistoryLimit");
-    }
-    std::vector<std::uint64_t> publication_pins, proven;
-    constexpr std::uint64_t file_limit = 8ULL << 20, payload_limit = 32ULL << 20;
-    std::uint64_t payload_total = 0, materialized_total = 0;
-    previous_sequence = marks.cleanup_sequence;
-    for (const auto& batch : batches)
-    {
-        publication_pins.push_back(batch.preimage_checkpoint_xid);
-        const auto* before = checkpoint(batch.preimage_checkpoint_xid);
-        if (!before || before->volumes.size() != 1 ||
-            before->volumes.front().superblock.uuid_hex != current->volumes.front().superblock.uuid_hex)
-            return fail("RetainedAcceptedOwnerMismatch");
-        std::vector<MutationRequest> requests;
-        std::vector<std::vector<std::byte>> write_payloads;
-        const auto decode_text = [&](const std::string& text, std::wstring& path) {
-            if (text.empty() || text.size() > 4096 || text.find('\0') != std::string::npos) return false;
-            const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-                static_cast<int>(text.size()), nullptr, 0);
-            if (length <= 0) return false;
-            path.resize(length);
-            std::string roundtrip;
-            return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
-                static_cast<int>(text.size()), path.data(), length) == length &&
-                WideToUtf8Strict(path, roundtrip) && roundtrip == text;
-        };
-        const auto decode_path = [&](const std::string& text, std::wstring& path) {
-            return decode_text(text, path) && NormalizePath(path) == path;
-        };
-        for (const auto& record : batch.mutations)
-        {
-            if (record.volume_identity != volume_identity || record.transaction_id != batch.transaction_id ||
-                !record.transaction_id || record.sequence <= previous_sequence || record.sequence >= batch.accepted_sequence ||
-                record.state != WriteAheadLog::RecordState::Prepared || record.object_id <= 2 || !record.parent_object_id ||
-                !WriteAheadLog::UnlinkOutcomeIsConsistent(record))
-                return fail("RetainedAcceptedOriginalIdentityInvalid");
-            previous_sequence = record.sequence;
-            MutationRequest request;
-            if (!decode_path(record.path_utf8, request.path)) return fail("RetainedAcceptedPathInvalid");
-            request.object_id = record.object_id; request.generation = record.parent_object_id;
-            using Operation = WriteAheadLog::OperationKind;
-            const bool write = record.operation == Operation::Write;
-            const bool metadata = record.operation == Operation::SetInodeMetadata;
-            const bool rename = record.operation == Operation::Rename;
-            const bool attribute = record.operation == Operation::SetExtendedAttribute ||
-                record.operation == Operation::RemoveExtendedAttribute;
-            const bool link_target = record.operation == Operation::SetSymbolicLinkTarget;
-            if ((!rename && (record.flags ||
-                    (!attribute && !link_target && !record.secondary_path_utf8.empty()))) ||
-                (rename && ((record.flags & ~0x4u) || !decode_path(record.secondary_path_utf8, request.secondary_path))) ||
-                (record.unlink_outcome && record.operation != Operation::Delete) ||
-                (!write && !metadata && !attribute && (record.payload_length || record.payload_offset || record.payload_spool_id ||
-                    !record.inline_payload.empty() || std::any_of(record.payload_sha256.begin(), record.payload_sha256.end(),
-                        [](auto b) { return b != 0; }))) ||
-                (record.operation != Operation::Write && record.operation != Operation::SetBasicInfo && record.logical_offset) ||
-                (record.operation != Operation::Write && record.operation != Operation::SetFileSize && record.logical_length))
-                return fail("RetainedAcceptedMutationUnsupported");
-            std::vector<std::byte> payload;
-            switch (record.operation)
-            {
-            case Operation::CreateFile: request.operation = MutationOperation::CreateFile; break;
-            case Operation::CreateDirectory: request.operation = MutationOperation::CreateDirectory; break;
-            case Operation::Rename:
-                request.operation = MutationOperation::Rename;
-                request.replace_if_exists = (record.flags & 0x4u) != 0;
-                break;
-            case Operation::Delete:
-                if (!record.unlink_outcome) return fail("RetainedAcceptedUnlinkOutcomeMissing");
-                request.operation = MutationOperation::Delete;
-                request.expected_unlink_outcome = record.unlink_outcome;
-                break;
-            case Operation::SetBasicInfo:
-                request.operation = MutationOperation::SetBasicInfo;
-                request.timestamp_utc = record.logical_offset;
-                break;
-            case Operation::SetInodeMetadata:
-                // The WAL codec validates the canonical patch, reserved fields
-                // and SHA; staging applies that same codec to the old inode.
-                if (!WriteAheadLog::InodeMetadataMutationIsConsistent(record))
-                    return fail("RetainedAcceptedMetadataInvalid");
-                request.operation = MutationOperation::SetInodeMetadata;
-                request.inline_payload = record.inline_payload;
-                request.length = record.payload_length;
-                break;
-            case Operation::SetExtendedAttribute:
-            case Operation::RemoveExtendedAttribute:
-                if (!WriteAheadLog::ExtendedAttributeMutationIsConsistent(record) ||
-                    !decode_text(record.secondary_path_utf8, request.secondary_path))
-                    return fail("RetainedAcceptedAttributeInvalid");
-                if (record.payload_length > payload_limit - payload_total)
-                    return fail("RetainedAcceptedPayloadLimit");
-                payload_total += record.payload_length;
-                request.operation = record.operation == Operation::SetExtendedAttribute
-                    ? MutationOperation::SetExtendedAttribute : MutationOperation::RemoveExtendedAttribute;
-                request.inline_payload = record.inline_payload;
-                request.length = record.payload_length;
-                // Xattr timestamps are not persisted by this WAL operation.
-                // Preserve the preimage time; any unlogged change must fail
-                // complete publication readback, even if a later batch replaces it.
-                break;
-            case Operation::SetSymbolicLinkTarget:
-                if (!decode_text(record.secondary_path_utf8, request.secondary_path))
-                    return fail("RetainedAcceptedSymbolicLinkInvalid");
-                request.operation = MutationOperation::SetSymbolicLinkTarget;
-                break;
-            case Operation::RemoveSymbolicLinkTarget:
-                request.operation = MutationOperation::RemoveSymbolicLinkTarget;
-                break;
-            case Operation::RestoreDirectoryFromSymbolicLink:
-                if (!WriteAheadLog::DirectoryRestoreMutationIsConsistent(record))
-                    return fail("RetainedAcceptedSymbolicLinkInvalid");
-                request.operation = MutationOperation::RestoreDirectoryFromSymbolicLink;
-                break;
-            case Operation::SetFileSize:
-                if (record.logical_length > file_limit) return fail("RetainedAcceptedPayloadLimit");
-                request.operation = MutationOperation::SetFileSize;
-                request.length = record.logical_length;
-                break;
-            case Operation::Write:
-                if (!record.payload_length || record.payload_length != record.logical_length ||
-                    record.logical_offset > file_limit || record.payload_length > file_limit - record.logical_offset ||
-                    record.payload_length > payload_limit - payload_total || record.payload_spool_id != record.sequence ||
-                    !WriteAheadLog::InlinePayloadIsConsistent(record))
-                    return fail("RetainedAcceptedWriteUnsupported");
-                payload_total += record.payload_length;
-                if (transition) {
-                    if (record.payload_length > 4096 || record.payload_offset ||
-                        record.inline_payload.size() != record.payload_length ||
-                        !WriteAheadLog::InlinePayloadIsConsistent(record)) return fail("RetainedAcceptedProtectedInlineWriteRequired");
-                    payload = record.inline_payload;
-                } else if (!spool.ReadPersistedRange({volume_identity, record.object_id, record.parent_object_id,
-                        record.logical_offset, record.payload_length, record.payload_offset,
-                        record.payload_spool_id, record.payload_sha256}, payload) || payload.size() != record.payload_length ||
-                    (!record.inline_payload.empty() && record.inline_payload != payload))
-                    return fail("RetainedAcceptedOriginalPayloadInvalid");
-                request.operation = MutationOperation::Write;
-                request.offset = record.logical_offset; request.length = record.logical_length;
-                break;
-            default: return fail("RetainedAcceptedMutationUnsupported");
-            }
-            if (transition && record.operation != Operation::Write) return fail("RetainedAcceptedProtectedInlineWriteRequired");
-            requests.push_back(std::move(request));
-            write_payloads.push_back(std::move(payload));
-        }
-        previous_sequence = batch.accepted_sequence;
-        const bool pending_tail = batch.preimage_checkpoint_xid == current_xid;
-        const auto* after = pending_tail ? nullptr : checkpoint(batch.preimage_checkpoint_xid + 1);
-        if (!pending_tail && (!after || before->container.superblock.next_xid != batch.preimage_checkpoint_xid + 1))
-            return fail("RetainedAcceptedSuccessorUnavailable");
-        std::vector<catalog::BtreeRecord> records;
-        NativeApfsVolumeProjection projection;
-        if (transition ? !transition->ProjectCompletedPreimage(source, *before, budget, projection, error) :
-            (before->volumes.front().superblock.fext_tree_oid || before->volumes.front().superblock.fext_tree_type ||
-            !catalog::ReadAppleVolumeFileSystemRecords(source, before->container, before->volumes.front(), records, error) ||
-            !NativeApfsReader::TryProjectOrdinaryFileSystemRecords(records, before->container.superblock,
-                before->volumes.front().superblock, budget, projection, error))) {
-            if (transition && !error.empty()) { applied_sequences.clear(); return false; }
-            return fail("RetainedAcceptedSourceProjectionInvalid");
-        }
-        MetadataStore candidate(context_, device_);
-        candidate.context_.incompatible_features = projection.incompatible_features;
-        candidate.authoritative_apple_checkpoint_view_ = *before;
-        candidate.block_size_ = 4096; candidate.total_blocks_ = before->container.superblock.block_count;
-        candidate.checkpoint_xid_ = candidate.loaded_superblock_checkpoint_xid_ = batch.preimage_checkpoint_xid;
-        candidate.container_loaded_ = candidate.object_map_loaded_ = true;
-        candidate.root_directory_object_id_ = projection.root_directory_inode;
-        candidate.highest_committed_apple_file_system_object_id_ = projection.highest_file_system_object_id;
-        if (!BuildNativeProjectionInodeGraph(projection, [&](const auto& path) {
-                return candidate.CanonicalPathKeyFromNormalizedPath(path);
-            }, candidate.committed_inodes_, candidate.committed_path_index_, candidate.committed_directory_links_))
-            return fail("RetainedAcceptedSourceGraphInvalid");
-        candidate.committed_btree_records_ = std::move(projection.btree_records);
-        candidate.committed_extended_attributes_ = std::move(projection.extended_attributes_by_inode);
-        candidate.committed_attribute_stream_extents_ = std::move(projection.attribute_stream_extents);
-        candidate.committed_read_extents_ = std::move(projection.read_extents_by_inode);
-        for (const auto& [id, inode] : candidate.committed_inodes_)
-            if (!inode.is_directory && inode.data_physical_address)
-                candidate.committed_object_map_[id] = {id, inode.data_physical_address, inode.logical_size, projection.checkpoint_xid};
-        std::vector<std::byte> spaceman;
-        if (!source.Read(before->spaceman.object.physical_block * 4096, 4096, spaceman) ||
-            !candidate.LoadSpacemanChunkInfoState(before->spaceman.object.physical_block, spaceman, &source) ||
-            !candidate.RebuildCommittedBtreeIndex() || !candidate.EnsureRootState())
-            return fail("RetainedAcceptedSourceAllocatorInvalid");
-        candidate.native_write_ready_ = candidate.spaceman_loaded_ = candidate.commit_path_ready_ = true;
-        candidate.canonical_state_loaded_ = candidate.canonical_commit_ready_ = candidate.write_device_allowed_ = true;
-        std::map<std::uint64_t, std::vector<std::byte>> payloads;
-        const auto resize_payload = [&](std::vector<std::byte>& bytes, std::uint64_t size) {
-            if (size > file_limit) return false;
-            const auto growth = size > bytes.size() ? size - bytes.size() : 0;
-            if (growth > payload_limit - materialized_total) return false;
-            materialized_total += growth;
-            bytes.resize(static_cast<std::size_t>(size), std::byte{0});
-            return true;
-        };
-        const auto hydrate = [&](std::uint64_t id) {
-            if (payloads.contains(id)) return true;
-            const auto old = candidate.committed_inodes_.find(id);
-            if (old == candidate.committed_inodes_.end() || old->second.node_type != NodeType::RegularFile ||
-                (old->second.bsd_flags & kAppleBsdCompressedFlag)) return false;
-            auto& bytes = payloads[id];
-            if (!resize_payload(bytes, old->second.logical_size)) return false;
-            if (bytes.empty()) return true;
-            const auto extents = candidate.committed_read_extents_.find(id);
-            // TryProjectOrdinaryFileSystemRecords validates native sparse-byte
-            // and allocation accounting, and inserts explicit zero mappings for
-            // authenticated implicit holes, including a fully sparse stream.
-            // Never infer a hole from a missing or incomplete projected map.
-            if (extents == candidate.committed_read_extents_.end()) return false;
-            std::uint64_t covered = 0;
-            for (const auto& extent : extents->second)
-            {
-                if (extent.logical_offset >= bytes.size()) break;
-                if (extent.logical_offset != covered || !extent.bytes || extent.bytes > UINT64_MAX - covered)
-                    return false;
-                covered += extent.bytes;
-                if (!extent.physical_address) continue;
-                const auto count = static_cast<std::size_t>((std::min)(extent.bytes, bytes.size() - extent.logical_offset));
-                std::vector<std::byte> original;
-                if (!source.Read(extent.physical_address, count, original) || original.size() != count) return false;
-                std::copy(original.begin(), original.end(), bytes.begin() + static_cast<std::size_t>(extent.logical_offset));
-            }
-            return covered >= bytes.size();
-        };
-        candidate.SetFilePayloadRangeProvider([&](const auto& path, auto identity, auto offset, auto destination) {
-            const auto inode = candidate.LookupWorkingInodeByPath(path);
-            const auto payload = payloads.find(identity.object_id);
-            if (!inode || inode->object_id != identity.object_id || inode->xid != identity.generation ||
-                identity.generation != batch.preimage_checkpoint_xid + 1 || payload == payloads.end() ||
-                inode->logical_size != payload->second.size() || offset > payload->second.size() ||
-                destination.size() > payload->second.size() - offset) return false;
-            std::copy_n(payload->second.begin() + static_cast<std::size_t>(offset), destination.size(), destination.begin());
-            return true;
-        });
-        for (std::size_t i = 0; i < requests.size(); ++i)
-        {
-            const auto& request = requests[i];
-            const bool content = request.operation == MutationOperation::Write || request.operation == MutationOperation::SetFileSize;
-            if (content && !hydrate(request.object_id)) return fail("RetainedAcceptedSourcePayloadUnsupported");
-            PayloadIdentity identity;
-            if (candidate.StageMutation(request, &identity) != MutationStatus::Applied ||
-                identity.object_id != request.object_id || identity.generation != request.generation)
-                return fail("RetainedAcceptedOriginalStageMismatch");
-            if (request.operation == MutationOperation::CreateFile) payloads[request.object_id].clear();
-            if (content)
-            {
-                const auto inode = candidate.LookupWorkingInodeByPath(request.path);
-                auto& bytes = payloads.at(request.object_id);
-                // Staging owns size/generation semantics. Resizing here also
-                // forgets truncated bytes before a later extension in this batch.
-                if (!inode || !resize_payload(bytes, inode->logical_size)) return fail("RetainedAcceptedPayloadLimit");
-                if (request.operation == MutationOperation::Write)
-                {
-                    const auto& payload = write_payloads[i];
-                    if (request.offset > bytes.size() || payload.size() > bytes.size() - request.offset)
-                        return fail("RetainedAcceptedPayloadRangeInvalid");
-                    std::copy(payload.begin(), payload.end(), bytes.begin() + static_cast<std::size_t>(request.offset));
-                }
-            }
-        }
-        // The original pending namespace, identity and reconstructed payload must stage
-        // against the actual endpoint before any prefix can earn a receipt.
-        if (pending_tail) continue;
-        // Reconstruct only the descriptor selection at the historical boundary.
-        // Authentic old roots/allocator/payload still come from the held source.
-        // This view is private to no-I/O planning; the writer's latest-checkpoint
-        // drift guard and every actual publication source remain unchanged.
-        class HistoricalPlanningSource final : public catalog::RandomAccessSource
-        {
-        public:
-            HistoricalPlanningSource(const catalog::RandomAccessSource& source,
-                const catalog::AppleCheckpointView& before, const std::vector<AppleRecoveryCheckpointView>& history,
-                const catalog::AppleCheckpointView& current) : source_(source), before_(before)
-            {
-                for (const auto& entry : history)
-                    if (entry.checkpoint.container.superblock.xid > before.container.superblock.xid)
-                        hidden_.push_back(entry.checkpoint.container.superblock_physical_block);
-                hidden_.push_back(current.container.superblock_physical_block);
-            }
-            std::uint64_t SizeBytes() const override { return source_.SizeBytes(); }
-            std::shared_ptr<catalog::ApfsReadBudget> ReadBudget() const override { return source_.ReadBudget(); }
-            bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& bytes) const override
-            {
-                if (!source_.Read(offset, size, bytes)) return false;
-                const auto overlay = [&](std::uint64_t start, const std::vector<std::byte>* replacement) {
-                    const auto begin = (std::max)(offset, start);
-                    const auto end = (std::min)(offset + size, start + 4096);
-                    if (begin >= end) return;
-                    for (auto at = begin; at < end; ++at)
-                        bytes[static_cast<std::size_t>(at - offset)] = replacement
-                            ? (*replacement)[static_cast<std::size_t>(at - start)] : std::byte{0};
-                };
-                for (const auto block : hidden_) overlay(block * 4096, nullptr);
-                overlay(0, &before_.container.superblock_bytes);
-                return true;
-            }
-        private:
-            const catalog::RandomAccessSource& source_;
-            const catalog::AppleCheckpointView& before_;
-            std::vector<std::uint64_t> hidden_;
-        } historical_source(source, *before, history, *current);
-        AppleCheckpointPublicationPlan publication;
-        bool compact_layout = false;
-        const auto reconstruct = [&] {
-            publication = {};
-            return candidate.CommitApplePendingMutations(publication_pins, false, nullptr, {}, false, &publication, &historical_source, compact_layout) ==
-                CommitStatus::NothingToCommit;
-        };
-        const auto readback = [&](const auto& write) {
-            std::vector<std::byte> bytes;
-            return !write.bytes.empty() && write.bytes.size() % 4096 == 0 &&
-                source.Read(write.physical_block * 4096, write.bytes.size(), bytes) && bytes == write.bytes;
-        };
-        const auto exact_publication = [&] {
-            return publication.transaction_xid == batch.preimage_checkpoint_xid + 1 &&
-                publication.published_checkpoint.superblock_bytes == after->container.superblock_bytes &&
-                publication.superblock_write.physical_block == after->container.superblock_physical_block &&
-                readback(publication.superblock_write) &&
-                std::all_of(publication.before_superblock_writes.begin(), publication.before_superblock_writes.end(), readback);
-        };
-        bool matched = (transition ? transition->WithVerificationCandidate(candidate, reconstruct, error) : reconstruct()) && exact_publication();
-        // Original journals carry no layout version. Keep their legacy proof
-        // first, then recognize a forward compact publication only by the same
-        // complete byte-for-byte proof. Neither attempt can publish or accept.
-        if (!matched && !transition && !budget->Failed()) {
-            compact_layout = true;
-            matched = reconstruct() && exact_publication();
-        }
-        if (!matched)
-            return fail("RetainedAcceptedPublicationReadbackMismatch");
-        proven.push_back(batch.accepted_sequence);
-    }
-    for (const auto& [block, original] : historical_bytes)
-    {
-        std::vector<std::byte> fresh;
-        if (!source.Read(block * 4096, 4096, fresh) || fresh != original) return fail("RetainedAcceptedHistoryChanged");
-    }
-    const auto endpoint = catalog::LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
-    const auto now = journal.Watermarks();
-    if (!endpoint || endpoint->container.superblock_bytes != current->container.superblock_bytes ||
-        endpoint->container.superblock_physical_block != current->container.superblock_physical_block || budget->Failed() ||
-        !device_->IsExclusiveWriteSourceObservationCurrent(*source_observation) ||
-        journal.ObservedJournalWriterLeaseGeneration() != lease || !journal.RecoveryStateValid() ||
-        journal.ObservedJournalAppendLeaseGeneration() != lease ||
-        now.accepted_sequence != marks.accepted_sequence || now.apfs_durable_sequence != marks.apfs_durable_sequence ||
-        now.cleanup_sequence != marks.cleanup_sequence || (transition && !transition->VerifyOriginal(journal, error)))
-        return fail("RetainedAcceptedAuthorityChanged");
-    applied_sequences = std::move(proven);
-    return !applied_sequences.empty();
-}
-catch (const std::bad_alloc&) { applied_sequences.clear(); error = "RetainedAcceptedResourceLimit"; return false; }
-catch (const std::length_error&) { applied_sequences.clear(); error = "RetainedAcceptedResourceLimit"; return false; }
-
-#include "BackupImageRecovery.inc"
-#include "BackupRetainedPrefix.inc"
-
 MetadataStore::CommitStatus MetadataStore::CommitPendingMutations(
     const std::vector<std::uint64_t>& required_checkpoint_xids)
 {
-    return CommitPendingMutations(required_checkpoint_xids, {}, true);
+    return CommitPendingMutations(required_checkpoint_xids, {});
 }
 
 MetadataStore::CommitStatus MetadataStore::CommitPendingMutations(
     const std::vector<std::uint64_t>& required_checkpoint_xids,
-    std::shared_ptr<PreparedAppleMetadataPlan> prepared, bool compact_plain_layout)
+    std::shared_ptr<PreparedAppleMetadataPlan> prepared)
 {
     if (immutable_snapshot_view_) return CommitStatus::NotWritable;
     ScopedPerfTimer perf_scope(commit_pending_perf_);
@@ -14799,2665 +8490,11 @@ MetadataStore::CommitStatus MetadataStore::CommitPendingMutations(
     std::wstring apple_writer_reason;
     if (CanUseAppleTransactionWriter(&apple_writer_reason))
     {
-        return CommitApplePendingMutations(required_checkpoint_xids, false, nullptr, std::move(prepared), false, nullptr, nullptr, compact_plain_layout);
-    }
-    if (std::any_of(pending_mutations_.begin(), pending_mutations_.end(), [](const auto& mutation) {
-            return mutation.operation == MutationOperation::RenameVolume || mutation.operation == MutationOperation::SetVolumeQuotaReserve || mutation.operation == MutationOperation::RepairVolumeFileCount; }))
-        return fail_commit(CommitStatus::NotWritable, "volume-rename-requires-canonical-writer");
-    const auto has_special_nodes = [](const auto& inodes)
-    {
-        return std::any_of(inodes.begin(), inodes.end(), [](const auto& entry)
-        {
-            const auto type = entry.second.node_type;
-            return type == NodeType::Fifo || type == NodeType::Socket ||
-                type == NodeType::CharacterDevice || type == NodeType::BlockDevice;
-        });
-    };
-    // The private checkpoint codec stores only a directory bit. Check the old
-    // graph too so a final unlink cannot reach that lossy representation.
-    if (has_special_nodes(committed_inodes_) || has_special_nodes(working_inodes_))
-    {
-        last_commit_failure_reason_ = L"SpecialNodeRequiresAppleTransactionWriter";
-        last_commit_failure_detail_ = std::move(apple_writer_reason);
-        return fail_commit(CommitStatus::InvariantFailed, "special-node-writer-unsupported");
-    }
-    if (!required_checkpoint_xids.empty())
-    {
-        last_commit_failure_reason_ = L"CheckpointRetentionUnsupported";
-        last_commit_failure_detail_ = std::move(apple_writer_reason);
-        return fail_commit(
-            CommitStatus::InvariantFailed,
-            "checkpoint-retention-unsupported");
-    }
-    if (!AllowCommitStage("before-preflight"))
-    {
-        return fail_commit(CommitStatus::InvariantFailed, "preflight-stage-blocked");
-    }
-    if (!SanitizeWorkingFreeExtents())
-    {
-        return fail_commit(CommitStatus::InvariantFailed, "working-free-extents-sanitize-failed");
-    }
-    const auto strict_preflight =
-        commit_stage_hook_requires_strict_verification_ || IsStrictCommitVerificationEnabled();
-    const auto delayable_content_preflight = PendingMutationsCanSkipPreflightInodeGraphValidation();
-    const auto validate_inode_graphs = strict_preflight || !delayable_content_preflight;
-    const auto validate_projected_btree_state =
-        strict_preflight ||
-        !PendingMutationsCanSkipPreflightProjectedBtreeValidation();
-    if (!validate_inode_graphs)
-    {
-        commit_inode_graph_validation_skip_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (!validate_projected_btree_state)
-    {
-        commit_projected_btree_validation_skip_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (!ValidatePendingCommitState(validate_inode_graphs, validate_projected_btree_state))
-    {
-        return fail_commit(CommitStatus::InvariantFailed, "preflight-validation-failed");
-    }
-
-    const auto target_xid = checkpoint_xid_ + 1;
-    if (!BuildCommitBlob(target_xid) || commit_blob_serialization_buffer_.empty())
-    {
-        return fail_commit(CommitStatus::PersistFailed, "commit-blob-build-failed");
-    }
-    auto& commit_blob = commit_blob_serialization_buffer_;
-    const auto commit_blob_persist_bytes = AlignExtentBytes(static_cast<std::uint64_t>(commit_blob.size()));
-    if (commit_blob_persist_bytes == 0 ||
-        commit_blob_persist_bytes < static_cast<std::uint64_t>(commit_blob.size()) ||
-        commit_blob_persist_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-    {
-        return fail_commit(CommitStatus::PersistFailed, "commit-blob-alignment-invalid");
-    }
-    if (static_cast<std::size_t>(commit_blob_persist_bytes) > commit_blob.size())
-    {
-        commit_blob.resize(static_cast<std::size_t>(commit_blob_persist_bytes), std::byte{0});
-    }
-
-    ExtentAllocator::ContiguousAllocationUndo commit_extent_undo{};
-    const auto working_next_extent_snapshot = working_next_ephemeral_extent_;
-    const auto working_free_extents_sanitized_snapshot = working_free_extents_sanitized_;
-    auto commit_extent = AllocateExtentFromSanitizedWorkingFreeExtents(
-        commit_blob_persist_bytes,
-        &commit_extent_undo);
-    if (!commit_extent.has_value())
-    {
-        return fail_commit(CommitStatus::AllocationFailed, "commit-extent-allocate-failed");
-    }
-    const auto restore_commit_extent_allocation = [&]() -> bool
-    {
-        switch (commit_extent_undo.source)
-        {
-        case ExtentAllocator::ContiguousAllocationUndo::Source::FreeExtent:
-            if (commit_extent_undo.free_extent_erased)
-            {
-                const auto insert_index = std::min(
-                    commit_extent_undo.free_extent_index,
-                    working_spaceman_free_extents_.size());
-                working_spaceman_free_extents_.insert(
-                    working_spaceman_free_extents_.begin() + static_cast<std::ptrdiff_t>(insert_index),
-                    commit_extent_undo.previous_free_extent);
-            }
-            else if (commit_extent_undo.free_extent_index < working_spaceman_free_extents_.size())
-            {
-                working_spaceman_free_extents_[commit_extent_undo.free_extent_index] =
-                    commit_extent_undo.previous_free_extent;
-            }
-            else
-            {
-                return false;
-            }
-            commit_extent_working_free_local_rollback_count_.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        case ExtentAllocator::ContiguousAllocationUndo::Source::EphemeralTail:
-            working_next_ephemeral_extent_ = commit_extent_undo.previous_next_ephemeral_extent;
-            commit_extent_working_free_local_rollback_count_.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        case ExtentAllocator::ContiguousAllocationUndo::Source::None:
-        default:
-            return false;
-        }
-    };
-    std::vector<ExtentAllocator::AddFreeExtentUndo> commit_working_free_extent_add_undos;
-    if (!StageSpacemanAllocation(*commit_extent, commit_blob_persist_bytes))
-    {
-        if (!restore_commit_extent_allocation())
-        {
-            working_next_ephemeral_extent_ = working_next_extent_snapshot;
-            commit_extent_working_free_snapshot_count_.fetch_add(1, std::memory_order_relaxed);
-            (void)SanitizeWorkingFreeExtents();
-        }
-        return fail_commit(CommitStatus::AllocationFailed, "commit-extent-stage-allocation-failed");
-    }
-    const auto rollback_commit_extent_stage = [&]()
-    {
-        bool exact_working_free_rollback = true;
-        for (auto undo_it = commit_working_free_extent_add_undos.rbegin();
-             undo_it != commit_working_free_extent_add_undos.rend();
-             ++undo_it)
-        {
-            if (!ExtentAllocator::RollbackAddFreeExtent(working_spaceman_free_extents_, *undo_it))
-            {
-                commit_extent_working_free_snapshot_count_.fetch_add(1, std::memory_order_relaxed);
-                (void)SanitizeWorkingFreeExtents();
-                exact_working_free_rollback = false;
-                break;
-            }
-            commit_extent_working_free_local_rollback_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        commit_working_free_extent_add_undos.clear();
-        if (!pending_spaceman_allocations_.empty() &&
-            pending_spaceman_allocations_.back().physical_address == *commit_extent)
-        {
-            ErasePendingSpacemanAllocationAt(pending_spaceman_allocations_.size() - 1);
-        }
-        working_next_ephemeral_extent_ = working_next_extent_snapshot;
-        if (exact_working_free_rollback && restore_commit_extent_allocation())
-        {
-            return;
-        }
-
-        tracking_spaceman_free_extent_delta_ = true;
-        ScopeExit clear_tracking_spaceman_free_extent_delta{
-            [&]()
-            {
-                tracking_spaceman_free_extent_delta_ = false;
-            }};
-        if (FreeExtent(*commit_extent, commit_blob_persist_bytes))
-        {
-            commit_extent_working_free_local_rollback_count_.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-
-        commit_extent_working_free_snapshot_count_.fetch_add(1, std::memory_order_relaxed);
-        (void)SanitizeWorkingFreeExtents();
-    };
-    if (!ValidateCommitExtentStage(*commit_extent, commit_blob_persist_bytes))
-    {
-        rollback_commit_extent_stage();
-        return fail_commit(CommitStatus::InvariantFailed, "commit-extent-fast-validation-failed");
-    }
-
-    struct PendingPayloadWriteView
-    {
-        std::uint64_t physical_address = 0;
-        std::uint64_t object_id = 0;
-        std::uint64_t generation = 0;
-        const std::wstring* path = nullptr;
-        std::shared_ptr<std::vector<std::byte>> payload;
-        std::uint64_t logical_offset = 0;
-        std::uint64_t logical_size = 0;
-        std::size_t offset = 0;
-        std::size_t length = 0;
-    };
-
-    last_raw_mutation_count_.store(
-        static_cast<std::uint64_t>(pending_mutations_.size()),
-        std::memory_order_relaxed);
-    last_compacted_mutation_count_.store(
-        static_cast<std::uint64_t>(pending_payload_object_ids_.size()),
-        std::memory_order_relaxed);
-    CompactPendingPayloadSummaryObjectOrder();
-
-    std::size_t pending_payload_write_reserve = pending_payload_object_order_.size();
-    std::size_t pending_payload_write_reserve_extra = 0;
-    const auto add_pending_payload_write_reserve_extra =
-        [&](std::size_t extra_entries)
-    {
-        if (extra_entries == 0)
-        {
-            return;
-        }
-        if (extra_entries > (std::numeric_limits<std::size_t>::max() - pending_payload_write_reserve_extra))
-        {
-            pending_payload_write_reserve_extra = std::numeric_limits<std::size_t>::max();
-            return;
-        }
-        pending_payload_write_reserve_extra += extra_entries;
-    };
-    for (const auto& [object_id, ranges] : pending_written_ranges_)
-    {
-        if (ranges.size() > 1 && pending_payload_object_ids_.contains(object_id))
-        {
-            add_pending_payload_write_reserve_extra(ranges.size() - 1);
-        }
-    }
-    for (const auto& [object_id, extents] : pending_read_extent_updates_)
-    {
-        if (extents.size() <= 1 || !pending_payload_object_ids_.contains(object_id))
-        {
-            continue;
-        }
-        const auto written_ranges_it = pending_written_ranges_.find(object_id);
-        const auto already_estimated_views = written_ranges_it == pending_written_ranges_.end()
-            ? std::size_t{1}
-            : std::max<std::size_t>(1, written_ranges_it->second.size());
-        if (extents.size() > already_estimated_views)
-        {
-            add_pending_payload_write_reserve_extra(extents.size() - already_estimated_views);
-        }
-    }
-    if (pending_payload_write_reserve_extra > 0)
-    {
-        pending_payload_write_reserve_extra_pass_count_.fetch_add(1, std::memory_order_relaxed);
-        pending_payload_write_reserve_extra_entry_count_.fetch_add(
-            static_cast<std::uint64_t>(
-                std::min<std::size_t>(
-                    pending_payload_write_reserve_extra,
-                    static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max()))),
-            std::memory_order_relaxed);
-        if (pending_payload_write_reserve_extra <=
-            (std::numeric_limits<std::size_t>::max() - pending_payload_write_reserve))
-        {
-            pending_payload_write_reserve += pending_payload_write_reserve_extra;
-        }
-    }
-
-    std::vector<PendingPayloadWriteView> pending_payload_writes;
-    pending_payload_writes.reserve(pending_payload_write_reserve);
-    pending_payload_object_order_iteration_count_.fetch_add(1, std::memory_order_relaxed);
-    for (const auto object_id : pending_payload_object_order_)
-    {
-        if (!pending_payload_object_ids_.contains(object_id))
-        {
-            continue;
-        }
-
-        const auto inode_it = working_inodes_.find(object_id);
-        if (inode_it == working_inodes_.end() ||
-            inode_it->second.is_directory ||
-            inode_it->second.data_physical_address == 0 ||
-            inode_it->second.logical_size == 0)
-        {
-            continue;
-        }
-        const auto& inode = inode_it->second;
-
-        if (inode.logical_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-        {
-            rollback_commit_extent_stage();
-            return fail_commit(CommitStatus::PersistFailed, "payload-size-overflow");
-        }
-
-        std::shared_ptr<std::vector<std::byte>> payload_bytes;
-
-        std::vector<FileExtent> fallback_payload_extents;
-        const auto* payload_extents = LookupSortedReadExtents(inode.object_id);
-        if (!payload_extents)
-        {
-            if (auto pending_extents_it = pending_read_extent_updates_.find(inode.object_id);
-                pending_extents_it != pending_read_extent_updates_.end())
-            {
-                payload_extents = &pending_extents_it->second;
-            }
-            else if (auto working_extents_it = working_read_extents_.find(inode.object_id);
-                     working_extents_it != working_read_extents_.end())
-            {
-                payload_extents = &working_extents_it->second;
-            }
-            else if (auto committed_extents_it = committed_read_extents_.find(inode.object_id);
-                     committed_extents_it != committed_read_extents_.end())
-            {
-                payload_extents = &committed_extents_it->second;
-            }
-            else
-            {
-                fallback_payload_extents.push_back(FileExtent{ 0, inode.data_physical_address, inode.logical_size });
-                payload_extents = &fallback_payload_extents;
-            }
-        }
-        if (!HasLogicalExtentCoverage(*payload_extents, inode.logical_size))
-        {
-            rollback_commit_extent_stage();
-            return fail_commit(CommitStatus::PersistFailed, "payload-extent-coverage-invalid");
-        }
-
-        const auto prepared_ranges_it = prepared_payload_ranges_.find(inode.object_id);
-        const auto written_ranges_it = pending_written_ranges_.find(inode.object_id);
-        const auto append_pending_payload_write =
-            [&](std::uint64_t logical_offset, std::uint64_t physical_address, std::uint64_t bytes) -> bool
-        {
-            if (bytes == 0 ||
-                bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-                logical_offset > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-            {
-                return false;
-            }
-
-            const auto slice_offset = static_cast<std::size_t>(logical_offset);
-            const auto slice_bytes = static_cast<std::size_t>(bytes);
-            if (!file_payload_range_provider_ && !payload_bytes)
-            {
-                if (!file_payload_provider_)
-                {
-                    return false;
-                }
-                auto resolved = file_payload_provider_(inode.full_path, inode.logical_size);
-                if (!resolved.has_value())
-                {
-                    return false;
-                }
-                payload_bytes = std::make_shared<std::vector<std::byte>>(std::move(resolved.value()));
-                const auto logical_size = static_cast<std::size_t>(inode.logical_size);
-                if (payload_bytes->size() < logical_size)
-                {
-                    payload_bytes->resize(logical_size, std::byte{0});
-                }
-                else if (payload_bytes->size() > logical_size)
-                {
-                    payload_bytes->resize(logical_size);
-                }
-            }
-            if (payload_bytes &&
-                (slice_offset > payload_bytes->size() ||
-                 slice_bytes > (payload_bytes->size() - slice_offset)))
-            {
-                return false;
-            }
-
-            pending_payload_writes.push_back(PendingPayloadWriteView{
-                physical_address,
-                inode.object_id,
-                target_xid,
-                &inode.full_path,
-                payload_bytes,
-                logical_offset,
-                inode.logical_size,
-                slice_offset,
-                slice_bytes,
-            });
-            return true;
-        };
-
-        for (const auto& extent : *payload_extents)
-        {
-            if (extent.logical_offset >= inode.logical_size)
-            {
-                continue;
-            }
-
-            const auto logical_tail = inode.logical_size - extent.logical_offset;
-            const auto extent_logical_bytes = std::min(extent.bytes, logical_tail);
-            if (extent_logical_bytes == 0 ||
-                extent_logical_bytes > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-                extent.logical_offset > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-            {
-                rollback_commit_extent_stage();
-                return fail_commit(CommitStatus::PersistFailed, "payload-extent-size-invalid");
-            }
-
-            const auto extent_end = extent.logical_offset + extent_logical_bytes;
-            const auto append_unprepared_written_window =
-                [&](std::uint64_t window_begin, std::uint64_t window_end) -> bool
-            {
-                if (window_begin >= window_end)
-                {
-                    return true;
-                }
-
-                auto cursor = window_begin;
-                if (prepared_ranges_it != prepared_payload_ranges_.end())
-                {
-                    for (const auto& prepared_range : prepared_ranges_it->second)
-                    {
-                        if (prepared_range.bytes == 0 ||
-                            prepared_range.offset > (std::numeric_limits<std::uint64_t>::max() - prepared_range.bytes))
-                        {
-                            continue;
-                        }
-
-                        const auto prepared_end = prepared_range.offset + prepared_range.bytes;
-                        if (prepared_end <= cursor)
-                        {
-                            continue;
-                        }
-                        if (prepared_range.offset >= window_end)
-                        {
-                            break;
-                        }
-                        if (prepared_range.offset > cursor)
-                        {
-                            const auto logical_offset = cursor;
-                            const auto bytes = prepared_range.offset - cursor;
-                            if (extent.physical_address >
-                                (std::numeric_limits<std::uint64_t>::max() - (logical_offset - extent.logical_offset)))
-                            {
-                                rollback_commit_extent_stage();
-                                return false;
-                            }
-                            const auto physical_address = extent.physical_address + (logical_offset - extent.logical_offset);
-                            if (!append_pending_payload_write(logical_offset, physical_address, bytes))
-                            {
-                                rollback_commit_extent_stage();
-                                return false;
-                            }
-                        }
-
-                        cursor = std::max(cursor, std::min(prepared_end, window_end));
-                        if (cursor >= window_end)
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                if (cursor < window_end)
-                {
-                    if (extent.physical_address >
-                        (std::numeric_limits<std::uint64_t>::max() - (cursor - extent.logical_offset)))
-                    {
-                        rollback_commit_extent_stage();
-                        return false;
-                    }
-                    const auto physical_address = extent.physical_address + (cursor - extent.logical_offset);
-                    if (!append_pending_payload_write(cursor, physical_address, window_end - cursor))
-                    {
-                        rollback_commit_extent_stage();
-                        return false;
-                    }
-                }
-
-                return true;
-            };
-
-            if (written_ranges_it == pending_written_ranges_.end())
-            {
-                if (!append_unprepared_written_window(extent.logical_offset, extent_end))
-                {
-                    return fail_commit(CommitStatus::PersistFailed, "payload-extent-slice-invalid");
-                }
-                continue;
-            }
-
-            for (const auto& written_range : written_ranges_it->second)
-            {
-                if (written_range.bytes == 0 ||
-                    written_range.offset > (std::numeric_limits<std::uint64_t>::max() - written_range.bytes))
-                {
-                    continue;
-                }
-
-                const auto written_end = written_range.offset + written_range.bytes;
-                if (written_end <= extent.logical_offset)
-                {
-                    continue;
-                }
-                if (written_range.offset >= extent_end)
-                {
-                    break;
-                }
-
-                const auto window_begin = std::max(extent.logical_offset, written_range.offset);
-                const auto window_end = std::min(extent_end, written_end);
-                if (!append_unprepared_written_window(window_begin, window_end))
-                {
-                    return fail_commit(CommitStatus::PersistFailed, "payload-extent-slice-invalid");
-                }
-            }
-        }
-    }
-
-    const auto pending_payload_write_less =
-        [](const PendingPayloadWriteView& lhs, const PendingPayloadWriteView& rhs)
-    {
-        if (lhs.physical_address == rhs.physical_address)
-        {
-            return lhs.length < rhs.length;
-        }
-        return lhs.physical_address < rhs.physical_address;
-    };
-    const bool payload_writes_already_ordered =
-        pending_payload_writes.size() < 2 ||
-        std::is_sorted(
-            pending_payload_writes.begin(),
-            pending_payload_writes.end(),
-            pending_payload_write_less);
-    if (payload_writes_already_ordered)
-    {
-        pending_payload_write_order_fast_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        pending_payload_write_sort_count_.fetch_add(1, std::memory_order_relaxed);
-        std::sort(
-            pending_payload_writes.begin(),
-            pending_payload_writes.end(),
-            pending_payload_write_less);
-    }
-    if (pending_payload_writes.size() > 1)
-    {
-        pending_payload_write_coalesce_in_place_count_.fetch_add(1, std::memory_order_relaxed);
-        std::size_t output_index = 1;
-        std::uint64_t coalesced_entries = 0;
-        for (std::size_t read_index = 1; read_index < pending_payload_writes.size(); ++read_index)
-        {
-            auto& previous = pending_payload_writes[output_index - 1];
-            auto& write = pending_payload_writes[read_index];
-            const auto write_length = static_cast<std::uint64_t>(write.length);
-            const auto previous_length = static_cast<std::uint64_t>(previous.length);
-            const bool size_t_lengths_fit =
-                write.length <= (std::numeric_limits<std::size_t>::max() - previous.length);
-            const bool uint64_lengths_fit =
-                write_length <= (std::numeric_limits<std::uint64_t>::max() - previous_length);
-            const auto merged_size_t_length = size_t_lengths_fit ? (previous.length + write.length) : 0;
-            const auto merged_length = uint64_lengths_fit ? (previous_length + write_length) : 0;
-            const bool can_merge =
-                size_t_lengths_fit &&
-                uint64_lengths_fit &&
-                !previous.payload &&
-                !write.payload &&
-                previous.object_id == write.object_id &&
-                previous.generation == write.generation &&
-                previous.path != nullptr &&
-                write.path != nullptr &&
-                *previous.path == *write.path &&
-                previous.logical_size == write.logical_size &&
-                previous.physical_address <= (std::numeric_limits<std::uint64_t>::max() - merged_length) &&
-                previous.logical_offset <= (std::numeric_limits<std::uint64_t>::max() - merged_length) &&
-                previous.offset <= (std::numeric_limits<std::size_t>::max() - merged_size_t_length) &&
-                previous.physical_address + previous_length == write.physical_address &&
-                previous.logical_offset + previous_length == write.logical_offset &&
-                previous.offset + previous.length == write.offset;
-            if (can_merge)
-            {
-                previous.length += write.length;
-                ++coalesced_entries;
-                continue;
-            }
-
-            if (output_index != read_index)
-            {
-                pending_payload_writes[output_index] = std::move(write);
-            }
-            ++output_index;
-        }
-        if (coalesced_entries > 0)
-        {
-            pending_payload_write_coalesced_entry_count_.fetch_add(coalesced_entries, std::memory_order_relaxed);
-        }
-        pending_payload_writes.resize(output_index);
-    }
-
-    if (!AllowCommitStage("before-device-write"))
-    {
-        rollback_commit_extent_stage();
-        return CommitStatus::PersistFailed;
-    }
-
-    if (!pending_payload_writes.empty() && !AllowCommitStage("before-payload-device-write"))
-    {
-        rollback_commit_extent_stage();
-        return CommitStatus::PersistFailed;
-    }
-
-    const auto append_payload_segment = [&](const PendingPayloadWriteView& segment, std::vector<std::byte>& destination) -> bool
-    {
-        const auto original_size = destination.size();
-        if (segment.length > destination.max_size() - original_size)
-        {
-            return false;
-        }
-
-        if (segment.payload)
-        {
-            if (segment.offset > segment.payload->size() ||
-                segment.length > (segment.payload->size() - segment.offset))
-            {
-                return false;
-            }
-            destination.insert(
-                destination.end(),
-                segment.payload->begin() + static_cast<std::ptrdiff_t>(segment.offset),
-                segment.payload->begin() + static_cast<std::ptrdiff_t>(segment.offset + segment.length));
-            return true;
-        }
-
-        if (!segment.path ||
-            !file_payload_range_provider_ ||
-            segment.logical_offset > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(segment.length)))
-        {
-            return false;
-        }
-
-        destination.resize(original_size + segment.length);
-        if (file_payload_range_provider_(
-                *segment.path,
-                PayloadIdentity{ segment.object_id, segment.generation },
-                segment.logical_offset,
-                std::span<std::byte>(destination.data() + static_cast<std::ptrdiff_t>(original_size), segment.length)))
-        {
-            return true;
-        }
-
-        if (!file_payload_provider_)
-        {
-            destination.resize(original_size);
-            return false;
-        }
-
-        auto fallback_payload = file_payload_provider_(*segment.path, segment.logical_size);
-        if (!fallback_payload.has_value())
-        {
-            destination.resize(original_size);
-            return false;
-        }
-        if (segment.logical_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()))
-        {
-            destination.resize(original_size);
-            return false;
-        }
-        auto& fallback = fallback_payload.value();
-        const auto fallback_size = static_cast<std::size_t>(segment.logical_size);
-        if (fallback.size() < fallback_size)
-        {
-            fallback.resize(fallback_size, std::byte{0});
-        }
-        else if (fallback.size() > fallback_size)
-        {
-            fallback.resize(fallback_size);
-        }
-        if (segment.offset > fallback.size() ||
-            segment.length > (fallback.size() - segment.offset))
-        {
-            destination.resize(original_size);
-            return false;
-        }
-        std::copy(
-            fallback.begin() + static_cast<std::ptrdiff_t>(segment.offset),
-            fallback.begin() + static_cast<std::ptrdiff_t>(segment.offset + segment.length),
-            destination.begin() + static_cast<std::ptrdiff_t>(original_size));
-        return true;
-    };
-
-    const auto can_reference_payload = [](const PendingPayloadWriteView& write) -> bool
-    {
-        return write.payload &&
-            write.offset <= write.payload->size() &&
-            write.length <= (write.payload->size() - write.offset);
-    };
-
-    const auto pending_allocation_contains_range =
-        [&](std::uint64_t physical_address, std::uint64_t bytes) -> bool
-    {
-        if (physical_address == 0 ||
-            bytes == 0 ||
-            physical_address > (std::numeric_limits<std::uint64_t>::max() - bytes) ||
-            pending_spaceman_allocation_index_.size() != pending_spaceman_allocations_.size())
-        {
-            return false;
-        }
-
-        auto allocation_it = pending_spaceman_allocation_index_.upper_bound(physical_address);
-        if (allocation_it == pending_spaceman_allocation_index_.begin())
-        {
-            return false;
-        }
-        --allocation_it;
-        if (allocation_it->second >= pending_spaceman_allocations_.size())
-        {
-            return false;
-        }
-
-        const auto& allocation = pending_spaceman_allocations_[allocation_it->second];
-        return allocation.physical_address == allocation_it->first &&
-               PhysicalRangeContains(allocation.physical_address, allocation.bytes, physical_address, bytes);
-    };
-
-    const auto aligned_fresh_tail_write_length =
-        [&](const PendingPayloadWriteView& write) -> std::optional<std::size_t>
-    {
-        if (block_size_ == 0 || write.length == 0)
-        {
-            return std::nullopt;
-        }
-        if (write.payload && write.length > kPayloadTailZeroPadReferenceCopyLimit)
-        {
-            return std::nullopt;
-        }
-        const auto block_bytes = static_cast<std::uint64_t>(block_size_);
-        if ((write.physical_address % block_bytes) != 0 ||
-            (write.logical_offset % block_bytes) != 0 ||
-            write.logical_offset > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(write.length)))
-        {
-            return std::nullopt;
-        }
-        if ((write.logical_offset + static_cast<std::uint64_t>(write.length)) != write.logical_size)
-        {
-            return std::nullopt;
-        }
-
-        const auto aligned_length = AlignExtentBytes(static_cast<std::uint64_t>(write.length));
-        if (aligned_length == 0 ||
-            aligned_length == static_cast<std::uint64_t>(write.length) ||
-            aligned_length > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) ||
-            write.physical_address > (std::numeric_limits<std::uint64_t>::max() - aligned_length) ||
-            !pending_allocation_contains_range(write.physical_address, aligned_length))
-        {
-            return std::nullopt;
-        }
-
-        return static_cast<std::size_t>(aligned_length);
-    };
-
-    const auto record_tail_zero_pad = [&](std::size_t payload_length, std::size_t padded_length)
-    {
-        if (padded_length <= payload_length)
-        {
-            return;
-        }
-        payload_tail_zero_pad_count_.fetch_add(1, std::memory_order_relaxed);
-        payload_tail_zero_pad_bytes_.fetch_add(
-            static_cast<std::uint64_t>(padded_length - payload_length),
-            std::memory_order_relaxed);
-    };
-
-    const auto should_use_bounded_range_materialization =
-        [&](const PendingPayloadWriteView& write) -> bool
-    {
-        return !write.payload &&
-            file_payload_range_provider_ &&
-            write.length > kPayloadBatchContiguousStorageLimit;
-    };
-
-    const auto append_payload_write_window =
-        [&](const std::vector<BlockDevice::WriteSpan>& writes) -> bool
-    {
-        if (writes.empty())
-        {
-            return true;
-        }
-        std::uint64_t bytes = 0;
-        for (const auto& write : writes)
-        {
-            const auto write_bytes = static_cast<std::uint64_t>(write.buffer.size());
-            if (bytes <= (std::numeric_limits<std::uint64_t>::max() - write_bytes))
-            {
-                bytes += write_bytes;
-            }
-            else
-            {
-                bytes = std::numeric_limits<std::uint64_t>::max();
-            }
-        }
-        if (!device_->WriteBatch(writes))
-        {
-            return false;
-        }
-        payload_window_batch_count_.fetch_add(1, std::memory_order_relaxed);
-        payload_window_batch_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-        return true;
-    };
-
-    std::string bounded_materialize_failure = "unknown";
-    const auto write_bounded_range_materialized_payload =
-        [&](const PendingPayloadWriteView& write) -> bool
-    {
-        if (!file_payload_range_provider_ ||
-            write.path == nullptr ||
-            write.logical_offset > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(write.length)) ||
-            write.physical_address > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(write.length)))
-        {
-            bounded_materialize_failure = "invalid-range";
-            return false;
-        }
-
-        std::vector<std::vector<std::byte>> window_storage;
-        window_storage.reserve(
-            (kPayloadRangeMaterializationWindowBytes / kPayloadRangeMaterializationChunkBytes) + 1);
-        std::vector<BlockDevice::WriteSpan> window_writes;
-        window_writes.reserve(
-            (kPayloadRangeMaterializationWindowBytes / kPayloadRangeMaterializationChunkBytes) + 1);
-        std::uint64_t window_bytes = 0;
-        std::size_t window_storage_cursor = 0;
-        std::size_t cursor = 0;
-        const auto reset_window = [&]()
-        {
-            window_writes.clear();
-            window_bytes = 0;
-            window_storage_cursor = 0;
-        };
-        while (cursor < write.length)
-        {
-            const auto remaining = write.length - cursor;
-            const auto chunk_length = std::min<std::size_t>(
-                remaining,
-                kPayloadRangeMaterializationChunkBytes);
-            if (chunk_length == 0 ||
-                window_bytes > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(chunk_length)))
-            {
-                bounded_materialize_failure = "invalid-window";
-                return false;
-            }
-
-            if (!window_writes.empty() &&
-                (window_bytes + static_cast<std::uint64_t>(chunk_length)) >
-                    static_cast<std::uint64_t>(kPayloadRangeMaterializationWindowBytes))
-            {
-                if (!append_payload_write_window(window_writes))
-                {
-                    bounded_materialize_failure = "device-write";
-                    return false;
-                }
-                reset_window();
-            }
-
-            const auto logical_offset = write.logical_offset + static_cast<std::uint64_t>(cursor);
-            const auto physical_address = write.physical_address + static_cast<std::uint64_t>(cursor);
-            if (window_storage_cursor == window_storage.size())
-            {
-                window_storage.emplace_back();
-            }
-            else
-            {
-                payload_range_materialized_buffer_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-            }
-            auto& chunk = window_storage[window_storage_cursor++];
-            if (chunk.size() != chunk_length)
-            {
-                chunk.resize(chunk_length);
-                payload_range_materialized_buffer_resize_count_.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (!file_payload_range_provider_(
-                    *write.path,
-                    PayloadIdentity{ write.object_id, write.generation },
-                    logical_offset,
-                    std::span<std::byte>(chunk.data(), chunk.size())))
-            {
-                bounded_materialize_failure = "range-provider";
-                return false;
-            }
-
-            payload_range_materialized_chunk_count_.fetch_add(1, std::memory_order_relaxed);
-            payload_range_materialized_chunk_bytes_.fetch_add(
-                static_cast<std::uint64_t>(chunk_length),
-                std::memory_order_relaxed);
-            window_writes.push_back(BlockDevice::WriteSpan{
-                physical_address,
-                std::span<const std::byte>(chunk.data(), chunk.size()),
-            });
-            window_bytes += static_cast<std::uint64_t>(chunk_length);
-            cursor += chunk_length;
-        }
-
-        if (!append_payload_write_window(window_writes))
-        {
-            bounded_materialize_failure = "device-write";
-            return false;
-        }
-        return true;
-    };
-
-    std::size_t materialized_payload_bytes = 0;
-    bool use_contiguous_payload_storage = true;
-    for (const auto& write : pending_payload_writes)
-    {
-        if (should_use_bounded_range_materialization(write))
-        {
-            continue;
-        }
-        const auto padded_length = aligned_fresh_tail_write_length(write);
-        if (!padded_length.has_value() && can_reference_payload(write))
-        {
-            continue;
-        }
-        const auto materialized_length = padded_length.value_or(write.length);
-        if (materialized_length > (std::numeric_limits<std::size_t>::max() - materialized_payload_bytes))
-        {
-            use_contiguous_payload_storage = false;
-            break;
-        }
-        materialized_payload_bytes += materialized_length;
-    }
-    if (materialized_payload_bytes > kPayloadBatchContiguousStorageLimit)
-    {
-        use_contiguous_payload_storage = false;
-    }
-
-    std::vector<std::byte> contiguous_payload_storage;
-    if (use_contiguous_payload_storage && materialized_payload_bytes > 0)
-    {
-        contiguous_payload_storage.reserve(materialized_payload_bytes);
-    }
-
-    std::vector<std::vector<std::byte>> payload_batch_storage;
-    if (!use_contiguous_payload_storage)
-    {
-        payload_batch_storage.reserve(pending_payload_writes.size());
-    }
-    std::vector<BlockDevice::WriteSpan> payload_batch_writes;
-    payload_batch_writes.reserve(pending_payload_writes.size() + 1);
-    std::vector<PendingPayloadWriteView> bounded_payload_writes;
-    for (const auto& write : pending_payload_writes)
-    {
-        if (write.length > static_cast<std::size_t>(std::numeric_limits<std::uint64_t>::max() - write.physical_address))
-        {
-            rollback_commit_extent_stage();
-            return fail_commit(
-                CommitStatus::PersistFailed,
-                ("payload-device-write-failed:overflow-phys:err=" + std::to_string(device_->LastIoError())).c_str());
-        }
-
-        if (should_use_bounded_range_materialization(write))
-        {
-            bounded_payload_writes.push_back(write);
-            continue;
-        }
-
-        const auto padded_length = aligned_fresh_tail_write_length(write);
-        const auto materialized_length = padded_length.value_or(write.length);
-        if (!padded_length.has_value() && can_reference_payload(write))
-        {
-            payload_batch_writes.push_back(BlockDevice::WriteSpan{
-                write.physical_address,
-                std::span<const std::byte>(
-                    write.payload->data() + static_cast<std::ptrdiff_t>(write.offset),
-                    write.length),
-                write.payload.get(),
-            });
-            continue;
-        }
-
-        if (use_contiguous_payload_storage)
-        {
-            const auto materialized_offset = contiguous_payload_storage.size();
-            if (!append_payload_segment(write, contiguous_payload_storage) ||
-                contiguous_payload_storage.size() != (materialized_offset + write.length))
-            {
-                rollback_commit_extent_stage();
-                return fail_commit(
-                    CommitStatus::PersistFailed,
-                    ("payload-device-write-failed:append-contiguous:err=" + std::to_string(device_->LastIoError())).c_str());
-            }
-            if (materialized_length < write.length ||
-                materialized_length > (std::numeric_limits<std::size_t>::max() - materialized_offset))
-            {
-                rollback_commit_extent_stage();
-                return fail_commit(
-                    CommitStatus::PersistFailed,
-                    ("payload-device-write-failed:padded-length:err=" + std::to_string(device_->LastIoError())).c_str());
-            }
-            if (padded_length.has_value())
-            {
-                contiguous_payload_storage.resize(materialized_offset + materialized_length, std::byte{0});
-                record_tail_zero_pad(write.length, materialized_length);
-            }
-            payload_batch_writes.push_back(BlockDevice::WriteSpan{
-                write.physical_address,
-                std::span<const std::byte>(
-                    contiguous_payload_storage.data() + static_cast<std::ptrdiff_t>(materialized_offset),
-                    materialized_length),
-                &contiguous_payload_storage,
-            });
-            continue;
-        }
-
-        payload_batch_storage.emplace_back();
-        auto& materialized_payload = payload_batch_storage.back();
-        if (!append_payload_segment(write, materialized_payload) ||
-            materialized_payload.size() != write.length)
-        {
-            rollback_commit_extent_stage();
-            return fail_commit(
-                CommitStatus::PersistFailed,
-                ("payload-device-write-failed:append-batch:err=" + std::to_string(device_->LastIoError())).c_str());
-        }
-        if (padded_length.has_value())
-        {
-            materialized_payload.resize(materialized_length, std::byte{0});
-            record_tail_zero_pad(write.length, materialized_length);
-        }
-        payload_batch_writes.push_back(BlockDevice::WriteSpan{
-            write.physical_address,
-            std::span<const std::byte>(materialized_payload.data(), materialized_payload.size()),
-        });
-    }
-
-    if (!AllowCommitStage("before-commit-blob-device-write"))
-    {
-        rollback_commit_extent_stage();
-        return CommitStatus::PersistFailed;
-    }
-    if (!bounded_payload_writes.empty())
-    {
-        if (!append_payload_write_window(payload_batch_writes))
-        {
-            rollback_commit_extent_stage();
-            return fail_commit(
-                CommitStatus::PersistFailed,
-                (std::string("payload-device-write-failed:batch-window:err=") + std::to_string(device_->LastIoError())).c_str());
-        }
-        payload_batch_writes.clear();
-        for (const auto& write : bounded_payload_writes)
-        {
-            if (!write_bounded_range_materialized_payload(write))
-            {
-                rollback_commit_extent_stage();
-                return fail_commit(
-                    CommitStatus::PersistFailed,
-                    (std::string("payload-device-write-failed:bounded-materialize:") +
-                     bounded_materialize_failure +
-                     ":err=" +
-                     std::to_string(device_->LastIoError())).c_str());
-            }
-        }
-    }
-    payload_batch_writes.push_back(BlockDevice::WriteSpan{
-        *commit_extent,
-        std::span<const std::byte>(commit_blob.data(), commit_blob.size()),
-    });
-    if (!device_->WriteBatch(payload_batch_writes))
-    {
-        rollback_commit_extent_stage();
-        return fail_commit(CommitStatus::PersistFailed, "commit-blob-device-write-failed");
-    }
-    if (!AllowCommitStage("before-device-flush"))
-    {
-        rollback_commit_extent_stage();
-        return CommitStatus::FlushFailed;
-    }
-    if (!device_->Flush())
-    {
-        rollback_commit_extent_stage();
-        return fail_commit(
-            CommitStatus::FlushFailed,
-            (std::string("device-flush-failed:err=") + std::to_string(device_->LastIoError())).c_str());
-    }
-
-    const auto has_spaceman_deltas =
-        !pending_spaceman_allocations_.empty() ||
-        !pending_spaceman_deallocations_.empty();
-    const auto can_apply_allocations_locally =
-        !pending_spaceman_allocations_.empty() &&
-        pending_spaceman_deallocations_.empty();
-    const auto can_apply_spaceman_deltas_locally =
-        can_apply_allocations_locally ||
-        !pending_spaceman_deallocations_.empty();
-    std::optional<std::vector<SpacemanAllocation>> committed_allocations_snapshot;
-    std::optional<std::vector<SpacemanAllocation>> committed_free_extents_snapshot;
-    if (has_spaceman_deltas && !can_apply_spaceman_deltas_locally)
-    {
-        committed_allocations_snapshot = committed_spaceman_allocations_;
-        committed_free_extents_snapshot = committed_spaceman_free_extents_;
-        committed_spaceman_full_snapshot_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    std::vector<BtreeRecordRestoreEntry> committed_btree_restores;
-    committed_btree_restores.reserve(pending_btree_records_.size() * 2);
-    auto last_commit_blob_snapshot = last_commit_blob_address_;
-    auto last_commit_blob_bytes_snapshot = last_commit_blob_bytes_;
-    auto checkpoint_xid_snapshot = checkpoint_xid_;
-    auto last_committed_xid_snapshot = last_committed_xid_;
-
-    struct CommittedObjectMapRestoreEntry
-    {
-        std::uint64_t object_id = 0;
-        std::optional<ObjectMapUpdate> previous;
-    };
-    struct CommittedReadExtentRestoreEntry
-    {
-        std::uint64_t object_id = 0;
-        std::optional<std::vector<FileExtent>> previous;
-    };
-    struct CommittedInodeRestoreEntry
-    {
-        std::uint64_t object_id = 0;
-        std::optional<InodeRecord> previous;
-    };
-    struct CommittedPathIndexRestoreEntry
-    {
-        std::wstring key;
-        std::optional<std::uint64_t> previous;
-    };
-    struct CommittedDirectoryLinkRestoreEntry
-    {
-        std::uint64_t parent_object_id = 0;
-        std::wstring entry_name;
-        std::optional<DirectoryLink> previous;
-    };
-    std::vector<CommittedObjectMapRestoreEntry> committed_object_map_restores;
-    std::vector<CommittedReadExtentRestoreEntry> committed_read_extent_restores;
-    std::vector<CommittedInodeRestoreEntry> committed_inode_restores;
-    std::vector<CommittedPathIndexRestoreEntry> committed_path_index_restores;
-    std::vector<CommittedDirectoryLinkRestoreEntry> committed_directory_link_restores;
-    std::unordered_set<std::uint64_t> committed_object_map_restore_ids;
-    std::unordered_set<std::uint64_t> committed_read_extent_restore_ids;
-    std::unordered_set<std::uint64_t> committed_inode_restore_ids;
-    std::unordered_set<std::wstring> committed_path_index_restore_keys;
-    std::unordered_set<DirectoryLinkIndexKey, DirectoryLinkIndexKeyHash> committed_directory_link_restore_keys;
-    committed_object_map_restore_ids.reserve(pending_object_map_updates_.size());
-    committed_read_extent_restore_ids.reserve(pending_object_map_updates_.size());
-    committed_inode_restore_ids.reserve(pending_object_map_updates_.size() + pending_btree_records_.size());
-    committed_path_index_restore_keys.reserve((pending_object_map_updates_.size() + pending_btree_records_.size()) * 2);
-    committed_directory_link_restore_keys.reserve((pending_object_map_updates_.size() + pending_btree_records_.size()) * 2);
-
-    const auto remember_committed_object_map = [&](std::uint64_t object_id)
-    {
-        if (!committed_object_map_restore_ids.insert(object_id).second)
-        {
-            return;
-        }
-
-        const auto existing = committed_object_map_.find(object_id);
-        committed_object_map_restores.push_back(
-            {
-                object_id,
-                existing == committed_object_map_.end() ? std::optional<ObjectMapUpdate>{} : existing->second,
-            });
-    };
-    const auto remember_committed_read_extents = [&](std::uint64_t object_id)
-    {
-        if (!committed_read_extent_restore_ids.insert(object_id).second)
-        {
-            return;
-        }
-
-        const auto existing = committed_read_extents_.find(object_id);
-        committed_read_extent_restores.push_back(
-            {
-                object_id,
-                existing == committed_read_extents_.end()
-                    ? std::optional<std::vector<FileExtent>>{}
-                    : existing->second,
-            });
-    };
-    const auto remember_committed_inode = [&](std::uint64_t object_id)
-    {
-        if (!committed_inode_restore_ids.insert(object_id).second)
-        {
-            return;
-        }
-
-        const auto existing = committed_inodes_.find(object_id);
-        committed_inode_restores.push_back(
-            {
-                object_id,
-                existing == committed_inodes_.end() ? std::optional<InodeRecord>{} : existing->second,
-            });
-    };
-    const auto remember_committed_path_index = [&](const std::wstring& key)
-    {
-        if (!committed_path_index_restore_keys.insert(key).second)
-        {
-            return;
-        }
-
-        const auto existing = committed_path_index_.find(key);
-        committed_path_index_restores.push_back(
-            {
-                key,
-                existing == committed_path_index_.end() ? std::optional<std::uint64_t>{} : existing->second,
-            });
-    };
-    const auto remember_committed_directory_link = [&](std::uint64_t parent_object_id, const std::wstring& entry_name)
-    {
-        const auto key = BuildWorkingDirectoryLinkIndexKey(parent_object_id, entry_name);
-        if (!committed_directory_link_restore_keys.insert(key).second)
-        {
-            return;
-        }
-
-        auto index_it = committed_directory_link_index_.find(key);
-        if (index_it != committed_directory_link_index_.end() &&
-            index_it->second >= committed_directory_links_.size())
-        {
-            RebuildCommittedDirectoryLinkIndex();
-            index_it = committed_directory_link_index_.find(key);
-        }
-
-        std::optional<DirectoryLink> previous;
-        if (index_it != committed_directory_link_index_.end() &&
-            index_it->second < committed_directory_links_.size())
-        {
-            previous = committed_directory_links_[index_it->second];
-        }
-        committed_directory_link_restores.push_back(
-            {
-                parent_object_id,
-                entry_name,
-                std::move(previous),
-            });
-    };
-    const auto remove_committed_directory_link = [&](std::uint64_t parent_object_id, const std::wstring& entry_name)
-    {
-        const auto key = BuildWorkingDirectoryLinkIndexKey(parent_object_id, entry_name);
-        auto index_it = committed_directory_link_index_.find(key);
-        if (index_it == committed_directory_link_index_.end() ||
-            index_it->second >= committed_directory_links_.size())
-        {
-            RebuildCommittedDirectoryLinkIndex();
-            index_it = committed_directory_link_index_.find(key);
-            if (index_it == committed_directory_link_index_.end())
-            {
-                return;
-            }
-        }
-
-        const auto removed_index = index_it->second;
-        const auto last_index = committed_directory_links_.size() - 1;
-        const auto removed_parent_object_id = committed_directory_links_[removed_index].parent_object_id;
-        const auto removed_child_object_id = committed_directory_links_[removed_index].child_object_id;
-        if (auto parent_indices = committed_directory_link_indices_by_parent_.find(removed_parent_object_id);
-            parent_indices != committed_directory_link_indices_by_parent_.end())
-        {
-            parent_indices->second.erase(removed_index);
-            if (parent_indices->second.empty())
-            {
-                committed_directory_link_indices_by_parent_.erase(parent_indices);
-            }
-        }
-        if (removed_index != last_index)
-        {
-            const auto moved_parent_object_id = committed_directory_links_[last_index].parent_object_id;
-            auto& moved_parent_indices = committed_directory_link_indices_by_parent_[moved_parent_object_id];
-            moved_parent_indices.erase(last_index);
-            moved_parent_indices.insert(removed_index);
-            committed_directory_links_[removed_index] = std::move(committed_directory_links_[last_index]);
-            committed_directory_link_index_[
-                BuildWorkingDirectoryLinkIndexKey(
-                    committed_directory_links_[removed_index].parent_object_id,
-                    committed_directory_links_[removed_index].entry_name)] = removed_index;
-        }
-        RemoveCommittedDirectoryChild(removed_parent_object_id, removed_child_object_id);
-        committed_directory_links_.pop_back();
-        committed_directory_link_index_.erase(key);
-    };
-    const auto upsert_committed_directory_link =
-        [&](std::uint64_t parent_object_id,
-            const std::wstring& entry_name,
-            std::uint64_t child_object_id,
-            std::uint64_t xid,
-            std::string entry_name_utf8 = {})
-    {
-        const auto key = BuildWorkingDirectoryLinkIndexKey(parent_object_id, entry_name);
-        auto index_it = committed_directory_link_index_.find(key);
-        if (index_it != committed_directory_link_index_.end() &&
-            index_it->second < committed_directory_links_.size())
-        {
-            auto& link = committed_directory_links_[index_it->second];
-            if (link.parent_object_id != parent_object_id ||
-                link.child_object_id != child_object_id)
-            {
-                RemoveCommittedDirectoryChild(link.parent_object_id, link.child_object_id);
-                AddCommittedDirectoryChild(parent_object_id, child_object_id);
-            }
-            link.entry_name = entry_name;
-            link.entry_name_utf8 = std::move(entry_name_utf8);
-            link.child_object_id = child_object_id;
-            link.xid = xid;
-            return;
-        }
-
-        const auto new_index = committed_directory_links_.size();
-        committed_directory_links_.push_back(DirectoryLink
-        {
-            parent_object_id,
-            entry_name,
-            child_object_id,
-            xid,
-            std::move(entry_name_utf8),
-        });
-        AddCommittedDirectoryChild(parent_object_id, child_object_id);
-        committed_directory_link_indices_by_parent_[parent_object_id].insert(new_index);
-        committed_directory_link_index_[key] = new_index;
-    };
-    const auto add_spaceman_extents =
-        [](std::vector<SpacemanAllocation>& target, const std::vector<SpacemanAllocation>& extents) -> bool
-    {
-        for (const auto& extent : extents)
-        {
-            if (!ExtentAllocator::AddFreeExtent(target, extent))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-    const auto rollback_committed_spaceman_state = [&]() -> bool
-    {
-        if (!has_spaceman_deltas)
-        {
-            return true;
-        }
-
-        if (committed_allocations_snapshot.has_value() &&
-            committed_free_extents_snapshot.has_value())
-        {
-            committed_spaceman_allocations_ = committed_allocations_snapshot.value();
-            committed_spaceman_free_extents_ = committed_free_extents_snapshot.value();
-            return true;
-        }
-
-        std::vector<SpacemanAllocation> restored_allocations = committed_spaceman_allocations_;
-        std::vector<SpacemanAllocation> restored_free_extents = committed_spaceman_free_extents_;
-        if (!add_spaceman_extents(restored_allocations, pending_spaceman_deallocations_) ||
-            !SubtractExtentsFromAllocations(restored_allocations, pending_spaceman_allocations_))
-        {
-            return false;
-        }
-
-        if (!ExtentAllocator::RemoveAllocatedExtents(restored_free_extents, pending_spaceman_deallocations_) ||
-            !add_spaceman_extents(restored_free_extents, pending_spaceman_allocations_))
-        {
-            return false;
-        }
-
-        if (!NormalizeSpacemanExtents(restored_allocations) ||
-            !NormalizeSpacemanExtents(restored_free_extents))
-        {
-            return false;
-        }
-
-        committed_spaceman_allocations_ = std::move(restored_allocations);
-        committed_spaceman_free_extents_ = std::move(restored_free_extents);
-        return true;
-    };
-    const auto rollback_committed_state = [&]() -> bool
-    {
-        bool object_map_membership_changed = false;
-        for (const auto& restore : committed_object_map_restores)
-        {
-            const auto had_entry = committed_object_map_.contains(restore.object_id);
-            if (restore.previous.has_value())
-            {
-                committed_object_map_[restore.object_id] = restore.previous.value();
-            }
-            else
-            {
-                committed_object_map_.erase(restore.object_id);
-            }
-            if (had_entry != restore.previous.has_value())
-            {
-                object_map_membership_changed = true;
-            }
-        }
-        if (object_map_membership_changed)
-        {
-            InvalidateCommittedObjectMapOrderCache();
-        }
-        for (const auto& restore : committed_read_extent_restores)
-        {
-            if (restore.previous.has_value())
-            {
-                committed_read_extents_[restore.object_id] = restore.previous.value();
-            }
-            else
-            {
-                committed_read_extents_.erase(restore.object_id);
-            }
-            InvalidateCommittedReadExtentSnapshotCacheForObject(restore.object_id);
-        }
-        for (const auto& restore : committed_inode_restores)
-        {
-            if (restore.previous.has_value())
-            {
-                committed_inodes_[restore.object_id] = restore.previous.value();
-            }
-            else
-            {
-                committed_inodes_.erase(restore.object_id);
-            }
-        }
-        if (!committed_inode_restores.empty())
-        {
-            InvalidateCommittedInodeOrderCache();
-        }
-        for (const auto& restore : committed_path_index_restores)
-        {
-            if (restore.previous.has_value())
-            {
-                committed_path_index_[restore.key] = restore.previous.value();
-            }
-            else
-            {
-                committed_path_index_.erase(restore.key);
-            }
-        }
-        for (const auto& restore : committed_directory_link_restores)
-        {
-            if (restore.previous.has_value())
-            {
-                upsert_committed_directory_link(
-                    restore.previous->parent_object_id,
-                    restore.previous->entry_name,
-                    restore.previous->child_object_id,
-                    restore.previous->xid,
-                    restore.previous->entry_name_utf8);
-            }
-            else
-            {
-                remove_committed_directory_link(restore.parent_object_id, restore.entry_name);
-            }
-        }
-        if (!rollback_committed_spaceman_state())
-        {
-            return false;
-        }
-        if (committed_btree_index_by_key_.size() != committed_btree_records_.size() &&
-            !RebuildCommittedBtreeIndex())
-        {
-            return false;
-        }
-        if (!RestoreBtreeRecordDeltas(
-                committed_btree_records_,
-                committed_btree_index_by_key_,
-                committed_btree_inode_key_by_object_id_,
-                committed_btree_restores))
-        {
-            return false;
-        }
-        last_commit_blob_address_ = last_commit_blob_snapshot;
-        last_commit_blob_bytes_ = last_commit_blob_bytes_snapshot;
-        checkpoint_xid_ = checkpoint_xid_snapshot;
-        last_committed_xid_ = last_committed_xid_snapshot;
-        next_ephemeral_extent_ = working_next_extent_snapshot;
-        working_free_extents_sanitized_ = working_free_extents_sanitized_snapshot;
-        return true;
-    };
-
-    for (const auto& update : pending_object_map_updates_)
-    {
-        remember_committed_object_map(update.object_id);
-        const auto had_entry = committed_object_map_.contains(update.object_id);
-        if (HasPhysicalObjectMapping(update))
-        {
-            committed_object_map_[update.object_id] = update;
-        }
-        else
-        {
-            committed_object_map_.erase(update.object_id);
-        }
-        if (had_entry != committed_object_map_.contains(update.object_id))
-        {
-            if (!TryUpdateCommittedObjectMapOrderCacheForObject(update.object_id))
-            {
-                InvalidateCommittedObjectMapOrderCache();
-            }
-        }
-        const auto pending_extents = pending_read_extent_updates_.find(update.object_id);
-        if (pending_extents != pending_read_extent_updates_.end())
-        {
-            remember_committed_read_extents(update.object_id);
-            InvalidateCommittedReadExtentSnapshotCacheForObject(update.object_id);
-            if (HasPhysicalObjectMapping(update) && !pending_extents->second.empty())
-            {
-                committed_read_extents_[update.object_id] = pending_extents->second;
-            }
-            else
-            {
-                committed_read_extents_.erase(update.object_id);
-            }
-        }
-        else if (!HasPhysicalObjectMapping(update))
-        {
-            remember_committed_read_extents(update.object_id);
-            committed_read_extents_.erase(update.object_id);
-            InvalidateCommittedReadExtentSnapshotCacheForObject(update.object_id);
-        }
-    }
-    const auto apply_tracked_free_extent =
-        [&](std::uint64_t physical_address, std::uint64_t bytes)
-        {
-            tracking_spaceman_free_extent_delta_ = true;
-            ScopeExit clear_tracking_spaceman_free_extent_delta{
-                [&]()
-                {
-                    tracking_spaceman_free_extent_delta_ = false;
-                }};
-            ExtentAllocator::AddFreeExtentUndo undo{};
-            if (!FreeExtent(physical_address, bytes, &undo))
-            {
-                return false;
-            }
-            if (!undo.valid)
-            {
-                return false;
-            }
-            commit_working_free_extent_add_undos.push_back(std::move(undo));
-            return true;
-        };
-    const auto rollback_committed_state_or_fail = [&](const char* reason) -> CommitStatus
-    {
-        if (!rollback_committed_state())
-        {
-            return fail_commit(CommitStatus::InvariantFailed, "committed-state-rollback-failed");
-        }
-        return fail_commit(CommitStatus::InvariantFailed, reason);
-    };
-    if (has_spaceman_deltas)
-    {
-        if (can_apply_spaceman_deltas_locally)
-        {
-            committed_spaceman_apply_local_count_.fetch_add(1, std::memory_order_relaxed);
-            if (can_apply_allocations_locally)
-            {
-                for (const auto& allocation : pending_spaceman_allocations_)
-                {
-                    if (!ExtentAllocator::AddFreeExtent(committed_spaceman_allocations_, allocation))
-                    {
-                        rollback_commit_extent_stage();
-                        return rollback_committed_state_or_fail("committed-allocation-local-insert-failed");
-                    }
-                }
-                if (!NormalizeSpacemanExtents(committed_spaceman_allocations_))
-                {
-                    rollback_commit_extent_stage();
-                    return rollback_committed_state_or_fail("committed-allocation-local-normalize-failed");
-                }
-            }
-            else
-            {
-                committed_spaceman_allocations_.insert(
-                    committed_spaceman_allocations_.end(),
-                    pending_spaceman_allocations_.begin(),
-                    pending_spaceman_allocations_.end()
-                );
-                if (!SubtractExtentsFromAllocations(committed_spaceman_allocations_, pending_spaceman_deallocations_))
-                {
-                    rollback_commit_extent_stage();
-                    return rollback_committed_state_or_fail("committed-allocation-local-subtract-failed");
-                }
-                for (const auto& deallocation : pending_spaceman_deallocations_)
-                {
-                    if (!apply_tracked_free_extent(deallocation.physical_address, deallocation.bytes))
-                    {
-                        rollback_commit_extent_stage();
-                        if (!rollback_committed_state())
-                        {
-                            return fail_commit(CommitStatus::InvariantFailed, "committed-state-rollback-failed");
-                        }
-                        return fail_commit(CommitStatus::AllocationFailed, "deallocation-free-extent-failed");
-                    }
-                }
-            }
-        }
-        else
-        {
-            committed_spaceman_apply_count_.fetch_add(1, std::memory_order_relaxed);
-            committed_spaceman_allocations_.insert(
-                committed_spaceman_allocations_.end(),
-                pending_spaceman_allocations_.begin(),
-                pending_spaceman_allocations_.end()
-            );
-            if (!NormalizeSpacemanExtents(committed_spaceman_allocations_))
-            {
-                rollback_commit_extent_stage();
-                return rollback_committed_state_or_fail("committed-allocation-normalize-failed");
-            }
-            for (const auto& deallocation : pending_spaceman_deallocations_)
-            {
-                std::vector<SpacemanAllocation> adjusted_allocations;
-                adjusted_allocations.reserve(committed_spaceman_allocations_.size() + 1);
-                const auto deallocation_end = deallocation.physical_address + deallocation.bytes;
-                for (const auto& allocation : committed_spaceman_allocations_)
-                {
-                    if (!PhysicalRangeContains(
-                            allocation.physical_address,
-                            allocation.bytes,
-                            deallocation.physical_address,
-                            deallocation.bytes))
-                    {
-                        adjusted_allocations.push_back(allocation);
-                        continue;
-                    }
-
-                    if (allocation.physical_address < deallocation.physical_address)
-                    {
-                        adjusted_allocations.push_back(
-                            {
-                                allocation.physical_address,
-                                deallocation.physical_address - allocation.physical_address,
-                            });
-                    }
-
-                    const auto allocation_end = allocation.physical_address + allocation.bytes;
-                    if (deallocation_end < allocation_end)
-                    {
-                        adjusted_allocations.push_back(
-                            {
-                                deallocation_end,
-                                allocation_end - deallocation_end,
-                            });
-                    }
-                }
-                committed_spaceman_allocations_ = std::move(adjusted_allocations);
-                if (!NormalizeSpacemanExtents(committed_spaceman_allocations_))
-                {
-                    rollback_commit_extent_stage();
-                    return rollback_committed_state_or_fail("committed-allocation-deallocation-normalize-failed");
-                }
-                if (!apply_tracked_free_extent(deallocation.physical_address, deallocation.bytes))
-                {
-                    rollback_commit_extent_stage();
-                    if (!rollback_committed_state())
-                    {
-                        return fail_commit(CommitStatus::InvariantFailed, "committed-state-rollback-failed");
-                    }
-                    return fail_commit(CommitStatus::AllocationFailed, "deallocation-free-extent-failed");
-                }
-            }
-        }
-    }
-    std::vector<std::uint64_t> touched_inode_ids;
-    touched_inode_ids.reserve(pending_object_map_updates_.size() + pending_btree_inode_record_count_by_object_.size());
-    bool pending_object_map_index_sane =
-        pending_object_map_update_index_.size() == pending_object_map_updates_.size();
-    std::uint64_t previous_object_map_touch = 0;
-    for (std::size_t index = 0; index < pending_object_map_updates_.size(); ++index)
-    {
-        const auto& update = pending_object_map_updates_[index];
-        if (update.object_id != 0)
-        {
-            touched_inode_ids.push_back(update.object_id);
-        }
-        if (update.object_id == 0 ||
-            (!touched_inode_ids.empty() &&
-             touched_inode_ids.back() <= previous_object_map_touch))
-        {
-            pending_object_map_index_sane = false;
-        }
-        previous_object_map_touch = update.object_id;
-
-        const auto indexed_update = pending_object_map_update_index_.find(update.object_id);
-        if (indexed_update == pending_object_map_update_index_.end() ||
-            indexed_update->second != index)
-        {
-            pending_object_map_index_sane = false;
-        }
-    }
-    bool used_pending_btree_inode_index = pending_btree_records_.empty();
-    std::size_t indexed_pending_btree_inode_records = 0;
-    bool pending_btree_inode_index_sane = true;
-    std::vector<std::uint64_t> pending_btree_touched_inode_ids;
-    pending_btree_touched_inode_ids.reserve(pending_btree_inode_record_count_by_object_.size());
-    for (const auto& [object_id, record_count] : pending_btree_inode_record_count_by_object_)
-    {
-        if (object_id == 0 ||
-            record_count == 0 ||
-            record_count > (pending_btree_records_.size() - indexed_pending_btree_inode_records))
-        {
-            pending_btree_inode_index_sane = false;
-            break;
-        }
-        indexed_pending_btree_inode_records += record_count;
-        pending_btree_touched_inode_ids.push_back(object_id);
-    }
-    if (pending_btree_inode_index_sane)
-    {
-        pending_btree_touched_inode_index_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-        used_pending_btree_inode_index = true;
-    }
-    if (!used_pending_btree_inode_index)
-    {
-        pending_btree_touched_inode_fallback_scan_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& record : pending_btree_records_)
-        {
-            DecodedBtreeInode decoded{};
-            if (DecodeBtreeInodeRecord(record, decoded))
-            {
-                pending_btree_touched_inode_ids.push_back(decoded.object_id);
-            }
-        }
-    }
-    bool can_skip_touched_inode_sort = pending_object_map_index_sane && used_pending_btree_inode_index;
-    if (can_skip_touched_inode_sort)
-    {
-        for (const auto object_id : pending_btree_touched_inode_ids)
-        {
-            if (!pending_object_map_update_index_.contains(object_id))
-            {
-                can_skip_touched_inode_sort = false;
-                break;
-            }
-        }
-    }
-    if (can_skip_touched_inode_sort)
-    {
-        commit_touched_inode_dedupe_fast_path_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        commit_touched_inode_sort_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-        touched_inode_ids.insert(
-            touched_inode_ids.end(),
-            pending_btree_touched_inode_ids.begin(),
-            pending_btree_touched_inode_ids.end());
-        std::sort(touched_inode_ids.begin(), touched_inode_ids.end());
-        touched_inode_ids.erase(std::unique(touched_inode_ids.begin(), touched_inode_ids.end()), touched_inode_ids.end());
-    }
-
-    std::vector<CommittedInodeChange> commit_inode_changes;
-    commit_inode_changes.reserve(touched_inode_ids.size());
-    struct TouchedInodeCommitKey
-    {
-        std::uint64_t object_id = 0;
-        std::wstring previous_key;
-        std::wstring current_key;
-    };
-    std::vector<TouchedInodeCommitKey> touched_inode_commit_keys;
-    touched_inode_commit_keys.reserve(touched_inode_ids.size());
-    for (const auto object_id : touched_inode_ids)
-    {
-        CommittedInodeChange change{};
-        change.object_id = object_id;
-        remember_committed_inode(object_id);
-        const auto committed_inode = committed_inodes_.find(object_id);
-        TouchedInodeCommitKey touched_key{};
-        touched_key.object_id = object_id;
-        if (committed_inode != committed_inodes_.end())
-        {
-            change.previous_path = committed_inode->second.full_path;
-            touched_key.previous_key = CanonicalPathKeyFromNormalizedPath(committed_inode->second.full_path);
-            remember_committed_path_index(touched_key.previous_key);
-            if (!IsRootPath(committed_inode->second.full_path))
-            {
-                remember_committed_directory_link(
-                    committed_inode->second.parent_object_id,
-                    committed_inode->second.name);
-            }
-        }
-
-        const auto working_inode = working_inodes_.find(object_id);
-        if (working_inode != working_inodes_.end())
-        {
-            touched_key.current_key = CanonicalPathKeyFromNormalizedPath(working_inode->second.full_path);
-            remember_committed_path_index(touched_key.current_key);
-            if (!IsRootPath(working_inode->second.full_path))
-            {
-                remember_committed_directory_link(
-                    working_inode->second.parent_object_id,
-                    working_inode->second.name);
-            }
-        }
-        if (working_inode != working_inodes_.end())
-        {
-            change.current = working_inode->second;
-        }
-        commit_inode_changes.push_back(std::move(change));
-        touched_inode_commit_keys.push_back(std::move(touched_key));
-    }
-
-    bool committed_inode_order_changed = false;
-    for (const auto& touched_key : touched_inode_commit_keys)
-    {
-        if (touched_key.previous_key != touched_key.current_key)
-        {
-            committed_inode_order_changed = true;
-            break;
-        }
-    }
-
-    for (const auto& touched_key : touched_inode_commit_keys)
-    {
-        const auto committed_inode = committed_inodes_.find(touched_key.object_id);
-        if (committed_inode == committed_inodes_.end())
-        {
-            continue;
-        }
-        committed_path_index_.erase(touched_key.previous_key);
-        if (!IsRootPath(committed_inode->second.full_path))
-        {
-            remove_committed_directory_link(
-                committed_inode->second.parent_object_id,
-                committed_inode->second.name);
-        }
-    }
-    for (const auto& touched_key : touched_inode_commit_keys)
-    {
-        const auto working_inode = working_inodes_.find(touched_key.object_id);
-        if (working_inode == working_inodes_.end())
-        {
-            committed_inodes_.erase(touched_key.object_id);
-            continue;
-        }
-
-        committed_inodes_[touched_key.object_id] = working_inode->second;
-        committed_path_index_[touched_key.current_key] = touched_key.object_id;
-        if (!IsRootPath(working_inode->second.full_path))
-        {
-            upsert_committed_directory_link(
-                working_inode->second.parent_object_id,
-                working_inode->second.name,
-                touched_key.object_id,
-                working_inode->second.xid,
-                working_inode->second.name_utf8);
-        }
-    }
-    if (committed_inode_order_changed)
-    {
-        bool inode_order_cache_updated = true;
-        for (const auto& touched_key : touched_inode_commit_keys)
-        {
-            if (touched_key.previous_key == touched_key.current_key)
-            {
-                continue;
-            }
-            if (!TryUpdateCommittedInodeOrderCacheForObject(
-                    touched_key.object_id,
-                    touched_key.previous_key.empty() ? nullptr : &touched_key.previous_key,
-                    touched_key.current_key.empty() ? nullptr : &touched_key.current_key))
-            {
-                inode_order_cache_updated = false;
-                break;
-            }
-        }
-        if (!inode_order_cache_updated)
-        {
-            InvalidateCommittedInodeOrderCache();
-        }
-    }
-    if (committed_btree_index_by_key_.size() != committed_btree_records_.size() &&
-        !RebuildCommittedBtreeIndex())
-    {
-        rollback_commit_extent_stage();
-        return rollback_committed_state_or_fail("committed-btree-index-rebuild-failed");
-    }
-    if (!ApplyBtreeRecordDeltasWithRestoreLog(
-            committed_btree_records_,
-            committed_btree_index_by_key_,
-            committed_btree_inode_key_by_object_id_,
-            pending_btree_records_,
-            committed_btree_restores))
-    {
-        rollback_commit_extent_stage();
-        return rollback_committed_state_or_fail("committed-btree-delta-apply-failed");
-    }
-
-    const auto can_apply_committed_free_extents_locally =
-        !pending_spaceman_untracked_free_extent_delta_ &&
-        !pending_spaceman_released_existing_allocation_;
-    bool committed_free_extents_delta_ok = can_apply_committed_free_extents_locally;
-    if (committed_free_extents_delta_ok)
-    {
-        committed_free_extents_delta_ok =
-            ExtentAllocator::RemoveAllocatedExtents(
-                committed_spaceman_free_extents_,
-                pending_spaceman_allocations_);
-    }
-    if (committed_free_extents_delta_ok)
-    {
-        for (const auto& deallocation : pending_spaceman_deallocations_)
-        {
-            committed_free_extents_delta_ok =
-                ExtentAllocator::AddFreeExtent(committed_spaceman_free_extents_, deallocation);
-            if (!committed_free_extents_delta_ok)
-            {
-                break;
-            }
-        }
-    }
-    if (committed_free_extents_delta_ok)
-    {
-        committed_spaceman_free_apply_local_count_.fetch_add(1, std::memory_order_relaxed);
-        committed_spaceman_free_apply_in_place_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        committed_spaceman_free_apply_count_.fetch_add(1, std::memory_order_relaxed);
-        committed_spaceman_free_extents_ = working_spaceman_free_extents_;
-        if (!NormalizeSpacemanExtents(committed_spaceman_free_extents_))
-        {
-            rollback_commit_extent_stage();
-            return rollback_committed_state_or_fail("committed-free-extents-normalize-failed");
-        }
-    }
-    const auto verify_committed_free_extents =
-        !committed_free_extents_delta_ok ||
-        commit_stage_hook_requires_strict_verification_ ||
-        IsStrictCommitVerificationEnabled();
-    if (verify_committed_free_extents)
-    {
-        committed_spaceman_free_verify_full_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        committed_spaceman_free_verify_skip_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (verify_committed_free_extents &&
-        committed_spaceman_free_extents_ != working_spaceman_free_extents_)
-    {
-        rollback_commit_extent_stage();
-        return rollback_committed_state_or_fail("committed-free-extents-delta-mismatch");
-    }
-    next_ephemeral_extent_ = working_next_ephemeral_extent_;
-
-    if (IsPerfCountersEnabled() && IsCheckpointDeltaShadowEnabled())
-    {
-        ObserveCheckpointDeltaShadow(DebugBuildPendingCheckpointDelta());
-    }
-    checkpoint_xid_ = target_xid;
-    last_committed_xid_ = target_xid;
-    last_commit_blob_address_ = *commit_extent;
-    last_commit_blob_bytes_ = commit_blob_persist_bytes;
-    const auto verify_commit_roundtrips =
-        commit_stage_hook_requires_strict_verification_ || IsStrictCommitVerificationEnabled();
-    CheckpointWriteBatch checkpoint_write_batch;
-    const bool batch_checkpoint_family_writes = !verify_commit_roundtrips;
-    if (batch_checkpoint_family_writes)
-    {
-        active_checkpoint_write_batch_ = &checkpoint_write_batch;
-    }
-    ScopeExit clear_checkpoint_write_batch{[&]()
-    {
-        active_checkpoint_write_batch_ = nullptr;
-    }};
-    const auto read_chunked_checkpoint_roundtrip_candidate =
-        [&](const std::vector<std::uint64_t>& checkpoint_blocks,
-            std::size_t required_blocks) -> std::optional<std::pair<std::uint64_t, std::vector<std::byte>>>
-    {
-        for (const auto& checkpoint_slots : SelectChunkedCheckpointBlockWindows(
-                 checkpoint_blocks,
-                 target_xid,
-                 required_blocks))
-        {
-            if (checkpoint_slots.empty())
-            {
-                continue;
-            }
-
-            auto checkpoint_block = ReadOrderedCheckpointWindowBytes(checkpoint_slots, required_blocks);
-            if (checkpoint_block.size() < kCheckpointHeaderBytes ||
-                ReadLe64(checkpoint_block, 12) != target_xid)
-            {
-                continue;
-            }
-
-            return std::make_pair(checkpoint_slots.front(), std::move(checkpoint_block));
-        }
-
-        return std::nullopt;
-    };
-    const auto verify_object_map_checkpoint_roundtrip = [&]() -> bool
-    {
-        auto checkpoint_blocks = ResolveObjectMapCheckpointBlockIndices();
-        if (checkpoint_blocks.empty() || block_size_ == 0)
-        {
-            return false;
-        }
-
-        constexpr std::size_t kObjectMapCheckpointEntryBytes = 32;
-        std::unordered_map<std::uint64_t, ObjectMapUpdate> persisted_object_map_snapshot;
-        persisted_object_map_snapshot.reserve(committed_object_map_.size());
-        for (const auto& [object_id, update] : committed_object_map_)
-        {
-            if (HasPhysicalObjectMapping(update))
-            {
-                persisted_object_map_snapshot.emplace(object_id, update);
-            }
-        }
-        const auto required_bytes = kCheckpointHeaderBytes + (persisted_object_map_snapshot.size() * kObjectMapCheckpointEntryBytes);
-        const auto required_blocks = (required_bytes + static_cast<std::size_t>(block_size_) - 1) /
-            static_cast<std::size_t>(block_size_);
-        if (required_blocks == 0)
-        {
-            return false;
-        }
-
-        auto checkpoint_candidate = read_chunked_checkpoint_roundtrip_candidate(
-            checkpoint_blocks,
-            required_blocks);
-        if (!checkpoint_candidate.has_value())
-        {
-            return false;
-        }
-
-        const auto committed_object_map_snapshot = committed_object_map_;
-        const auto last_committed_xid_snapshot = last_committed_xid_;
-        const auto loaded_superblock_checkpoint_xid_snapshot = loaded_superblock_checkpoint_xid_;
-        const auto restore_state = [&]()
-        {
-            committed_object_map_ = committed_object_map_snapshot;
-            last_committed_xid_ = last_committed_xid_snapshot;
-            loaded_superblock_checkpoint_xid_ = loaded_superblock_checkpoint_xid_snapshot;
-        };
-
-        loaded_superblock_checkpoint_xid_ = std::max(loaded_superblock_checkpoint_xid_, target_xid);
-        if (!LoadObjectMapCheckpointBlock(checkpoint_candidate->first, checkpoint_candidate->second) ||
-            last_committed_xid_.value_or(0) != target_xid ||
-            committed_object_map_.size() != persisted_object_map_snapshot.size())
-        {
-            restore_state();
-            return false;
-        }
-
-        for (const auto& [object_id, expected] : persisted_object_map_snapshot)
-        {
-            auto parsed = committed_object_map_.find(object_id);
-            if (parsed == committed_object_map_.end())
-            {
-                restore_state();
-                return false;
-            }
-            if (parsed->second.physical_address != expected.physical_address ||
-                parsed->second.logical_size != expected.logical_size ||
-                parsed->second.xid != expected.xid)
-            {
-                restore_state();
-                return false;
-            }
-        }
-
-        restore_state();
-        return true;
-    };
-    const auto verify_spaceman_checkpoint_roundtrip = [&]() -> bool
-    {
-        auto checkpoint_blocks = ResolveSpacemanCheckpointBlockIndices();
-        if (checkpoint_blocks.empty() || block_size_ == 0)
-        {
-            return false;
-        }
-
-        constexpr std::size_t kSpacemanCheckpointEntryBytes = 16;
-        const auto required_entries = committed_spaceman_allocations_.size() + committed_spaceman_free_extents_.size();
-        if (required_entries > ((std::numeric_limits<std::size_t>::max() - kCheckpointHeaderBytes) /
-                                kSpacemanCheckpointEntryBytes))
-        {
-            return false;
-        }
-        const auto required_bytes = kCheckpointHeaderBytes + (required_entries * kSpacemanCheckpointEntryBytes);
-        const auto required_blocks = (required_bytes + static_cast<std::size_t>(block_size_) - 1) /
-            static_cast<std::size_t>(block_size_);
-        if (required_blocks == 0)
-        {
-            return false;
-        }
-
-        const auto checkpoint_candidate = read_chunked_checkpoint_roundtrip_candidate(
-            checkpoint_blocks,
-            required_blocks);
-        if (!checkpoint_candidate.has_value())
-        {
-            return false;
-        }
-
-        const auto committed_allocations_snapshot = committed_spaceman_allocations_;
-        const auto committed_free_extents_snapshot = committed_spaceman_free_extents_;
-        const auto working_free_extents_snapshot = working_spaceman_free_extents_;
-        const auto working_free_extents_sanitized_snapshot = working_free_extents_sanitized_;
-        const auto next_extent_snapshot = next_ephemeral_extent_;
-        const auto working_next_extent_snapshot = working_next_ephemeral_extent_;
-        const auto last_committed_xid_snapshot = last_committed_xid_;
-        const auto loaded_superblock_checkpoint_xid_snapshot = loaded_superblock_checkpoint_xid_;
-        const auto restore_state = [&]()
-        {
-            committed_spaceman_allocations_ = committed_allocations_snapshot;
-            committed_spaceman_free_extents_ = committed_free_extents_snapshot;
-            working_spaceman_free_extents_ = working_free_extents_snapshot;
-            working_free_extents_sanitized_ = working_free_extents_sanitized_snapshot;
-            next_ephemeral_extent_ = next_extent_snapshot;
-            working_next_ephemeral_extent_ = working_next_extent_snapshot;
-            last_committed_xid_ = last_committed_xid_snapshot;
-            loaded_superblock_checkpoint_xid_ = loaded_superblock_checkpoint_xid_snapshot;
-        };
-
-        loaded_superblock_checkpoint_xid_ = std::max(loaded_superblock_checkpoint_xid_, target_xid);
-        if (!LoadSpacemanCheckpointBlock(checkpoint_candidate->first, checkpoint_candidate->second) ||
-            last_committed_xid_.value_or(0) != target_xid)
-        {
-            restore_state();
-            return false;
-        }
-
-        const auto normalize_spaceman = [](const std::vector<SpacemanAllocation>& extents)
-        {
-            std::vector<std::pair<std::uint64_t, std::uint64_t>> normalized;
-            normalized.reserve(extents.size());
-            for (const auto& extent : extents)
-            {
-                normalized.emplace_back(extent.physical_address, extent.bytes);
-            }
-            std::sort(normalized.begin(), normalized.end());
-            return normalized;
-        };
-
-        const auto matches =
-            normalize_spaceman(committed_spaceman_allocations_) == normalize_spaceman(committed_allocations_snapshot) &&
-            normalize_spaceman(committed_spaceman_free_extents_) == normalize_spaceman(committed_free_extents_snapshot);
-        restore_state();
-        return matches;
-    };
-    const auto verify_inode_checkpoint_roundtrip = [&]() -> bool
-    {
-        auto checkpoint_blocks = ResolveInodeCheckpointBlockIndices();
-        if (checkpoint_blocks.empty() || block_size_ == 0)
-        {
-            return false;
-        }
-
-        constexpr std::size_t kInodeCheckpointRecordFixedBytes = 60;
-        const auto should_persist_full_path = [&](const InodeRecord& inode)
-        {
-            if (IsRootPath(inode.full_path))
-            {
-                return false;
-            }
-
-            auto parent_it = committed_inodes_.find(inode.parent_object_id);
-            if (parent_it == committed_inodes_.end())
-            {
-                return true;
-            }
-
-            auto reconstructed_path = parent_it->second.full_path;
-            if (!IsRootPath(reconstructed_path))
-            {
-                reconstructed_path.push_back(L'\\');
-            }
-            reconstructed_path.append(inode.name);
-            reconstructed_path = NormalizePath(reconstructed_path);
-            return reconstructed_path != inode.full_path;
-        };
-        std::size_t required_bytes = kCheckpointHeaderBytes;
-        for (const auto& [_, inode] : committed_inodes_)
-        {
-            const auto name_bytes = inode.name.size() * sizeof(wchar_t);
-            const auto path_bytes = should_persist_full_path(inode)
-                ? inode.full_path.size() * sizeof(wchar_t)
-                : 0;
-            if (required_bytes > (std::numeric_limits<std::size_t>::max() -
-                                  kInodeCheckpointRecordFixedBytes -
-                                  name_bytes -
-                                  path_bytes))
-            {
-                return false;
-            }
-            required_bytes += kInodeCheckpointRecordFixedBytes + name_bytes + path_bytes;
-        }
-        const auto required_blocks = (required_bytes + static_cast<std::size_t>(block_size_) - 1) /
-            static_cast<std::size_t>(block_size_);
-        if (required_blocks == 0)
-        {
-            return false;
-        }
-
-        const auto checkpoint_candidate = read_chunked_checkpoint_roundtrip_candidate(
-            checkpoint_blocks,
-            required_blocks);
-        if (!checkpoint_candidate.has_value())
-        {
-            return false;
-        }
-
-        const auto committed_inodes_snapshot = committed_inodes_;
-        const auto committed_path_index_snapshot = committed_path_index_;
-        const auto committed_directory_links_snapshot = committed_directory_links_;
-        const auto committed_directory_link_index_snapshot = committed_directory_link_index_;
-        const auto committed_directory_link_indices_by_parent_snapshot = committed_directory_link_indices_by_parent_;
-        const auto committed_child_ids_snapshot = committed_child_object_ids_by_parent_;
-        const auto committed_child_index_snapshot = committed_child_index_by_parent_child_;
-        const auto committed_link_count_snapshot = committed_link_count_by_parent_child_;
-        const auto working_inodes_snapshot = working_inodes_;
-        const auto working_path_index_snapshot = working_path_index_;
-        const auto working_directory_links_snapshot = working_directory_links_;
-        const auto working_child_count_snapshot = working_child_count_by_parent_;
-        const auto working_child_ids_snapshot = working_child_object_ids_by_parent_;
-        const auto working_child_index_snapshot = working_child_index_by_parent_child_;
-        const auto working_link_count_snapshot = working_link_count_by_parent_child_;
-        const auto working_directory_link_index_snapshot = working_directory_link_index_;
-        const auto last_committed_xid_snapshot = last_committed_xid_;
-        const auto loaded_superblock_checkpoint_xid_snapshot = loaded_superblock_checkpoint_xid_;
-
-        const auto restore_state = [&]()
-        {
-            committed_inodes_ = committed_inodes_snapshot;
-            InvalidateCommittedInodeOrderCache();
-            committed_path_index_ = committed_path_index_snapshot;
-            committed_directory_links_ = committed_directory_links_snapshot;
-            committed_directory_link_index_ = committed_directory_link_index_snapshot;
-            committed_directory_link_indices_by_parent_ = committed_directory_link_indices_by_parent_snapshot;
-            committed_child_object_ids_by_parent_ = committed_child_ids_snapshot;
-            committed_child_index_by_parent_child_ = committed_child_index_snapshot;
-            committed_link_count_by_parent_child_ = committed_link_count_snapshot;
-            working_inodes_ = working_inodes_snapshot;
-            working_path_index_ = working_path_index_snapshot;
-            working_directory_links_ = working_directory_links_snapshot;
-            working_child_count_by_parent_ = working_child_count_snapshot;
-            working_child_object_ids_by_parent_ = working_child_ids_snapshot;
-            working_child_index_by_parent_child_ = working_child_index_snapshot;
-            working_link_count_by_parent_child_ = working_link_count_snapshot;
-            working_directory_link_index_ = working_directory_link_index_snapshot;
-            last_committed_xid_ = last_committed_xid_snapshot;
-            loaded_superblock_checkpoint_xid_ = loaded_superblock_checkpoint_xid_snapshot;
-        };
-
-        loaded_superblock_checkpoint_xid_ = std::max(loaded_superblock_checkpoint_xid_, target_xid);
-        if (!LoadInodeCheckpointBlock(checkpoint_candidate->first, checkpoint_candidate->second))
-        {
-            restore_state();
-            return false;
-        }
-
-        const auto normalize_directory_links = [](const std::vector<DirectoryLink>& links)
-        {
-            std::vector<std::wstring> normalized;
-            normalized.reserve(links.size());
-            for (const auto& link : links)
-            {
-                std::wstring entry = std::to_wstring(link.parent_object_id);
-                entry.push_back(L'\x1f');
-                entry.append(link.entry_name);
-                entry.push_back(L'\x1f');
-                entry.append(std::to_wstring(link.child_object_id));
-                normalized.push_back(std::move(entry));
-            }
-            std::sort(normalized.begin(), normalized.end());
-            return normalized;
-        };
-
-        const auto same_inodes = [](
-            const std::unordered_map<std::uint64_t, InodeRecord>& lhs,
-            const std::unordered_map<std::uint64_t, InodeRecord>& rhs) -> bool
-        {
-            if (lhs.size() != rhs.size())
-            {
-                return false;
-            }
-            for (const auto& [object_id, inode] : lhs)
-            {
-                auto other = rhs.find(object_id);
-                if (other == rhs.end())
-                {
-                    return false;
-                }
-                const auto& rhs_inode = other->second;
-                if (inode.object_id != rhs_inode.object_id ||
-                    inode.parent_object_id != rhs_inode.parent_object_id ||
-                    inode.name != rhs_inode.name ||
-                    inode.full_path != rhs_inode.full_path ||
-                    inode.is_directory != rhs_inode.is_directory ||
-                    inode.node_type != rhs_inode.node_type ||
-                    inode.symlink_target_utf8 != rhs_inode.symlink_target_utf8 ||
-                    inode.logical_size != rhs_inode.logical_size ||
-                    inode.data_physical_address != rhs_inode.data_physical_address ||
-                    inode.xid != rhs_inode.xid)
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        const auto matches =
-            same_inodes(committed_inodes_, committed_inodes_snapshot) &&
-            committed_path_index_ == committed_path_index_snapshot &&
-            normalize_directory_links(committed_directory_links_) == normalize_directory_links(committed_directory_links_snapshot) &&
-            last_committed_xid_.value_or(0) == target_xid;
-
-        restore_state();
-        return matches;
-    };
-    const auto verify_btree_checkpoint_roundtrip = [&]() -> bool
-    {
-        auto checkpoint_blocks = ResolveBtreeCheckpointBlockIndices();
-        if (checkpoint_blocks.empty())
-        {
-            return false;
-        }
-
-        constexpr std::size_t kBtreeCheckpointRecordHeaderBytes = 16;
-        std::size_t required_bytes = kCheckpointHeaderBytes;
-        for (const auto& record : committed_btree_records_)
-        {
-            if (required_bytes > (std::numeric_limits<std::size_t>::max() -
-                                  kBtreeCheckpointRecordHeaderBytes -
-                                  record.key.size() -
-                                  record.value.size()))
-            {
-                return false;
-            }
-            required_bytes += kBtreeCheckpointRecordHeaderBytes + record.key.size() + record.value.size();
-        }
-        if (block_size_ == 0)
-        {
-            return false;
-        }
-        const auto required_blocks = (required_bytes + static_cast<std::size_t>(block_size_) - 1) /
-            static_cast<std::size_t>(block_size_);
-        const auto checkpoint_candidate = read_chunked_checkpoint_roundtrip_candidate(
-            checkpoint_blocks,
-            required_blocks);
-        if (!checkpoint_candidate.has_value())
-        {
-            return false;
-        }
-
-        const auto committed_btree_snapshot = committed_btree_records_;
-        const auto committed_btree_index_snapshot = committed_btree_index_by_key_;
-        const auto committed_btree_inode_key_snapshot = committed_btree_inode_key_by_object_id_;
-        const auto last_committed_xid_snapshot = last_committed_xid_;
-        const auto loaded_superblock_checkpoint_xid_snapshot = loaded_superblock_checkpoint_xid_;
-
-        const auto restore_state = [&]()
-        {
-            committed_btree_records_ = committed_btree_snapshot;
-            committed_btree_index_by_key_ = committed_btree_index_snapshot;
-            committed_btree_inode_key_by_object_id_ = committed_btree_inode_key_snapshot;
-            last_committed_xid_ = last_committed_xid_snapshot;
-            loaded_superblock_checkpoint_xid_ = loaded_superblock_checkpoint_xid_snapshot;
-        };
-
-        loaded_superblock_checkpoint_xid_ = std::max(loaded_superblock_checkpoint_xid_, target_xid);
-        if (!LoadBtreeCheckpointBlock(checkpoint_candidate->first, checkpoint_candidate->second))
-        {
-            restore_state();
-            return false;
-        }
-
-        const auto same_btree_records = [](
-            const std::vector<BtreeRecord>& lhs,
-            const std::vector<BtreeRecord>& rhs) -> bool
-        {
-            if (lhs.size() != rhs.size())
-            {
-                return false;
-            }
-
-            for (std::size_t index = 0; index < lhs.size(); ++index)
-            {
-                const auto& left = lhs[index];
-                const auto& right = rhs[index];
-                if (left.kind != right.kind ||
-                    left.tombstone != right.tombstone ||
-                    left.key != right.key ||
-                    left.value != right.value)
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-
-        const auto matches =
-            same_btree_records(committed_btree_records_, committed_btree_snapshot) &&
-            last_committed_xid_.value_or(0) == target_xid;
-        restore_state();
-        return matches;
-    };
-    const auto verify_replay_checkpoint_roundtrip = [&]() -> bool
-    {
-        auto checkpoint_blocks = ResolveReplayCheckpointBlockIndices();
-        if (checkpoint_blocks.empty() ||
-            !last_commit_blob_address_.has_value() ||
-            !last_commit_blob_bytes_.has_value())
-        {
-            return false;
-        }
-
-        const auto expected_source_xid = target_xid - 1;
-        const auto expected_commit_blob_address = last_commit_blob_address_.value();
-        const auto expected_commit_blob_bytes = last_commit_blob_bytes_.value();
-        if (expected_commit_blob_address == 0 || expected_commit_blob_bytes == 0)
-        {
-            return false;
-        }
-
-        const auto checkpoint_slot = checkpoint_blocks[
-            static_cast<std::size_t>(target_xid % static_cast<std::uint64_t>(checkpoint_blocks.size()))];
-
-        std::vector<std::byte> checkpoint_block;
-        if (!ReadBlockByIndexDirect(checkpoint_slot, checkpoint_block))
-        {
-            return false;
-        }
-
-        std::uint64_t parsed_target_xid = 0;
-        std::uint64_t parsed_source_xid = 0;
-        std::uint64_t parsed_commit_blob_address = 0;
-        std::uint64_t parsed_commit_blob_bytes = 0;
-        if (!LoadReplayCheckpointBlock(
-                checkpoint_slot,
-                checkpoint_block,
-                parsed_target_xid,
-                parsed_source_xid,
-                parsed_commit_blob_address,
-                parsed_commit_blob_bytes))
-        {
-            return false;
-        }
-
-        if (parsed_target_xid != target_xid ||
-            parsed_source_xid != expected_source_xid ||
-            parsed_commit_blob_address != expected_commit_blob_address ||
-            parsed_commit_blob_bytes != expected_commit_blob_bytes)
-        {
-            return false;
-        }
-
-        return ValidateReplayCommitBlobCandidate(
-            parsed_commit_blob_address,
-            parsed_commit_blob_bytes,
-            parsed_source_xid,
-            parsed_target_xid);
-    };
-    const auto verify_superblock_checkpoint_roundtrip = [&]() -> bool
-    {
-        if (!container_loaded_ || block_size_ == 0)
-        {
-            return false;
-        }
-
-        constexpr std::size_t kSuperblockBytes = 0x570;
-        constexpr std::size_t kMagicOffset = 0x20;
-        constexpr std::size_t kBlockSizeOffset = 0x24;
-        constexpr std::size_t kCheckpointXidOffset = 0x10;
-        constexpr std::uint32_t kNxsbMagic = 0x4253584E; // 'NXSB'
-
-        if (active_superblock_offset_ > (std::numeric_limits<std::uint64_t>::max() - kSuperblockBytes))
-        {
-            return false;
-        }
-
-        std::vector<std::byte> superblock;
-        if (!device_->Read(active_superblock_offset_, kSuperblockBytes, superblock) ||
-            superblock.size() < kSuperblockBytes)
-        {
-            return false;
-        }
-
-        return ReadLe32(superblock, kMagicOffset) == kNxsbMagic &&
-               ReadLe32(superblock, kBlockSizeOffset) == block_size_ &&
-               ReadLe64(superblock, kCheckpointXidOffset) == target_xid;
-    };
-
-    if (!AllowCommitStage("before-object-map-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeObjectMapPersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistObjectMapCheckpoint(target_xid))
-    {
-        MarkRecoveryRequired(L"CommitObjectMapPersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_object_map_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitObjectMapRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-
-    if (!AllowCommitStage("before-spaceman-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeSpacemanPersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistSpacemanCheckpoint(target_xid))
-    {
-        MarkRecoveryRequired(L"CommitSpacemanPersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_spaceman_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitSpacemanRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-
-    if (!AllowCommitStage("before-inode-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeInodePersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistInodeCheckpoint(target_xid))
-    {
-        MarkRecoveryRequired(L"CommitInodePersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_inode_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitInodeRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-
-    if (!AllowCommitStage("before-btree-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeBtreePersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistBtreeCheckpoint(target_xid))
-    {
-        MarkRecoveryRequired(L"CommitBtreePersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_btree_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitBtreeRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-
-    if (!AllowCommitStage("before-replay-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeReplayPersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistReplayCheckpoint(target_xid, verify_commit_roundtrips))
-    {
-        MarkRecoveryRequired(L"CommitReplayPersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !AllowCommitStage("before-replay-roundtrip-verify"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeReplayRoundTripVerify");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_replay_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitReplayRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (batch_checkpoint_family_writes &&
-        !AllowCommitStage("before-checkpoint-batch-persist"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeCheckpointBatchPersist");
-        return CommitStatus::PersistFailed;
-    }
-    if (batch_checkpoint_family_writes && !FlushActiveCheckpointWriteBatch())
-    {
-        MarkRecoveryRequired(L"CommitCheckpointBatchPersistFailed");
-        return CommitStatus::PersistFailed;
-    }
-
-    const auto require_canonical_non_fixture_commit_path = RequiresCanonicalNonFixtureCommitPath();
-    const auto allow_state_persist_stage = AllowCommitStage("before-state-persist");
-    if (!allow_state_persist_stage)
-    {
-        if (!require_canonical_non_fixture_commit_path)
-        {
-            rollback_commit_extent_stage();
-            if (!rollback_committed_state())
-            {
-                return fail_commit(CommitStatus::InvariantFailed, "committed-state-rollback-failed");
-            }
-            return CommitStatus::PersistFailed;
-        }
-
-        // Canonical non-fixture commit/replay paths are disk-authoritative.
-        // Sidecar state persistence is best-effort telemetry and must not block
-        // durable checkpoint switch on production media.
-        last_commit_stage_ = "state-persist-skipped";
-    }
-    else if (!PersistPersistentState(*commit_extent, static_cast<std::uint64_t>(commit_blob.size())))
-    {
-        if (!require_canonical_non_fixture_commit_path)
-        {
-            rollback_commit_extent_stage();
-            if (!rollback_committed_state())
-            {
-                return fail_commit(CommitStatus::InvariantFailed, "committed-state-rollback-failed");
-            }
-            return CommitStatus::PersistFailed;
-        }
-
-        last_commit_stage_ = "state-persist-best-effort-failed";
-    }
-    if (!AllowCommitStage("before-checkpoint-switch"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeCheckpointSwitch");
-        return CommitStatus::PersistFailed;
-    }
-    if (!PersistCheckpointSuperblock(target_xid))
-    {
-        MarkRecoveryRequired(L"CommitCheckpointWriteFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !AllowCommitStage("before-checkpoint-roundtrip-verify"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeCheckpointRoundTripVerify");
-        return CommitStatus::PersistFailed;
-    }
-    if (verify_commit_roundtrips && !verify_superblock_checkpoint_roundtrip())
-    {
-        MarkRecoveryRequired(L"CommitCheckpointRoundTripFailed");
-        return CommitStatus::PersistFailed;
-    }
-    if (!AllowCommitStage("before-checkpoint-flush"))
-    {
-        MarkRecoveryRequired(L"CommitInterruptedBeforeCheckpointFlush");
-        return CommitStatus::FlushFailed;
-    }
-    if (!device_->Flush())
-    {
-        MarkRecoveryRequired(L"CommitCheckpointFlushFailed");
-        return CommitStatus::FlushFailed;
-    }
-
-    last_committed_inode_changes_ = std::move(commit_inode_changes);
-    ClearRecoveryRequired();
-    pending_mutations_.clear();
-    pending_mutation_path_key_cache_.clear();
-    pending_write_object_ids_.clear();
-    pending_write_mutation_index_by_object_id_.clear();
-    pending_basic_info_mutation_index_by_object_id_.clear();
-    ClearPendingPayloadPathKeys();
-    ClearPendingPayloadObjectSummary();
-    ClearPendingCloseDelaySummary();
-    pending_object_map_updates_.clear();
-    pending_object_map_update_index_.clear();
-    pending_spaceman_allocations_.clear();
-    pending_spaceman_allocation_index_.clear();
-    pending_spaceman_deallocations_.clear();
-    tracking_spaceman_free_extent_delta_ = false;
-    pending_spaceman_untracked_free_extent_delta_ = false;
-    pending_spaceman_released_existing_allocation_ = false;
-    pending_btree_records_.clear();
-    pending_btree_inode_record_count_by_object_.clear();
-    pending_btree_file_inode_index_.clear();
-    pending_btree_file_extent_index_.clear();
-    pending_btree_file_extent_offsets_by_object_.clear();
-    pending_btree_file_extent_record_count_by_object_.clear();
-    pending_btree_directory_record_count_by_child_object_.clear();
-    pending_btree_tombstone_record_count_ = 0;
-    pending_btree_directory_inode_record_count_ = 0;
-    pending_btree_untracked_record_count_ = 0;
-    pending_read_extent_updates_.clear();
-    prepared_payload_ranges_.clear();
-    pending_written_ranges_.clear();
-    pending_payload_dirty_bytes_ = 0;
-    canonical_commit_ready_ = CanReportCanonicalCommitReady(
-        canonical_state_loaded_,
-        commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    last_commit_stage_ = "finalize";
-    return CommitStatus::Committed;
+        return CommitApplePendingMutations(required_checkpoint_xids, false, nullptr, std::move(prepared));
+    }
+    last_commit_failure_reason_ = L"AppleTransactionWriterUnavailable";
+    last_commit_failure_detail_ = std::move(apple_writer_reason);
+    return fail_commit(CommitStatus::NotWritable, "apple-writer-unavailable");
 }
 
 MetadataStore::CommitStatus MetadataStore::CommitTransaction(
@@ -17474,12 +8511,12 @@ MetadataStore::CommitStatus MetadataStore::CommitCanonicalTransaction(
 {
     // Direct startup replay carries accepted incarnation IDs. The coordinator
     // supplies an explicit policy; ambiguous direct callers retain old layout.
-    return CommitCanonicalTransaction(required_checkpoint_xids, {}, true);
+    return CommitCanonicalTransaction(required_checkpoint_xids, {});
 }
 
 MetadataStore::CommitStatus MetadataStore::CommitCanonicalTransaction(
     const std::vector<std::uint64_t>& required_checkpoint_xids,
-    std::shared_ptr<PreparedAppleMetadataPlan> prepared, bool compact_plain_layout)
+    std::shared_ptr<PreparedAppleMetadataPlan> prepared)
 {
     if (immutable_snapshot_view_) return CommitStatus::NotWritable;
     ScopedPerfTimer perf_scope(commit_canonical_perf_);
@@ -17494,14 +8531,13 @@ MetadataStore::CommitStatus MetadataStore::CommitCanonicalTransaction(
         return CommitStatus::NotWritable;
     }
 
-    auto status = CommitPendingMutations(required_checkpoint_xids, std::move(prepared), compact_plain_layout);
+    auto status = CommitPendingMutations(required_checkpoint_xids, std::move(prepared));
     if (status == CommitStatus::Committed || status == CommitStatus::NothingToCommit)
     {
         canonical_commit_ready_ = CanReportCanonicalCommitReady(
             canonical_state_loaded_,
             commit_path_ready_,
-            recovery_required_,
-            legacy_fixture_fallback_used_);
+            recovery_required_);
     }
     else if (status != CommitStatus::RetentionBlocked && status != CommitStatus::CapacityBlocked)
     {
@@ -17528,7 +8564,6 @@ bool MetadataStore::ReplayOrRecover()
         }
         canonical_state_loaded_ = false;
         canonical_commit_ready_ = false;
-        SyncCommitBlobTelemetryWithMode();
         return false;
     };
 
@@ -17549,19 +8584,6 @@ bool MetadataStore::ReplayOrRecover()
         set_replay_stage("volume-state-ready");
     }
 
-    if (RequiresCanonicalNonFixtureCommitPath() &&
-        !persistent_state_loaded_ &&
-        !LoadPersistentState())
-    {
-        return fail_recovery(L"RecoveryPersistentStateLoadFailed");
-    }
-
-    set_replay_stage("load-persistent-state");
-    if (!persistent_state_loaded_ && !LoadPersistentState())
-    {
-        return fail_recovery(L"RecoveryPersistentStateLoadFailed");
-    }
-
     set_replay_stage("evaluate-recovery");
     native_write_ready_ = container_loaded_ && object_map_loaded_ && spaceman_loaded_;
     write_device_allowed_ = device_->IsWritable() &&
@@ -17571,9 +8593,7 @@ bool MetadataStore::ReplayOrRecover()
     canonical_commit_ready_ = CanReportCanonicalCommitReady(
         canonical_state_loaded_,
         commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    SyncCommitBlobTelemetryWithMode();
+        recovery_required_);
 
     if (!recovery_required_)
     {
@@ -17587,62 +8607,6 @@ bool MetadataStore::ReplayOrRecover()
         canonical_commit_ready_ = false;
         return false;
     }
-
-    const auto maybe_roll_forward_orphan_native_checkpoint = [&]() -> bool
-    {
-        if (!IsLikelyRawDevicePath(context_.device_path) ||
-            !context_.allow_raw_physical_write ||
-            !last_committed_xid_.has_value() ||
-            last_commit_blob_address_.has_value() ||
-            last_commit_blob_bytes_.has_value() ||
-            last_replay_checkpoint_candidate_present_ ||
-            loaded_superblock_checkpoint_xid_ == std::numeric_limits<std::uint64_t>::max() ||
-            last_committed_xid_.value() != (loaded_superblock_checkpoint_xid_ + 1))
-        {
-            return false;
-        }
-
-        set_replay_stage("orphan-native-checkpoint-integrity");
-        if (!VerifyIntegrity())
-        {
-            return fail_recovery(L"ReplayOrphanNativeCheckpointIntegrityFailed");
-        }
-
-        const auto target_xid = last_committed_xid_.value();
-        if (!AllowCommitStage("replay-before-orphan-checkpoint-switch"))
-        {
-            return fail_recovery(L"ReplayInterruptedBeforeCheckpointSwitch");
-        }
-
-        if (!PersistCheckpointSuperblock(target_xid))
-        {
-            return fail_recovery(L"ReplayCheckpointWriteFailed");
-        }
-
-        if (!AllowCommitStage("replay-before-orphan-checkpoint-flush"))
-        {
-            return fail_recovery(L"ReplayInterruptedBeforeCheckpointFlush");
-        }
-
-        if (!device_->Flush())
-        {
-            return fail_recovery(L"ReplayCheckpointFlushFailed");
-        }
-
-        checkpoint_xid_ = target_xid;
-        loaded_superblock_checkpoint_xid_ = target_xid;
-        ClearRecoveryRequired();
-        commit_path_ready_ = native_write_ready_ && write_device_allowed_ && !recovery_required_;
-        canonical_state_loaded_ = native_write_ready_ && !recovery_required_;
-        canonical_commit_ready_ = CanReportCanonicalCommitReady(
-            canonical_state_loaded_,
-            commit_path_ready_,
-            recovery_required_,
-            legacy_fixture_fallback_used_);
-        SyncCommitBlobTelemetryWithMode();
-        set_replay_stage("complete-orphan-native-checkpoint");
-        return true;
-    };
 
     const auto superblock_in_sync = loaded_superblock_checkpoint_xid_ == checkpoint_xid_;
     if (superblock_in_sync &&
@@ -17658,9 +8622,7 @@ bool MetadataStore::ReplayOrRecover()
             canonical_commit_ready_ = CanReportCanonicalCommitReady(
                 canonical_state_loaded_,
                 commit_path_ready_,
-                recovery_required_,
-                legacy_fixture_fallback_used_);
-            SyncCommitBlobTelemetryWithMode();
+                recovery_required_);
             set_replay_stage("complete-fastpath");
             return true;
         }
@@ -17668,1493 +8630,12 @@ bool MetadataStore::ReplayOrRecover()
         return fail_recovery(L"ReplayIntegrityCheckFailed");
     }
 
-    if (maybe_roll_forward_orphan_native_checkpoint())
-    {
-        return true;
-    }
-
-    if (!last_committed_xid_.has_value() ||
-        !last_commit_blob_address_.has_value() ||
-        !last_commit_blob_bytes_.has_value())
-    {
-        if (RequiresCanonicalNonFixtureCommitPath())
-        {
-            if (last_replay_checkpoint_candidate_present_ &&
-                !last_replay_checkpoint_pending_window_)
-            {
-                return fail_recovery(L"ReplayCheckpointNotPendingWindow");
-            }
-            return fail_recovery(L"ReplayCanonicalCandidateMissing");
-        }
-        return fail_recovery(L"ReplayMetadataStateMissing");
-    }
-
-    const auto on_disk_checkpoint_xid = loaded_superblock_checkpoint_xid_;
-    if (last_committed_xid_.value() <= on_disk_checkpoint_xid)
-    {
-        return fail_recovery(L"ReplayXidWindowInvalid");
-    }
-
-    if ((last_committed_xid_.value() - on_disk_checkpoint_xid) != 1)
-    {
-        return fail_recovery(L"ReplayXidWindowInvalid");
-    }
-
-    if (!ValidateCommitBlobLocation(
-            last_commit_blob_address_.value(),
-            last_commit_blob_bytes_.value()))
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    set_replay_stage("read-commit-blob");
-    std::vector<std::byte> commit_blob;
-    if (!device_->Read(last_commit_blob_address_.value(), static_cast<std::size_t>(last_commit_blob_bytes_.value()), commit_blob))
-    {
-        return fail_recovery(L"ReplayCommitBlobReadFailed");
-    }
-
-    if (commit_blob.size() < static_cast<std::size_t>(last_commit_blob_bytes_.value()))
-    {
-        return fail_recovery(L"ReplayCommitBlobReadFailed");
-    }
-
-    constexpr std::array<char, 13> kCommitBlobMagicCanonicalV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '3', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV2 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '2', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '3', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicCanonicalV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '4', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '4', '\0'
-    };
-    if (commit_blob.size() < kCommitBlobBaseHeaderBytes)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    const auto matches_magic = [&](const std::array<char, 13>& magic) -> bool
-    {
-        for (std::size_t index = 0; index < magic.size(); ++index)
-        {
-            if (std::to_integer<unsigned char>(commit_blob[index]) != static_cast<unsigned char>(magic[index]))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    enum class CommitBlobMagicKind
-    {
-        Unknown,
-        CanonicalV4,
-        CanonicalV3,
-        ScaffoldV4,
-        ScaffoldV3,
-        ScaffoldV2,
-    };
-    const auto detected_magic = [&]() -> CommitBlobMagicKind
-    {
-        if (matches_magic(kCommitBlobMagicCanonicalV4))
-        {
-            return CommitBlobMagicKind::CanonicalV4;
-        }
-        if (matches_magic(kCommitBlobMagicCanonicalV3))
-        {
-            return CommitBlobMagicKind::CanonicalV3;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV4))
-        {
-            return CommitBlobMagicKind::ScaffoldV4;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV3))
-        {
-            return CommitBlobMagicKind::ScaffoldV3;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV2))
-        {
-            return CommitBlobMagicKind::ScaffoldV2;
-        }
-        return CommitBlobMagicKind::Unknown;
-    }();
-    if (detected_magic == CommitBlobMagicKind::Unknown)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    const auto observed_scaffold_commit_blob =
-        detected_magic == CommitBlobMagicKind::ScaffoldV4 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV3 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV2;
-    last_commit_blob_magic_ =
-        detected_magic == CommitBlobMagicKind::CanonicalV4
-            ? "APFSRWCANON4"
-            : detected_magic == CommitBlobMagicKind::CanonicalV3
-                ? "APFSRWCANON3"
-                : detected_magic == CommitBlobMagicKind::ScaffoldV4
-                    ? "APFSRWSCAFF4"
-                    : detected_magic == CommitBlobMagicKind::ScaffoldV3
-                        ? "APFSRWSCAFF3"
-                        : "APFSRWSCAFF2";
-    uses_scaffold_commit_blob_ = observed_scaffold_commit_blob;
-
-    const auto require_canonical_replay_candidate = RequiresCanonicalNonFixtureCommitPath();
-    if (require_canonical_replay_candidate &&
-        detected_magic != CommitBlobMagicKind::CanonicalV4 &&
-        detected_magic != CommitBlobMagicKind::CanonicalV3)
-    {
-        return fail_recovery(L"ScaffoldCommitBlobActive");
-    }
-    const auto allow_scaffold_commit_blob = ShouldAcceptScaffoldCommitBlobForCurrentContext();
-    if ((detected_magic == CommitBlobMagicKind::ScaffoldV4 ||
-         detected_magic == CommitBlobMagicKind::ScaffoldV3 ||
-         detected_magic == CommitBlobMagicKind::ScaffoldV2) &&
-        !allow_scaffold_commit_blob)
-    {
-        return fail_recovery(L"ScaffoldCommitBlobActive");
-    }
-    const bool commit_blob_has_checksum =
-        detected_magic == CommitBlobMagicKind::CanonicalV4 ||
-        detected_magic == CommitBlobMagicKind::CanonicalV3 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV4 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV3;
-    const bool identity_bound =
-        detected_magic == CommitBlobMagicKind::CanonicalV4 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV4;
-    const auto commit_blob_header_bytes = identity_bound
-        ? kCommitBlobPayloadOffsetV4
-        : commit_blob_has_checksum
-            ? kCommitBlobPayloadOffsetV3
-            : kCommitBlobBaseHeaderBytes;
-    if (commit_blob.size() < commit_blob_header_bytes)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    set_replay_stage("parse-commit-blob");
-    auto source_xid = ReadLe64(commit_blob, 13);
-    auto target_xid = ReadLe64(commit_blob, 21);
-    auto mutation_count = ReadLe32(commit_blob, 29);
-    auto object_map_updates = ReadLe32(commit_blob, 33);
-    auto spaceman_allocations = ReadLe32(commit_blob, 37);
-    auto spaceman_deallocations = ReadLe32(commit_blob, 41);
-    auto btree_records = ReadLe32(commit_blob, 45);
-
-    const auto mutation_component_total =
-        static_cast<std::uint64_t>(object_map_updates) +
-        static_cast<std::uint64_t>(spaceman_allocations) +
-        static_cast<std::uint64_t>(spaceman_deallocations) +
-        static_cast<std::uint64_t>(btree_records);
-    if (mutation_count == 0 || mutation_component_total == 0 ||
-        mutation_count > mutation_component_total)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    if (source_xid != on_disk_checkpoint_xid ||
-        target_xid != last_committed_xid_.value())
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    if (identity_bound)
-    {
-        const auto volume_object_id = ReadLe64(
-            commit_blob, kCommitBlobIdentityOffset);
-        const auto read_identity = [&](std::size_t offset)
-        {
-            return std::string(
-                reinterpret_cast<const char*>(commit_blob.data() + offset),
-                kCommitBlobIdentityHexBytes);
-        };
-        const auto container_uuid = read_identity(
-            kCommitBlobIdentityOffset + sizeof(std::uint64_t));
-        const auto volume_uuid = read_identity(
-            kCommitBlobIdentityOffset + sizeof(std::uint64_t) +
-            kCommitBlobIdentityHexBytes);
-        if (!context_.shared_container_session ||
-            volume_object_id != context_.volume_object_id ||
-            container_uuid != context_.container_uuid_hex ||
-            volume_uuid != context_.volume_uuid_hex)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-    }
-    else if (context_.shared_container_session)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    const auto commit_blob_payload_checksum =
-        commit_blob_has_checksum ? ReadLe32(commit_blob, kCommitBlobChecksumOffset) : 0;
-    const auto payload_capacity = static_cast<std::uint64_t>(commit_blob.size() - commit_blob_header_bytes);
-    const auto checked_multiply = [](std::uint32_t value, std::uint64_t unit_bytes, std::uint64_t& out_bytes) -> bool
-    {
-        if (unit_bytes == 0)
-        {
-            out_bytes = 0;
-            return true;
-        }
-        if (value > (std::numeric_limits<std::uint64_t>::max() / unit_bytes))
-        {
-            return false;
-        }
-        out_bytes = static_cast<std::uint64_t>(value) * unit_bytes;
-        return true;
-    };
-    const auto checked_add = [](std::uint64_t lhs, std::uint64_t rhs, std::uint64_t& out_sum) -> bool
-    {
-        if (lhs > (std::numeric_limits<std::uint64_t>::max() - rhs))
-        {
-            return false;
-        }
-        out_sum = lhs + rhs;
-        return true;
-    };
-    std::uint64_t object_map_min_bytes = 0;
-    std::uint64_t spaceman_allocation_min_bytes = 0;
-    std::uint64_t spaceman_deallocation_min_bytes = 0;
-    std::uint64_t btree_min_bytes = 0;
-    if (!checked_multiply(object_map_updates, 32ull, object_map_min_bytes) ||
-        !checked_multiply(spaceman_allocations, 16ull, spaceman_allocation_min_bytes) ||
-        !checked_multiply(spaceman_deallocations, 16ull, spaceman_deallocation_min_bytes) ||
-        !checked_multiply(btree_records, 17ull, btree_min_bytes))
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    std::uint64_t minimum_payload_bytes = 0;
-    if (!checked_add(object_map_min_bytes, spaceman_allocation_min_bytes, minimum_payload_bytes))
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    if (!checked_add(minimum_payload_bytes, spaceman_deallocation_min_bytes, minimum_payload_bytes))
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    if (!checked_add(minimum_payload_bytes, btree_min_bytes, minimum_payload_bytes))
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    if (minimum_payload_bytes > payload_capacity)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    std::size_t cursor = commit_blob_header_bytes;
-    std::vector<ObjectMapUpdate> parsed_object_map_updates;
-    std::vector<SpacemanAllocation> parsed_spaceman_allocations;
-    std::vector<SpacemanAllocation> parsed_spaceman_deallocations;
-    std::vector<BtreeRecord> parsed_btree_records;
-    std::unordered_set<std::uint64_t> parsed_object_map_object_ids;
-    try
-    {
-        parsed_object_map_updates.reserve(object_map_updates);
-        parsed_spaceman_allocations.reserve(spaceman_allocations);
-        parsed_spaceman_deallocations.reserve(spaceman_deallocations);
-        parsed_btree_records.reserve(btree_records);
-        parsed_object_map_object_ids.reserve(object_map_updates);
-    }
-    catch (...)
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    const auto advance = [&](std::uint64_t bytes) -> bool
-    {
-        if (bytes > (std::numeric_limits<std::size_t>::max() - cursor))
-        {
-            return false;
-        }
-        const auto next = cursor + static_cast<std::size_t>(bytes);
-        if (next > commit_blob.size())
-        {
-            return false;
-        }
-        cursor = next;
-        return true;
-    };
-
-    for (std::uint32_t index = 0; index < object_map_updates; ++index)
-    {
-        if (cursor > commit_blob.size() || 32 > (commit_blob.size() - cursor))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        ObjectMapUpdate update{};
-        update.object_id = ReadLe64(commit_blob, cursor + 0);
-        update.physical_address = ReadLe64(commit_blob, cursor + 8);
-        update.logical_size = ReadLe64(commit_blob, cursor + 16);
-        update.xid = ReadLe64(commit_blob, cursor + 24);
-        cursor += 32;
-
-        if (update.object_id == 0 ||
-            update.xid != target_xid ||
-            (update.physical_address == 0) != (update.logical_size == 0))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-        if (!parsed_object_map_object_ids.insert(update.object_id).second)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-        parsed_object_map_updates.push_back(update);
-    }
-
-    for (std::uint32_t index = 0; index < spaceman_allocations; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        SpacemanAllocation allocation{};
-        allocation.physical_address = ReadLe64(commit_blob, cursor + 0);
-        allocation.bytes = ReadLe64(commit_blob, cursor + 8);
-        cursor += 16;
-        if (allocation.physical_address == 0 || allocation.bytes == 0)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        const auto aligned_bytes = AlignExtentBytes(allocation.bytes);
-        if (aligned_bytes == 0 ||
-            aligned_bytes != allocation.bytes ||
-            ExtentOverlapsReservedMetadata(allocation.physical_address, allocation.bytes))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        parsed_spaceman_allocations.push_back(allocation);
-    }
-
-    for (std::uint32_t index = 0; index < spaceman_deallocations; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        SpacemanAllocation deallocation{};
-        deallocation.physical_address = ReadLe64(commit_blob, cursor + 0);
-        deallocation.bytes = ReadLe64(commit_blob, cursor + 8);
-        cursor += 16;
-        if (deallocation.physical_address == 0 || deallocation.bytes == 0)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        const auto aligned_bytes = AlignExtentBytes(deallocation.bytes);
-        if (aligned_bytes == 0 || aligned_bytes != deallocation.bytes)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        parsed_spaceman_deallocations.push_back(deallocation);
-    }
-
-    if (cursor > commit_blob.size())
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-
-    for (std::uint32_t index = 0; index < btree_records; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        const auto kind_value = ReadLe32(commit_blob, cursor + 0);
-        const auto tombstone_flag = ReadLe32(commit_blob, cursor + 4);
-        const auto key_size = ReadLe32(commit_blob, cursor + 8);
-        const auto value_size = ReadLe32(commit_blob, cursor + 12);
-        cursor += 16;
-
-        if (kind_value < static_cast<std::uint32_t>(BtreeRecordKind::Inode) ||
-            kind_value > static_cast<std::uint32_t>(BtreeRecordKind::FileExtent) ||
-            tombstone_flag > 1)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        const auto payload_size = static_cast<std::uint64_t>(key_size) + static_cast<std::uint64_t>(value_size);
-        const auto payload_start = cursor;
-        if (!advance(payload_size))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-
-        BtreeRecord record{};
-        record.kind = static_cast<BtreeRecordKind>(kind_value);
-        record.tombstone = tombstone_flag != 0;
-        if (key_size > 0)
-        {
-            record.key.insert(
-                record.key.end(),
-                commit_blob.begin() + static_cast<std::vector<std::byte>::difference_type>(payload_start),
-                commit_blob.begin() + static_cast<std::vector<std::byte>::difference_type>(payload_start + key_size));
-        }
-        if (value_size > 0)
-        {
-            const auto value_start = payload_start + key_size;
-            record.value.insert(
-                record.value.end(),
-                commit_blob.begin() + static_cast<std::vector<std::byte>::difference_type>(value_start),
-                commit_blob.begin() + static_cast<std::vector<std::byte>::difference_type>(value_start + value_size));
-        }
-        if (record.key.empty())
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-        if (std::to_integer<unsigned char>(record.key.front()) !=
-            static_cast<unsigned char>(record.kind))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-        parsed_btree_records.push_back(std::move(record));
-    }
-
-    if (commit_blob_has_checksum)
-    {
-        const auto payload_bytes = cursor - kCommitBlobIdentityOffset;
-        const auto computed_payload_checksum = UpdateFnv1a(
-            kCheckpointChecksumSeed,
-            commit_blob.data() + static_cast<std::vector<std::byte>::difference_type>(kCommitBlobIdentityOffset),
-            payload_bytes);
-        if (commit_blob_payload_checksum != computed_payload_checksum)
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-    }
-
-    if (cursor > commit_blob.size())
-    {
-        return fail_recovery(L"ReplayCommitBlobInvalid");
-    }
-    for (std::size_t index = cursor; index < commit_blob.size(); ++index)
-    {
-        if (commit_blob[index] != std::byte{0})
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-    }
-
-    if (!VerifyIntegrity())
-    {
-        return fail_recovery(L"ReplayIntegrityCheckFailed");
-    }
-
-    set_replay_stage("apply-replay-mutations");
-    {
-        std::unordered_map<std::uint64_t, ObjectMapUpdate> final_object_map_updates;
-        final_object_map_updates.reserve(parsed_object_map_updates.size());
-        for (const auto& update : parsed_object_map_updates)
-        {
-            final_object_map_updates[update.object_id] = update;
-        }
-
-        struct RawInodeMutationState
-        {
-            bool tombstone = false;
-            bool is_directory = false;
-            std::uint64_t logical_size = 0;
-            std::uint64_t data_physical_address = 0;
-        };
-
-        auto canonical_blob_btree_records = CanonicalizeBtreeRecords(parsed_btree_records);
-        std::unordered_map<std::uint64_t, DecodedBtreeInode> parsed_inodes_by_object;
-        std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> parsed_extents_by_object;
-        std::unordered_map<std::wstring, DecodedBtreeDirectoryEntry> canonical_directory_entries_by_key;
-        std::unordered_map<std::uint64_t, RawInodeMutationState> raw_inode_mutations_by_object;
-        parsed_inodes_by_object.reserve(canonical_blob_btree_records.size());
-        parsed_extents_by_object.reserve(canonical_blob_btree_records.size());
-        canonical_directory_entries_by_key.reserve(canonical_blob_btree_records.size());
-        raw_inode_mutations_by_object.reserve(parsed_btree_records.size());
-
-        const auto canonical_name_key = [this](const std::wstring& name)
-        {
-            return CanonicalNameKey(name);
-        };
-        const auto build_directory_entry_triplet_key = [&](std::uint64_t parent_object_id, const std::wstring& entry_name, std::uint64_t child_object_id)
-        {
-            auto key = std::to_wstring(parent_object_id);
-            key.push_back(L'|');
-            key.append(canonical_name_key(entry_name));
-            key.push_back(L'|');
-            key.append(std::to_wstring(child_object_id));
-            return key;
-        };
-        const auto build_extent_key = [](std::uint64_t physical_address, std::uint64_t bytes)
-        {
-            return std::to_wstring(physical_address) + L":" + std::to_wstring(bytes);
-        };
-
-        std::unordered_set<std::wstring> raw_directory_tombstone_triplets;
-        std::unordered_set<std::wstring> raw_inode_tombstone_triplets;
-        std::unordered_map<std::wstring, std::size_t> raw_extent_tombstone_counts;
-        raw_directory_tombstone_triplets.reserve(parsed_btree_records.size());
-        raw_inode_tombstone_triplets.reserve(parsed_btree_records.size());
-        raw_extent_tombstone_counts.reserve(parsed_btree_records.size());
-
-        for (const auto& raw_record : parsed_btree_records)
-        {
-            switch (raw_record.kind)
-            {
-            case BtreeRecordKind::Inode:
-            {
-                if (raw_record.key.size() != (1 + 8 + 8))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                std::uint64_t parent_object_id = 0;
-                std::uint64_t object_id = 0;
-                if (!TryReadLe64(raw_record.key, 1, parent_object_id) ||
-                    !TryReadLe64(raw_record.key, 9, object_id) ||
-                    parent_object_id == 0 ||
-                    object_id == 0)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                std::size_t cursor_in_value = 0;
-                std::uint64_t xid = 0;
-                std::uint32_t flags = 0;
-                std::uint64_t logical_size = 0;
-                std::uint64_t data_physical_address = 0;
-                std::uint64_t timestamp_utc = 0;
-                std::wstring inode_name;
-                if (!TryReadLe64(raw_record.value, cursor_in_value, xid))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                cursor_in_value += 8;
-                if (!TryReadLe32(raw_record.value, cursor_in_value, flags))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                cursor_in_value += 4;
-                if (!TryReadLe64(raw_record.value, cursor_in_value, logical_size))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                cursor_in_value += 8;
-                if (!TryReadLe64(raw_record.value, cursor_in_value, data_physical_address))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                cursor_in_value += 8;
-                if ((flags & 0x4u) != 0)
-                {
-                    if (!TryReadLe64(raw_record.value, cursor_in_value, timestamp_utc))
-                    {
-                        return fail_recovery(L"ReplayCommitBlobInvalid");
-                    }
-                    cursor_in_value += 8;
-                }
-                if (!TryReadWideStringWithLength(raw_record.value, cursor_in_value, inode_name) ||
-                    cursor_in_value != raw_record.value.size())
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                const auto value_tombstone = (flags & 0x2u) != 0;
-                (void)timestamp_utc;
-                if (xid != target_xid ||
-                    (flags & ~0x7u) != 0 ||
-                    value_tombstone != raw_record.tombstone ||
-                    (raw_record.tombstone && inode_name.empty() && parent_object_id != object_id) ||
-                    ((flags & 0x1u) != 0 && (logical_size != 0 || data_physical_address != 0)) ||
-                    ((flags & 0x1u) == 0 &&
-                     logical_size > 0 &&
-                     data_physical_address == 0 &&
-                     !committed_read_extents_.contains(object_id)))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                if (raw_record.tombstone &&
-                    object_id != RootDirectoryObjectId())
-                {
-                    raw_inode_tombstone_triplets.insert(
-                        build_directory_entry_triplet_key(parent_object_id, inode_name, object_id));
-                }
-
-                raw_inode_mutations_by_object.insert_or_assign(
-                    object_id,
-                    RawInodeMutationState
-                    {
-                        raw_record.tombstone,
-                        (flags & 0x1u) != 0,
-                        logical_size,
-                        data_physical_address,
-                    });
-                break;
-            }
-            case BtreeRecordKind::DirectoryEntry:
-            {
-                if (raw_record.key.size() < (1 + 8 + 4) ||
-                    raw_record.value.size() != (8 + 8 + 1))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                std::uint64_t parent_object_id = 0;
-                if (!TryReadLe64(raw_record.key, 1, parent_object_id) ||
-                    parent_object_id == 0)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                std::size_t key_cursor = 1 + 8;
-                std::wstring entry_name;
-                if (!TryReadWideStringWithLength(raw_record.key, key_cursor, entry_name) ||
-                    key_cursor != raw_record.key.size() ||
-                    entry_name.empty())
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                const auto xid = ReadLe64(raw_record.value, 0);
-                const auto child_object_id = ReadLe64(raw_record.value, 8);
-                const auto value_tombstone = std::to_integer<unsigned char>(raw_record.value[16]) != 0;
-                if (xid != target_xid ||
-                    child_object_id == 0 ||
-                    value_tombstone != raw_record.tombstone)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                if (raw_record.tombstone)
-                {
-                    raw_directory_tombstone_triplets.insert(
-                        build_directory_entry_triplet_key(parent_object_id, entry_name, child_object_id));
-                }
-                break;
-            }
-            case BtreeRecordKind::FileExtent:
-            {
-                if (raw_record.key.size() != (1 + 8 + 8) ||
-                    raw_record.value.size() != (8 + 8 + 8 + 1))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                const auto xid = ReadLe64(raw_record.value, 0);
-                const auto physical_address = ReadLe64(raw_record.value, 8);
-                const auto extent_bytes = ReadLe64(raw_record.value, 16);
-                const auto value_tombstone = std::to_integer<unsigned char>(raw_record.value[24]) != 0;
-                if (xid != target_xid ||
-                    value_tombstone != raw_record.tombstone ||
-                    physical_address == 0 ||
-                    extent_bytes == 0)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                if (raw_record.tombstone)
-                {
-                    const auto aligned_extent_bytes = AlignExtentBytes(extent_bytes);
-                    if (aligned_extent_bytes == 0)
-                    {
-                        return fail_recovery(L"ReplayCommitBlobInvalid");
-                    }
-                    ++raw_extent_tombstone_counts[build_extent_key(physical_address, aligned_extent_bytes)];
-                }
-                break;
-            }
-            default:
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        for (const auto& inode_tombstone_key : raw_inode_tombstone_triplets)
-        {
-            if (!raw_directory_tombstone_triplets.contains(inode_tombstone_key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        const auto has_recovered_read_extent_coverage = [this](std::uint64_t object_id, std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-        {
-            if (object_id == 0 || physical_address == 0 || logical_size == 0)
-            {
-                return false;
-            }
-
-            const auto extents_it = committed_read_extents_.find(object_id);
-            if (extents_it == committed_read_extents_.end())
-            {
-                return false;
-            }
-
-            const auto required_bytes = AlignExtentBytes(logical_size);
-            if (required_bytes == 0)
-            {
-                return false;
-            }
-
-            for (const auto& extent : extents_it->second)
-            {
-                if (ConservativePhysicalRangeContains(
-                        extent.physical_address,
-                        extent.bytes,
-                        physical_address,
-                        required_bytes,
-                        block_size_))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        };
-
-        for (const auto& [object_id, update] : final_object_map_updates)
-        {
-            auto raw_inode_it = raw_inode_mutations_by_object.find(object_id);
-            if (raw_inode_it == raw_inode_mutations_by_object.end())
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-
-            const auto& raw_inode = raw_inode_it->second;
-            if (raw_inode.is_directory &&
-                (raw_inode.logical_size != 0 || raw_inode.data_physical_address != 0))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-
-            if (raw_inode.tombstone)
-            {
-                if (update.logical_size != 0 || update.physical_address != 0)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                continue;
-            }
-
-            if (raw_inode.logical_size != update.logical_size ||
-                raw_inode.data_physical_address != update.physical_address)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        for (const auto& record : canonical_blob_btree_records)
-        {
-            switch (record.kind)
-            {
-            case BtreeRecordKind::Inode:
-            {
-                DecodedBtreeInode decoded{};
-                if (!DecodeBtreeInodeRecord(record, decoded) ||
-                    !parsed_inodes_by_object.emplace(decoded.object_id, std::move(decoded)).second)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                break;
-            }
-            case BtreeRecordKind::FileExtent:
-            {
-                DecodedBtreeExtent decoded{};
-                if (!DecodeBtreeExtentRecord(record, decoded))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                parsed_extents_by_object[decoded.object_id].push_back(std::move(decoded));
-                break;
-            }
-            case BtreeRecordKind::DirectoryEntry:
-            {
-                DecodedBtreeDirectoryEntry decoded{};
-                if (!DecodeBtreeDirectoryRecord(record, decoded))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-
-                auto key = build_directory_entry_triplet_key(
-                    decoded.parent_object_id,
-                    decoded.entry_name,
-                    decoded.child_object_id);
-                if (!canonical_directory_entries_by_key.emplace(std::move(key), std::move(decoded)).second)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                break;
-            }
-            default:
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        std::unordered_set<std::wstring> committed_directory_triplets;
-        committed_directory_triplets.reserve(committed_directory_links_.size());
-    for (const auto& link : committed_directory_links_)
-    {
-            if (link.parent_object_id == 0 ||
-                link.child_object_id == 0 ||
-                link.entry_name.empty())
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-
-            committed_directory_triplets.insert(
-                build_directory_entry_triplet_key(
-                    link.parent_object_id,
-                    link.entry_name,
-                    link.child_object_id));
-        }
-
-        for (const auto& [object_id, inode] : parsed_inodes_by_object)
-        {
-            if (object_id == 0 ||
-                object_id == RootDirectoryObjectId())
-            {
-                continue;
-            }
-
-            auto entry_key = build_directory_entry_triplet_key(
-                inode.parent_object_id,
-                inode.name,
-                object_id);
-            if (!canonical_directory_entries_by_key.contains(entry_key) &&
-                !committed_directory_triplets.contains(entry_key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        for (const auto& [object_id, inode] : parsed_inodes_by_object)
-        {
-            if (inode.is_directory)
-            {
-                if (parsed_extents_by_object.contains(object_id))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                continue;
-            }
-
-            if (inode.logical_size == 0)
-            {
-                if (inode.data_physical_address != 0 ||
-                    parsed_extents_by_object.contains(object_id))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                continue;
-            }
-
-            auto extent_it = parsed_extents_by_object.find(object_id);
-            const auto has_recovered_read_extents =
-                inode.data_physical_address == 0 &&
-                committed_read_extents_.contains(object_id);
-            if (has_recovered_read_extents)
-            {
-                if (extent_it != parsed_extents_by_object.end())
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                continue;
-            }
-            if (extent_it == parsed_extents_by_object.end())
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            const auto file_extents = ExtentsFromDecodedBtreeExtents(extent_it->second);
-            if (!HasLogicalExtentCoverage(file_extents, inode.logical_size) ||
-                file_extents.empty() ||
-                file_extents.front().logical_offset != 0 ||
-                file_extents.front().physical_address != inode.data_physical_address)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        for (const auto& [object_id, extents] : parsed_extents_by_object)
-        {
-            auto inode_it = parsed_inodes_by_object.find(object_id);
-            if (inode_it == parsed_inodes_by_object.end() ||
-                inode_it->second.is_directory)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            const auto file_extents = ExtentsFromDecodedBtreeExtents(extents);
-            if (!HasLogicalExtentCoverage(file_extents, inode_it->second.logical_size) ||
-                file_extents.empty() ||
-                file_extents.front().logical_offset != 0 ||
-                file_extents.front().physical_address != inode_it->second.data_physical_address)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        for (const auto& [_, directory_entry] : canonical_directory_entries_by_key)
-        {
-            auto parsed_inode_it = parsed_inodes_by_object.find(directory_entry.child_object_id);
-            if (parsed_inode_it == parsed_inodes_by_object.end() ||
-                parsed_inode_it->second.parent_object_id != directory_entry.parent_object_id ||
-                canonical_name_key(parsed_inode_it->second.name) != canonical_name_key(directory_entry.entry_name))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        const auto has_committed_allocation = [this](std::uint64_t physical_address, std::uint64_t bytes_required) -> bool
-        {
-            if (physical_address == 0 || bytes_required == 0)
-            {
-                return false;
-            }
-            for (const auto& allocation : committed_spaceman_allocations_)
-            {
-                if (PhysicalRangeContains(
-                        allocation.physical_address,
-                        allocation.bytes,
-                        physical_address,
-                        bytes_required))
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
-        std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> committed_extents_by_object;
-        committed_extents_by_object.reserve(committed_btree_records_.size());
-        for (const auto& record : committed_btree_records_)
-        {
-            if (record.tombstone || record.kind != BtreeRecordKind::FileExtent)
-            {
-                continue;
-            }
-
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded))
-            {
-                set_replay_stage("validate-replay-fragmented-extent-ownership");
-                return fail_recovery(L"ReplayExtentAllocationOwnershipInvalid");
-            }
-            committed_extents_by_object[decoded.object_id].push_back(std::move(decoded));
-        }
-
-        struct ReplayPhysicalExtent
-        {
-            std::uint64_t physical_address = 0;
-            std::uint64_t bytes = 0;
-        };
-        std::vector<ReplayPhysicalExtent> replay_physical_extents;
-        replay_physical_extents.reserve(parsed_btree_records.size());
-        for (const auto& [_, decoded_extents] : parsed_extents_by_object)
-        {
-            for (const auto& extent : ExtentsFromDecodedBtreeExtents(decoded_extents))
-            {
-                const auto allocation_bytes = AlignExtentBytes(extent.bytes);
-                if (extent.physical_address == 0 || allocation_bytes == 0 ||
-                    extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation_bytes))
-                {
-                    set_replay_stage("validate-replay-fragmented-extent-ownership");
-                    return fail_recovery(L"ReplayExtentAllocationOwnershipInvalid");
-                }
-                replay_physical_extents.push_back({ extent.physical_address, allocation_bytes });
-            }
-        }
-        std::sort(
-            replay_physical_extents.begin(),
-            replay_physical_extents.end(),
-            [](const ReplayPhysicalExtent& lhs, const ReplayPhysicalExtent& rhs)
-            {
-                if (lhs.physical_address != rhs.physical_address)
-                {
-                    return lhs.physical_address < rhs.physical_address;
-                }
-                return lhs.bytes < rhs.bytes;
-            });
-        std::uint64_t previous_replay_extent_end = 0;
-        bool has_previous_replay_extent = false;
-        for (const auto& extent : replay_physical_extents)
-        {
-            if (has_previous_replay_extent && extent.physical_address < previous_replay_extent_end)
-            {
-                set_replay_stage("validate-replay-fragmented-extent-overlap");
-                return fail_recovery(L"ReplayExtentPhysicalOverlap");
-            }
-            previous_replay_extent_end = extent.physical_address + extent.bytes;
-            has_previous_replay_extent = true;
-        }
-
-        const auto has_canonical_fragmented_allocation_coverage =
-            [&](std::uint64_t object_id,
-                std::uint64_t physical_address,
-                std::uint64_t logical_size) -> bool
-        {
-            auto extents_it = parsed_extents_by_object.find(object_id);
-            if (extents_it == parsed_extents_by_object.end())
-            {
-                return false;
-            }
-
-            const auto file_extents = ExtentsFromDecodedBtreeExtents(extents_it->second);
-            if (!HasLogicalExtentCoverage(file_extents, logical_size) ||
-                file_extents.empty() ||
-                file_extents.front().logical_offset != 0 ||
-                file_extents.front().physical_address != physical_address)
-            {
-                return false;
-            }
-
-            auto committed_extents_it = committed_extents_by_object.find(object_id);
-            if (committed_extents_it == committed_extents_by_object.end())
-            {
-                return false;
-            }
-            const auto committed_file_extents =
-                ExtentsFromDecodedBtreeExtents(committed_extents_it->second);
-            if (!FileExtentsEqual(file_extents, committed_file_extents))
-            {
-                return false;
-            }
-
-            for (const auto& extent : file_extents)
-            {
-                const auto allocation_bytes = AlignExtentBytes(extent.bytes);
-                if (allocation_bytes == 0)
-                {
-                    return false;
-                }
-
-                bool covered_by_transaction_allocation = false;
-                for (const auto& allocation : parsed_spaceman_allocations)
-                {
-                    if (PhysicalRangeContains(
-                            allocation.physical_address,
-                            allocation.bytes,
-                            extent.physical_address,
-                            allocation_bytes))
-                    {
-                        covered_by_transaction_allocation = true;
-                        break;
-                    }
-
-                    if (allocation.physical_address >
-                            (std::numeric_limits<std::uint64_t>::max() - allocation.bytes) ||
-                        extent.physical_address >
-                            (std::numeric_limits<std::uint64_t>::max() - allocation_bytes))
-                    {
-                        return false;
-                    }
-                    const auto allocation_end = allocation.physical_address + allocation.bytes;
-                    const auto extent_end = extent.physical_address + allocation_bytes;
-                    if (extent.physical_address < allocation_end &&
-                        allocation.physical_address < extent_end)
-                    {
-                        return false;
-                    }
-                }
-
-                if (!covered_by_transaction_allocation &&
-                    !has_committed_allocation(extent.physical_address, allocation_bytes))
-                {
-                    return false;
-                }
-            }
-            return true;
-        };
-        const auto is_covered_by_free_extent = [this](std::uint64_t physical_address, std::uint64_t bytes) -> bool
-        {
-            if (physical_address == 0 || bytes == 0 ||
-                physical_address > (std::numeric_limits<std::uint64_t>::max() - bytes))
-            {
-                return false;
-            }
-
-            const auto end = physical_address + bytes;
-            for (const auto& extent : committed_spaceman_free_extents_)
-            {
-                if (extent.physical_address == 0 || extent.bytes == 0 ||
-                    extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-                {
-                    continue;
-                }
-                const auto extent_end = extent.physical_address + extent.bytes;
-                if (physical_address >= extent.physical_address && end <= extent_end)
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
-        std::unordered_set<std::wstring> seen_allocation_extents;
-        seen_allocation_extents.reserve(parsed_spaceman_allocations.size());
-        for (const auto& allocation : parsed_spaceman_allocations)
-        {
-            auto key = build_extent_key(allocation.physical_address, allocation.bytes);
-            if (!seen_allocation_extents.insert(std::move(key)).second)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        std::unordered_set<std::wstring> seen_deallocation_extents;
-        seen_deallocation_extents.reserve(parsed_spaceman_deallocations.size());
-        const auto has_overlapping_extents = [](const std::vector<SpacemanAllocation>& extents)
-        {
-            if (extents.size() < 2)
-            {
-                return false;
-            }
-
-            std::vector<SpacemanAllocation> sorted_extents = extents;
-            std::sort(sorted_extents.begin(), sorted_extents.end(), [](const auto& lhs, const auto& rhs)
-            {
-                if (lhs.physical_address != rhs.physical_address)
-                {
-                    return lhs.physical_address < rhs.physical_address;
-                }
-                return lhs.bytes < rhs.bytes;
-            });
-
-            std::uint64_t previous_end = 0;
-            bool has_previous = false;
-            for (const auto& extent : sorted_extents)
-            {
-                if (extent.bytes == 0 ||
-                    extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-                {
-                    return true;
-                }
-
-                const auto current_end = extent.physical_address + extent.bytes;
-                if (has_previous && extent.physical_address < previous_end)
-                {
-                    return true;
-                }
-
-                previous_end = current_end;
-                has_previous = true;
-            }
-
-            return false;
-        };
-        if (has_overlapping_extents(parsed_spaceman_allocations) ||
-            has_overlapping_extents(parsed_spaceman_deallocations))
-        {
-            return fail_recovery(L"ReplayCommitBlobInvalid");
-        }
-        const auto extents_overlap = [](const SpacemanAllocation& lhs, const SpacemanAllocation& rhs)
-        {
-            if (lhs.bytes == 0 || rhs.bytes == 0 ||
-                lhs.physical_address > (std::numeric_limits<std::uint64_t>::max() - lhs.bytes) ||
-                rhs.physical_address > (std::numeric_limits<std::uint64_t>::max() - rhs.bytes))
-            {
-                return true;
-            }
-
-            const auto lhs_end = lhs.physical_address + lhs.bytes;
-            const auto rhs_end = rhs.physical_address + rhs.bytes;
-            return lhs.physical_address < rhs_end && rhs.physical_address < lhs_end;
-        };
-        std::unordered_set<std::wstring> exact_overlap_extents;
-        exact_overlap_extents.reserve(
-            std::min(parsed_spaceman_allocations.size(), parsed_spaceman_deallocations.size()));
-        for (const auto& allocation : parsed_spaceman_allocations)
-        {
-            for (const auto& deallocation : parsed_spaceman_deallocations)
-            {
-                if (!extents_overlap(allocation, deallocation))
-                {
-                    continue;
-                }
-
-                if (allocation.physical_address == deallocation.physical_address &&
-                    allocation.bytes == deallocation.bytes)
-                {
-                    exact_overlap_extents.insert(
-                        build_extent_key(allocation.physical_address, allocation.bytes));
-                    continue;
-                }
-
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-        for (const auto& [object_id, update] : final_object_map_updates)
-        {
-            auto parsed_inode_it = parsed_inodes_by_object.find(object_id);
-            if (update.logical_size == 0)
-            {
-                if (update.physical_address != 0)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                if (parsed_inode_it == parsed_inodes_by_object.end() &&
-                    (!raw_inode_mutations_by_object.contains(object_id) ||
-                     !raw_inode_mutations_by_object.find(object_id)->second.tombstone))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                if (parsed_inode_it != parsed_inodes_by_object.end() &&
-                    (parsed_inode_it->second.logical_size != 0 ||
-                     parsed_inode_it->second.data_physical_address != 0))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-            }
-            else
-            {
-                const auto update_has_recovered_read_extents =
-                    update.physical_address != 0 &&
-                    parsed_inode_it != parsed_inodes_by_object.end() &&
-                    parsed_inode_it->second.data_physical_address == 0 &&
-                    has_recovered_read_extent_coverage(
-                        object_id,
-                        update.physical_address,
-                        update.logical_size);
-                if (parsed_inode_it == parsed_inodes_by_object.end() ||
-                    parsed_inode_it->second.is_directory ||
-                    parsed_inode_it->second.logical_size != update.logical_size ||
-                    (!update_has_recovered_read_extents &&
-                     parsed_inode_it->second.data_physical_address != update.physical_address))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-            }
-
-            auto committed_it = committed_object_map_.find(object_id);
-            if (HasPhysicalObjectMapping(update))
-            {
-                if (committed_it == committed_object_map_.end())
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-                if (committed_it->second.physical_address != update.physical_address ||
-                    committed_it->second.logical_size != update.logical_size ||
-                    committed_it->second.xid != update.xid)
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-            }
-            else if (committed_it != committed_object_map_.end())
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-
-            set_replay_stage("validate-replay-object-map-allocation");
-            if (update.logical_size > 0)
-            {
-                const auto required_bytes = AlignExtentBytes(update.logical_size);
-                bool fragmented_allocation_coverage = false;
-                if (parsed_extents_by_object.contains(object_id))
-                {
-                    set_replay_stage("validate-replay-fragmented-extent-ownership");
-                    fragmented_allocation_coverage =
-                        has_canonical_fragmented_allocation_coverage(
-                            object_id,
-                            update.physical_address,
-                            update.logical_size);
-                    if (!fragmented_allocation_coverage)
-                    {
-                        return fail_recovery(L"ReplayExtentAllocationOwnershipInvalid");
-                    }
-                    set_replay_stage("validate-replay-object-map-allocation");
-                }
-                if (required_bytes == 0 ||
-                    (!has_committed_allocation(update.physical_address, required_bytes) &&
-                     !has_recovered_read_extent_coverage(object_id, update.physical_address, update.logical_size) &&
-                     !fragmented_allocation_coverage))
-                {
-                    return fail_recovery(L"ReplayCommitBlobInvalid");
-                }
-            }
-        }
-
-        for (const auto& deallocation : parsed_spaceman_deallocations)
-        {
-            auto key = build_extent_key(deallocation.physical_address, deallocation.bytes);
-            const auto is_exact_overlap_extent = exact_overlap_extents.contains(key);
-            if (!seen_deallocation_extents.insert(key).second)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            if (!is_exact_overlap_extent &&
-                !is_covered_by_free_extent(deallocation.physical_address, deallocation.bytes))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-        for (const auto& [key, count] : raw_extent_tombstone_counts)
-        {
-            if (count != 1 || !seen_deallocation_extents.contains(key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-        for (const auto& overlap_key : exact_overlap_extents)
-        {
-            if (!seen_deallocation_extents.contains(overlap_key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            if (!raw_extent_tombstone_counts.contains(overlap_key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-        for (const auto& deallocation_key : seen_deallocation_extents)
-        {
-            if (!raw_extent_tombstone_counts.contains(deallocation_key))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        std::unordered_map<std::wstring, std::size_t> committed_allocation_counts;
-        committed_allocation_counts.reserve(committed_spaceman_allocations_.size());
-        for (const auto& allocation : committed_spaceman_allocations_)
-        {
-            ++committed_allocation_counts[build_extent_key(allocation.physical_address, allocation.bytes)];
-        }
-
-        std::unordered_map<std::wstring, int> net_allocation_delta;
-        net_allocation_delta.reserve(parsed_spaceman_allocations.size() + parsed_spaceman_deallocations.size());
-        for (const auto& allocation : parsed_spaceman_allocations)
-        {
-            ++net_allocation_delta[build_extent_key(allocation.physical_address, allocation.bytes)];
-        }
-        for (const auto& deallocation : parsed_spaceman_deallocations)
-        {
-            --net_allocation_delta[build_extent_key(deallocation.physical_address, deallocation.bytes)];
-        }
-
-        for (const auto& [key, delta] : net_allocation_delta)
-        {
-            if (delta <= 0)
-            {
-                continue;
-            }
-            const auto separator = key.find(L':');
-            if (separator == std::wstring::npos)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            std::uint64_t physical_address = 0;
-            std::uint64_t bytes_required = 0;
-            try
-            {
-                physical_address = std::stoull(key.substr(0, separator));
-                bytes_required = std::stoull(key.substr(separator + 1));
-            }
-            catch (...)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-            if (bytes_required == 0 ||
-                static_cast<std::uint64_t>(delta) != 1 ||
-                !has_committed_allocation(physical_address, bytes_required))
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-
-        std::unordered_map<std::string, BtreeRecord> committed_btree_by_key;
-        committed_btree_by_key.reserve(committed_btree_records_.size());
-        for (const auto& record : committed_btree_records_)
-        {
-            auto key_blob = BuildBtreeKeyBlob(record.key);
-            if (!key_blob.empty())
-            {
-                committed_btree_by_key.insert_or_assign(std::move(key_blob), record);
-            }
-        }
-
-        for (const auto& record : canonical_blob_btree_records)
-        {
-            auto key_blob = BuildBtreeKeyBlob(record.key);
-            if (key_blob.empty())
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-
-            auto committed_it = committed_btree_by_key.find(key_blob);
-            if (committed_it == committed_btree_by_key.end() ||
-                committed_it->second.kind != record.kind ||
-                committed_it->second.tombstone != record.tombstone ||
-                committed_it->second.value != record.value)
-            {
-                return fail_recovery(L"ReplayCommitBlobInvalid");
-            }
-        }
-    }
-
-    if (!AllowCommitStage("replay-before-checkpoint-switch"))
-    {
-        return fail_recovery(L"ReplayInterruptedBeforeCheckpointSwitch");
-    }
-
-    if (!PersistCheckpointSuperblock(target_xid))
-    {
-        return fail_recovery(L"ReplayCheckpointWriteFailed");
-    }
-
-    if (!AllowCommitStage("replay-before-checkpoint-flush"))
-    {
-        return fail_recovery(L"ReplayInterruptedBeforeCheckpointFlush");
-    }
-
-    if (!device_->Flush())
-    {
-        return fail_recovery(L"ReplayCheckpointFlushFailed");
-    }
-
-    checkpoint_xid_ = target_xid;
-    loaded_superblock_checkpoint_xid_ = target_xid;
-    ClearRecoveryRequired();
-    commit_path_ready_ = native_write_ready_ && write_device_allowed_ && !recovery_required_;
-    canonical_state_loaded_ = native_write_ready_ && !recovery_required_;
-    canonical_commit_ready_ = CanReportCanonicalCommitReady(
-        canonical_state_loaded_,
-        commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    set_replay_stage("complete");
-    return true;
+    return fail_recovery(L"ReplayCanonicalCandidateMissing");
 }
 
-bool MetadataStore::ReplayCanonicalCheckpoint()
+bool MetadataStore::VerifyIntegrity(bool graph_checked) const
 {
-    if (immutable_snapshot_view_) return false;
-    if (!canonical_state_loaded_ && !LoadCanonicalState())
-    {
-        return false;
-    }
-
-    const auto replay_result = ReplayOrRecover();
-    canonical_state_loaded_ = replay_result &&
-                              container_loaded_ &&
-                              object_map_loaded_ &&
-                              spaceman_loaded_ &&
-                              !recovery_required_;
-    canonical_commit_ready_ = CanReportCanonicalCommitReady(
-        canonical_state_loaded_,
-        commit_path_ready_,
-        recovery_required_,
-        legacy_fixture_fallback_used_);
-    return replay_result;
-}
-
-bool MetadataStore::VerifyIntegrity() const
-{
-    if (immutable_snapshot_view_) return native_snapshot_projection_ != nullptr;
+    if (immutable_snapshot_view_) return container_loaded_;
     last_integrity_failure_reason_.clear();
     last_integrity_failure_object_id_.reset();
 
@@ -19164,7 +8645,7 @@ bool MetadataStore::VerifyIntegrity() const
         return false;
     }
 
-    if (!ValidateInodeGraphState(
+    if (!graph_checked && !ValidateInodeGraphState(
             committed_inodes_,
             committed_path_index_,
             committed_directory_links_,
@@ -19224,23 +8705,7 @@ bool MetadataStore::VerifyIntegrity() const
             return false;
         }
 
-        for (const auto& allocation : committed_spaceman_allocations_)
-        {
-            if (allocation.physical_address > physical_address ||
-                allocation.bytes < required_bytes)
-            {
-                continue;
-            }
-            const auto requested_end = physical_address + required_bytes;
-            const auto allocation_end = allocation.physical_address + allocation.bytes;
-            if (requested_end >= physical_address &&
-                allocation_end >= allocation.physical_address &&
-                requested_end <= allocation_end)
-            {
-                return true;
-            }
-        }
-        return false;
+        return AllocationsCover(committed_spaceman_allocations_, physical_address, required_bytes);
     };
     const auto has_recovered_read_extent_coverage = [this](std::uint64_t object_id, std::uint64_t physical_address, std::uint64_t logical_size) -> bool
     {
@@ -19299,380 +8764,38 @@ bool MetadataStore::VerifyIntegrity() const
         !context_.allow_raw_physical_write &&
         !committed_read_extents_.empty();
 
-    std::unordered_set<std::string> projected_btree_keys;
-    projected_btree_keys.reserve(committed_btree_records_.size());
-    for (const auto& record : committed_btree_records_)
-    {
-        if (record.key.empty() ||
-            record.kind < BtreeRecordKind::Inode ||
-            record.kind > BtreeRecordKind::FileExtent)
-        {
-            RecordIntegrityFailure(L"ProjectedBtreeInvalid");
-            return false;
-        }
-        if (record.tombstone)
-        {
-            RecordIntegrityFailure(L"ProjectedBtreeTombstone");
-            return false;
-        }
-        if (std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            RecordIntegrityFailure(L"ProjectedBtreeKindPrefix");
-            return false;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty() || !projected_btree_keys.insert(std::move(key_blob)).second)
-        {
-            RecordIntegrityFailure(L"ProjectedBtreeDuplicate");
-            return false;
-        }
-    }
-
-    std::unordered_set<std::string> expected_btree_keys;
-    expected_btree_keys.reserve(
-        committed_inodes_.size() +
-        committed_directory_links_.size() +
-        committed_inodes_.size());
-    const auto committed_btree_extents_for_inode = [this](const InodeRecord& inode) -> std::optional<std::vector<FileExtent>>
+    for (const auto& [object_id, inode] : committed_inodes_)
     {
         const auto extent_size = (std::max)(inode.logical_size, inode.allocation_size.value_or(0));
-        if (inode.is_directory ||
-            extent_size == 0 ||
-            inode.data_physical_address == 0)
-        {
-            return std::nullopt;
-        }
-
-        if (auto extents_it = committed_read_extents_.find(inode.object_id);
-            extents_it != committed_read_extents_.end())
-        {
-            const auto* extents = &extents_it->second;
-            if (HasLogicalExtentCoverage(*extents, extent_size) &&
-                !extents->empty() &&
-                extents->front().logical_offset == 0 &&
-                extents->front().physical_address == inode.data_physical_address)
-            {
-                return *extents;
-            }
-        }
-
-        return std::vector<FileExtent>{ FileExtent{ 0, inode.data_physical_address, extent_size } };
-    };
-
-    for (const auto& [object_id, inode] : committed_inodes_)
-    {
-        if (IsRootPath(inode.full_path))
-        {
-            continue;
-        }
-
-        auto inode_key_record = BtreeMutationCodec::EncodeInodeRecord(
-            object_id,
-            inode.parent_object_id,
-            inode.name,
-            inode.is_directory,
-            inode.logical_size,
-            inode.data_physical_address,
-            inode.timestamp_utc,
-            xid_upper_bound,
-            false);
-        auto inode_key = BuildBtreeKeyBlob(inode_key_record.key);
-        if (inode_key.empty() || !expected_btree_keys.insert(std::move(inode_key)).second)
-        {
-            RecordIntegrityFailure(L"ExpectedBtreeInodeDuplicate", object_id);
-            return false;
-        }
-
-        if (!inode.is_directory &&
-            (inode.logical_size > 0 || inode.allocation_size.value_or(0) > 0))
-        {
-            if (auto expected_extents = committed_btree_extents_for_inode(inode);
-                expected_extents.has_value())
-            {
-                for (const auto& extent : expected_extents.value())
-                {
-                    auto extent_key_record = BtreeMutationCodec::EncodeExtentRecord(
-                        object_id,
-                        extent.logical_offset,
-                        extent.physical_address,
-                        extent.bytes,
-                        xid_upper_bound,
-                        false);
-                    auto extent_key = BuildBtreeKeyBlob(extent_key_record.key);
-                    if (extent_key.empty() || !expected_btree_keys.insert(std::move(extent_key)).second)
-                    {
-                        RecordIntegrityFailure(L"ExpectedBtreeExtentDuplicate", object_id);
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    for (const auto& link : committed_directory_links_)
-    {
-        auto directory_key_record = BtreeMutationCodec::EncodeDirectoryRecord(
-            link.parent_object_id,
-            link.entry_name,
-            link.child_object_id,
-            xid_upper_bound,
-            false);
-        auto directory_key = BuildBtreeKeyBlob(directory_key_record.key);
-        if (directory_key.empty() || !expected_btree_keys.insert(std::move(directory_key)).second)
-        {
-            RecordIntegrityFailure(L"ExpectedBtreeDirectoryDuplicate", link.child_object_id);
-            return false;
-        }
-    }
-
-    if (projected_btree_keys.size() != expected_btree_keys.size())
-    {
-        RecordIntegrityFailure(L"ProjectedBtreeSize");
-        return false;
-    }
-    for (const auto& expected_key : expected_btree_keys)
-    {
-        if (!projected_btree_keys.contains(expected_key))
-        {
-            RecordIntegrityFailure(L"ProjectedBtreeMissingKey");
-            return false;
-        }
-    }
-
-    std::unordered_map<std::uint64_t, DecodedBtreeInode> decoded_inodes_by_object;
-    std::unordered_map<std::wstring, DecodedBtreeDirectoryEntry> decoded_directory_entries;
-    std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> decoded_extents_by_object;
-    decoded_inodes_by_object.reserve(committed_btree_records_.size());
-    decoded_directory_entries.reserve(committed_btree_records_.size());
-    decoded_extents_by_object.reserve(committed_btree_records_.size());
-
-    for (const auto& record : committed_btree_records_)
-    {
-        switch (record.kind)
-        {
-        case BtreeRecordKind::Inode:
-        {
-            DecodedBtreeInode decoded{};
-            if (!DecodeBtreeInodeRecord(record, decoded))
-            {
-                RecordIntegrityFailure(L"DecodeInode");
-                return false;
-            }
-            if (!decoded_inodes_by_object.emplace(decoded.object_id, std::move(decoded)).second)
-            {
-                return false;
-            }
-            break;
-        }
-        case BtreeRecordKind::DirectoryEntry:
-        {
-            DecodedBtreeDirectoryEntry decoded{};
-            if (!DecodeBtreeDirectoryRecord(record, decoded))
-            {
-                RecordIntegrityFailure(L"DecodeDirectory");
-                return false;
-            }
-            auto key = BuildDirectoryEntryIndexKey(decoded.parent_object_id, decoded.entry_name);
-            if (!decoded_directory_entries.emplace(std::move(key), std::move(decoded)).second)
-            {
-                return false;
-            }
-            break;
-        }
-        case BtreeRecordKind::FileExtent:
-        {
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded))
-            {
-                RecordIntegrityFailure(L"DecodeExtent");
-                return false;
-            }
-            decoded_extents_by_object[decoded.object_id].push_back(std::move(decoded));
-            break;
-        }
-        default:
-            return false;
-        }
-    }
-
-    std::size_t expected_non_root_inode_count = 0;
-    for (const auto& [object_id, inode] : committed_inodes_)
-    {
-        (void)object_id;
-        if (!IsRootPath(inode.full_path))
-        {
-            ++expected_non_root_inode_count;
-        }
-    }
-    if (decoded_inodes_by_object.size() != expected_non_root_inode_count)
-    {
-        RecordIntegrityFailure(L"InodeCount");
-        return false;
-    }
-
-    for (const auto& [object_id, inode] : committed_inodes_)
-    {
-        if (IsRootPath(inode.full_path))
-        {
-            continue;
-        }
-
-        auto decoded_it = decoded_inodes_by_object.find(object_id);
-        if (decoded_it == decoded_inodes_by_object.end())
-        {
-            RecordIntegrityFailure(L"MissingDecodedInode", object_id);
-            return false;
-        }
-        const auto& decoded = decoded_it->second;
-        if (decoded.parent_object_id != inode.parent_object_id ||
-            decoded.is_directory != inode.is_directory ||
-            decoded.logical_size != inode.logical_size ||
-            decoded.data_physical_address != inode.data_physical_address ||
-            decoded.timestamp_utc != inode.timestamp_utc ||
-            decoded.name != inode.name)
-        {
-            RecordIntegrityFailure(L"DecodedInodeMismatch", object_id);
-            return false;
-        }
-        if (decoded.xid == 0 || decoded.xid > xid_upper_bound)
-        {
-            RecordIntegrityFailure(L"InodeXid", object_id);
-            return false;
-        }
-        if (decoded.parent_object_id == 0 || !committed_inodes_.contains(decoded.parent_object_id))
-        {
-            RecordIntegrityFailure(L"InodeParentMissing", object_id);
-            return false;
-        }
-        if (auto parent_it = committed_inodes_.find(decoded.parent_object_id);
-            parent_it == committed_inodes_.end() || !parent_it->second.is_directory)
-        {
-            RecordIntegrityFailure(L"InodeParentDirectory", object_id);
-            return false;
-        }
-
-        const auto extent_size = (std::max)(inode.logical_size, inode.allocation_size.value_or(0));
-        if (inode.node_type != NodeType::RegularFile || extent_size == 0)
-        {
-            if (decoded_extents_by_object.contains(object_id))
-            {
-                RecordIntegrityFailure(L"UnexpectedExtentForZeroOrDir", object_id);
-                return false;
-            }
-        }
-        else if (inode.data_physical_address == 0)
+        if (inode.node_type != NodeType::RegularFile || extent_size == 0) continue;
+        if (inode.data_physical_address == 0)
         {
             if (!committed_read_extents_.contains(object_id))
             {
                 RecordIntegrityFailure(L"MissingCommittedReadExtents", object_id);
                 return false;
             }
+            continue;
         }
-        else
+        const auto mapped = committed_object_map_.find(object_id);
+        if (mapped == committed_object_map_.end())
         {
-            auto extent_it = decoded_extents_by_object.find(object_id);
-            if (extent_it == decoded_extents_by_object.end())
-            {
-                RecordIntegrityFailure(L"MissingExtentRecord", object_id);
-                return false;
-            }
-            if (!relax_physical_read_projection)
-            {
-                if (auto expected_extents = committed_btree_extents_for_inode(inode);
-                    expected_extents.has_value())
-                {
-                    if (!ExtentsMatchDecodedBtreeExtents(
-                            expected_extents.value(),
-                            extent_it->second,
-                            extent_size,
-                            inode.data_physical_address,
-                            xid_upper_bound))
-                    {
-                        TraceExtentMismatchDetail(
-                            object_id,
-                            expected_extents.value(),
-                            extent_it->second,
-                            extent_size,
-                            inode.data_physical_address,
-                            xid_upper_bound);
-                        RecordIntegrityFailure(L"ExtentMismatch", object_id);
-                        return false;
-                    }
-                }
-            }
-
-            auto mapped = committed_object_map_.find(object_id);
-            if (mapped == committed_object_map_.end())
-            {
-                RecordIntegrityFailure(L"MissingObjectMap", object_id);
-                return false;
-            }
-        if (mapped->second.xid == 0 ||
-            mapped->second.xid > xid_upper_bound ||
-                (!relax_physical_read_projection &&
-                 (mapped->second.physical_address != inode.data_physical_address ||
-                  mapped->second.logical_size != inode.logical_size)))
-            {
-                RecordIntegrityFailure(L"ObjectMapMismatch", object_id);
-                return false;
-            }
-            if (context_.allow_raw_physical_write &&
-                !has_allocation_for_physical(mapped->second.physical_address, extent_size) &&
-                !has_recovered_read_extent_coverage(
-                    object_id,
-                    mapped->second.physical_address,
-                    extent_size))
-            {
-                if (IsReadTraceEnabled())
-                {
-                    std::wcerr << L"[MetadataStore] MissingAllocation detail"
-                               << L" object=" << object_id
-                               << L" physical=" << mapped->second.physical_address
-                               << L" logical=" << mapped->second.logical_size
-                               << L" allocations=" << committed_spaceman_allocations_.size()
-                               << L" freeExtents=" << committed_spaceman_free_extents_.size()
-                               << std::endl;
-                }
-                RecordIntegrityFailure(L"MissingAllocation", object_id);
-                return false;
-            }
-        }
-    }
-
-    if (decoded_directory_entries.size() != committed_directory_links_.size())
-    {
-        RecordIntegrityFailure(L"DirectoryEntryCount");
-        return false;
-    }
-    for (const auto& link : committed_directory_links_)
-    {
-        auto entry_key = BuildDirectoryEntryIndexKey(link.parent_object_id, link.entry_name);
-        auto decoded_it = decoded_directory_entries.find(entry_key);
-        if (decoded_it == decoded_directory_entries.end())
-        {
-            RecordIntegrityFailure(L"MissingDecodedDirectory", link.child_object_id);
+            RecordIntegrityFailure(L"MissingObjectMap", object_id);
             return false;
         }
-        const auto& decoded = decoded_it->second;
-        if (decoded.child_object_id != link.child_object_id ||
-            decoded.xid == 0 ||
-            decoded.xid > xid_upper_bound)
+        if (mapped->second.xid == 0 || mapped->second.xid > xid_upper_bound ||
+            (!relax_physical_read_projection &&
+             (mapped->second.physical_address != inode.data_physical_address ||
+              mapped->second.logical_size != inode.logical_size)))
         {
-            RecordIntegrityFailure(L"DirectoryMismatch", link.child_object_id);
+            RecordIntegrityFailure(L"ObjectMapMismatch", object_id);
             return false;
         }
-
-        auto parent_it = committed_inodes_.find(link.parent_object_id);
-        auto child_it = committed_inodes_.find(link.child_object_id);
-        if (parent_it == committed_inodes_.end() ||
-            child_it == committed_inodes_.end() ||
-            !parent_it->second.is_directory ||
-            (child_it->second.is_directory &&
-             (child_it->second.parent_object_id != link.parent_object_id ||
-              child_it->second.name != link.entry_name)))
+        if (context_.allow_raw_physical_write &&
+            !has_allocation_for_physical(mapped->second.physical_address, extent_size) &&
+            !has_recovered_read_extent_coverage(object_id, mapped->second.physical_address, extent_size))
         {
-            RecordIntegrityFailure(L"DirectoryLinkMismatch", link.child_object_id);
+            RecordIntegrityFailure(L"MissingAllocation", object_id);
             return false;
         }
     }
@@ -19763,20 +8886,21 @@ bool MetadataStore::FreshFileCohortHistoryMatches(const FreshFileCohort& cohort,
             written_end = (std::max)(written_end, range.offset + range.bytes);
         }
     }
-    bool created = false, content_seen = false, write_seen = false;
+    bool created = false, content_seen = false, write_seen = false, trimmed = false;
     std::uint64_t size = 0;
     std::size_t attribute_index = 0;
     constexpr auto time_fields = InodeMetadataPatch::CreateTime | InodeMetadataPatch::ModificationTime |
         InodeMetadataPatch::ChangeTime | InodeMetadataPatch::AccessTime;
-    for (const auto& request : pending_mutations_)
+    // Other files' pending work may share the batch. It must never name this
+    // inode or move anything onto this path.
+    for (const auto index : pending_mutations_.WithObject(object))
+        if (pending_mutations_.KeysOf(index).path != key) return false;
+    const auto first = FirstPendingIndexForCurrentName(key);
+    for (const auto index : pending_mutations_.WithPath(key))
     {
-        if (CanonicalPathKeyFromPath(request.path) != key)
-        {
-            if (!for_payload || request.object_id == object ||
-                (!request.secondary_path.empty() && CanonicalPathKeyFromPath(request.secondary_path) == key))
-                return false;
-            continue;
-        }
+        if (index < first) continue;
+        const auto& request = pending_mutations_[index];
+        if (pending_mutations_.KeysOf(index).path != key) return false;
         if ((request.object_id && request.object_id != object) ||
             (request.generation && request.generation != generation) ||
             request.replace_if_exists || request.expected_unlink_outcome || request.timestamp_utc)
@@ -19807,13 +8931,14 @@ bool MetadataStore::FreshFileCohortHistoryMatches(const FreshFileCohort& cohort,
         if (!request.secondary_path.empty()) return false;
         if (request.operation == MutationOperation::Write)
         {
-            if (!request.length || request.offset > limit || request.length > limit - request.offset ||
+            if (trimmed || !request.length || request.offset > limit || request.length > limit - request.offset ||
                 !request.inline_payload.empty()) return false;
-            if (written == pending_written_ranges_.end() ||
+            // Only a trim that came later can have taken away what lies past the end.
+            const auto end = (std::min)(request.offset + request.length, inode->logical_size);
+            if (request.offset < end && (written == pending_written_ranges_.end() ||
                 !std::any_of(written->second.begin(), written->second.end(), [&](const auto& range) {
-                    return range.offset <= request.offset &&
-                        range.offset + range.bytes >= request.offset + request.length;
-                })) return false;
+                    return range.offset <= request.offset && range.offset + range.bytes >= end;
+                }))) return false;
             size = (std::max)(size, request.offset + request.length);
             content_seen = true;
             write_seen = true;
@@ -19823,8 +8948,13 @@ bool MetadataStore::FreshFileCohortHistoryMatches(const FreshFileCohort& cohort,
         if (request.operation == MutationOperation::SetFileSize ||
             request.operation == MutationOperation::SetAllocationSize)
         {
-            // Allocation release is admissible only when it cannot discard file bytes.
-            if (request.length < size || request.length > limit || !request.inline_payload.empty()) return false;
+            // Allocation release is admissible only when it cannot discard file bytes, a trim only as
+            // the last word about this file's bytes.
+            const bool trims = request.operation == MutationOperation::SetFileSize && request.length < size &&
+                request.length == inode->logical_size;
+            if ((request.length < size && !trims) || request.length > limit || !request.inline_payload.empty() ||
+                (trimmed && request.length > size)) return false;
+            trimmed = trimmed || trims;
             if (request.operation == MutationOperation::SetFileSize) size = request.length;
             content_seen = true;
             continue;
@@ -19835,32 +8965,93 @@ bool MetadataStore::FreshFileCohortHistoryMatches(const FreshFileCohort& cohort,
             !patch.mask || (!for_payload && (patch.mask & ~time_fields) != 0)) return false;
     }
     return created && attribute_index == cohort.initial_attributes.size() &&
-        write_seen == (written_end != 0) && inode->logical_size == (std::max)(size, written_end);
+        (write_seen == (written_end != 0) || (trimmed && write_seen)) && inode->logical_size == (std::max)(size, written_end);
 }
 
-bool MetadataStore::ReadPendingFreshFileCohortRange(const FreshFileCohort& cohort,
+bool MetadataStore::PendingFreshFileIsFullyWritten(const FreshFileCohort& cohort) const
+{
+    if (!FreshFileCohortHistoryMatches(cohort, true)) return false;
+    const auto inode = LookupWorkingInodeByPath(cohort.path);
+    if (!inode) return false;
+    if (inode->logical_size == 0) return true;
+    const auto written = pending_written_ranges_.find(cohort.identity.object_id);
+    if (written == pending_written_ranges_.end()) return false;
+    auto ranges = written->second;
+    std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
+    std::uint64_t covered = 0;
+    for (const auto& range : ranges)
+    {
+        if (range.offset > covered) return false;
+        covered = (std::max)(covered, range.offset + range.bytes);
+    }
+    return covered >= inode->logical_size;
+}
+
+std::size_t MetadataStore::FirstPendingIndexForCurrentName(const std::wstring& key) const
+{
+    const auto& named = pending_mutations_.WithPath(key);
+    for (auto it = named.rbegin(); it != named.rend(); ++it)
+    {
+        const auto operation = pending_mutations_[*it].operation;
+        if ((operation == MutationOperation::Rename || operation == MutationOperation::Delete) &&
+            pending_mutations_.KeysOf(*it).path == key && pending_mutations_.KeysOf(*it).secondary != key) return *it + 1;
+    }
+    return 0;
+}
+
+std::uint64_t MetadataStore::PendingMutationOwner(std::size_t index) const
+{
+    if (const auto id = pending_mutations_[index].object_id) return id;
+    const auto& key = pending_mutations_.KeysOf(index).path;
+    if (index < FirstPendingIndexForCurrentName(key)) return 0;
+    const auto* inode = LookupWorkingInodeByCanonicalPathKeyView(key);
+    return inode ? inode->object_id : 0;
+}
+
+bool MetadataStore::ReadPendingFileRange(const PayloadIdentity& identity, bool only_new_files,
     std::uint64_t offset, std::span<std::byte> destination,
     const std::function<bool(std::uint64_t, std::span<std::byte>)>& read_written_range) const
 {
-    if (!FreshFileCohortHistoryMatches(cohort, true) || !read_written_range) return false;
-    const auto inode = LookupWorkingInodeByPath(cohort.path);
-    if (!inode || offset > inode->logical_size || destination.size() > inode->logical_size - offset)
-        return false;
+    const auto object = identity.object_id;
+    const auto working = working_inodes_.find(object);
+    if (object == 0 || !read_written_range || !AuthoritativeAppleCheckpointView() || IsRecoveryRequired() ||
+        working == working_inodes_.end() || HasUnsupportedContentTransform(object)) return false;
+    const auto& inode = working->second;
+    if (inode.node_type != NodeType::RegularFile || inode.is_directory || inode.xid != identity.generation ||
+        offset > inode.logical_size || destination.size() > inode.logical_size - offset) return false;
+    const auto committed = committed_inodes_.find(object);
+    if (committed != committed_inodes_.end() && only_new_files) return false;
 
-    // The exact absent-inode Create and nonshrinking history prove only the
-    // unwritten bytes. The compacted mutation list is not written coverage.
-    // Every intersecting tracked range still needs fully covered current payload.
-    std::fill(destination.begin(), destination.end(), std::byte{0});
     const auto end = offset + destination.size();
-    const auto written = pending_written_ranges_.find(cohort.identity.object_id);
-    if (written == pending_written_ranges_.end()) return true;
-    for (const auto& range : written->second)
+    std::vector<PreparedPayloadRange> written;
+    if (const auto found = pending_written_ranges_.find(object); found != pending_written_ranges_.end())
+        for (const auto& range : found->second)
+            if (range.offset < end && range.offset + range.bytes > offset) written.push_back(range);
+    std::sort(written.begin(), written.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
+    auto covered = offset;
+    for (const auto& range : written)
+        if (range.offset <= covered) covered = (std::max)(covered, range.offset + range.bytes);
+    if (covered < end)
+    {
+        // A new file has nothing below what was written; an older one keeps its saved bytes up to
+        // the shortest length it had since.
+        std::fill(destination.begin(), destination.end(), std::byte{0});
+        const auto kept = committed == committed_inodes_.end() ? 0 : NativeSparseRetainedSize(object);
+        if (offset < kept)
+        {
+            const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(kept - offset, destination.size()));
+            const auto plan = SnapshotCommittedFileReadPlan(CanonicalPathKeyFromPath(inode.full_path), object);
+            std::size_t read = 0;
+            if (!plan || !ReadCommittedFileRangeFromPlan(*plan, inode.full_path, offset, count, destination.data(), count, read) ||
+                read != count) return false;
+        }
+    }
+    for (const auto& range : written)
     {
         const auto begin = (std::max)(offset, range.offset);
-        const auto written_end = (std::min)(end, range.offset + range.bytes);
-        if (begin < written_end && !read_written_range(begin,
-                destination.subspan(static_cast<std::size_t>(begin - offset),
-                    static_cast<std::size_t>(written_end - begin)))) return false;
+        const auto finish = (std::min)(end, range.offset + range.bytes);
+        if (!read_written_range(begin, destination.subspan(static_cast<std::size_t>(begin - offset),
+                static_cast<std::size_t>(finish - begin)))) return false;
     }
     return true;
 }
@@ -19876,132 +9067,6 @@ bool MetadataStore::PendingMutationsAreDeletesOnly() const noexcept
                    return mutation.operation == MutationOperation::Delete ||
                           mutation.operation == MutationOperation::SetInodeMetadata;
                });
-}
-
-bool MetadataStore::PendingMutationsCanSkipPreflightInodeGraphValidation() const noexcept
-{
-    if (pending_mutations_.empty())
-    {
-        return false;
-    }
-
-    if (PendingMutationsAreContentWritesOnly())
-    {
-        return true;
-    }
-
-    if (!pending_close_delay_mixed_valid_)
-    {
-        return false;
-    }
-
-    for (const auto& mutation : pending_mutations_)
-    {
-        switch (mutation.operation)
-        {
-        case MutationOperation::CreateFile:
-        case MutationOperation::Write:
-        case MutationOperation::SetFileSize:
-        case MutationOperation::SetBasicInfo:
-            break;
-        case MutationOperation::CreateDirectory:
-        case MutationOperation::Rename:
-        case MutationOperation::Delete:
-        case MutationOperation::SetInodeMetadata:
-        case MutationOperation::SetAllocationSize:
-            return false;
-        }
-    }
-
-    if (pending_close_delay_metadata_only_count_ == pending_mutations_.size())
-    {
-        return true;
-    }
-
-    return pending_close_delay_payload_write_count_ > 0 &&
-           !pending_close_delay_created_file_object_ids_.empty();
-}
-
-bool MetadataStore::PendingMutationsCanSkipPreflightProjectedBtreeValidation() const noexcept
-{
-    if (pending_mutations_.empty() ||
-        pending_spaceman_deallocations_.size() != 0 ||
-        pending_spaceman_untracked_free_extent_delta_ ||
-        pending_spaceman_released_existing_allocation_)
-    {
-        return false;
-    }
-
-    if (!pending_close_delay_mixed_valid_ ||
-        pending_close_delay_payload_write_count_ == 0 ||
-        pending_close_delay_created_file_object_ids_.empty())
-    {
-        return false;
-    }
-
-    for (const auto& mutation : pending_mutations_)
-    {
-        switch (mutation.operation)
-        {
-        case MutationOperation::CreateFile:
-        case MutationOperation::Write:
-        case MutationOperation::SetFileSize:
-        case MutationOperation::SetBasicInfo:
-            break;
-        case MutationOperation::CreateDirectory:
-        case MutationOperation::Rename:
-        case MutationOperation::Delete:
-        case MutationOperation::SetInodeMetadata:
-        case MutationOperation::SetAllocationSize:
-            return false;
-        }
-    }
-
-    return PendingBtreeRecordSummaryMatchesFreshIngest();
-}
-
-bool MetadataStore::PendingBtreeRecordSummaryMatchesFreshIngest() const noexcept
-{
-    if (pending_btree_records_.empty() ||
-        pending_btree_tombstone_record_count_ != 0 ||
-        pending_btree_directory_inode_record_count_ != 0 ||
-        pending_btree_untracked_record_count_ != 0)
-    {
-        return false;
-    }
-
-    std::size_t tracked_records = 0;
-    for (const auto& [object_id, record_count] : pending_btree_inode_record_count_by_object_)
-    {
-        if (record_count == 0 ||
-            !pending_close_delay_created_file_object_ids_.contains(object_id))
-        {
-            return false;
-        }
-        tracked_records += record_count;
-    }
-
-    for (const auto& [object_id, record_count] : pending_btree_file_extent_record_count_by_object_)
-    {
-        if (record_count == 0 ||
-            !pending_close_delay_created_file_object_ids_.contains(object_id))
-        {
-            return false;
-        }
-        tracked_records += record_count;
-    }
-
-    for (const auto& [object_id, record_count] : pending_btree_directory_record_count_by_child_object_)
-    {
-        if (record_count == 0 ||
-            !pending_close_delay_created_file_object_ids_.contains(object_id))
-        {
-            return false;
-        }
-        tracked_records += record_count;
-    }
-
-    return tracked_records == pending_btree_records_.size();
 }
 
 bool MetadataStore::PendingMutationsCanContinueDeferredClose() const
@@ -20057,16 +9122,6 @@ std::size_t MetadataStore::PendingDeallocationCount() const noexcept
     return pending_spaceman_deallocations_.size();
 }
 
-std::size_t MetadataStore::PendingBtreeRecordCount() const noexcept
-{
-    return pending_btree_records_.size();
-}
-
-std::uint64_t MetadataStore::PendingWriteCoalesceScanCount() const noexcept
-{
-    return pending_write_coalesce_scan_count_.load(std::memory_order_relaxed);
-}
-
 std::uint64_t MetadataStore::PendingBasicInfoCoalescePathFallbackCount() const noexcept
 {
     return pending_basic_info_coalesce_path_fallback_count_.load(std::memory_order_relaxed);
@@ -20075,16 +9130,6 @@ std::uint64_t MetadataStore::PendingBasicInfoCoalescePathFallbackCount() const n
 std::uint64_t MetadataStore::PendingSetFileSizeCoalescePathFallbackCount() const noexcept
 {
     return pending_set_file_size_coalesce_path_fallback_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::DirectoryRenameDescendantPathLookupCount() const noexcept
-{
-    return directory_rename_descendant_path_lookup_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::DirectoryRenameDescendantDirectoryLinkUpdateCount() const noexcept
-{
-    return directory_rename_descendant_directory_link_update_count_.load(std::memory_order_relaxed);
 }
 
 std::uint64_t MetadataStore::PendingPayloadRenamePathScanCount() const noexcept
@@ -20107,11 +9152,6 @@ std::uint64_t MetadataStore::PendingObjectMapUpdateScanCount() const noexcept
     return pending_object_map_update_scan_count_.load(std::memory_order_relaxed);
 }
 
-std::uint64_t MetadataStore::PendingBtreeFileMetadataScanCount() const noexcept
-{
-    return pending_btree_file_metadata_scan_count_.load(std::memory_order_relaxed);
-}
-
 std::uint64_t MetadataStore::PendingCloseDelaySummaryRebuildCount() const noexcept
 {
     return pending_close_delay_summary_rebuild_count_.load(std::memory_order_relaxed);
@@ -20120,36 +9160,6 @@ std::uint64_t MetadataStore::PendingCloseDelaySummaryRebuildCount() const noexce
 std::uint64_t MetadataStore::WorkingFreeExtentSanitizeCount() const noexcept
 {
     return working_free_extent_sanitize_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::WorkingFreeExtentSanitizeSkipCount() const noexcept
-{
-    return working_free_extent_sanitize_skip_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::FreeExtentSanitizeCount() const noexcept
-{
-    return free_extent_sanitize_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::FreeExtentSanitizeSkipCount() const noexcept
-{
-    return free_extent_sanitize_skip_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::CommitRestoreDedupeLinearScanCount() const noexcept
-{
-    return commit_restore_dedupe_linear_scan_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::CommitBtreeFullSnapshotCount() const noexcept
-{
-    return commit_btree_full_snapshot_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::CommittedSpacemanFullSnapshotCount() const noexcept
-{
-    return committed_spaceman_full_snapshot_count_.load(std::memory_order_relaxed);
 }
 
 std::size_t MetadataStore::PendingPayloadObjectSummaryCount() const noexcept
@@ -20173,14 +9183,28 @@ std::uint64_t MetadataStore::PendingPayloadDirtyByteEstimate() const noexcept
     return pending_payload_dirty_bytes_;
 }
 
-std::uint64_t MetadataStore::PendingPayloadRangeLocalMergeCount() const noexcept
+std::vector<MetadataStore::UnwrittenEnd> MetadataStore::UnwrittenEnds(std::uint64_t at_least) const
 {
-    return pending_payload_range_local_merge_count_.load(std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::PendingPayloadRangeFullMergeCount() const noexcept
-{
-    return pending_payload_range_full_merge_count_.load(std::memory_order_relaxed);
+    std::vector<UnwrittenEnd> found;
+    auto candidates = pending_payload_object_ids_;
+    for (const auto& mutation : pending_mutations_)
+        if (mutation.operation == MutationOperation::SetFileSize) candidates.insert(mutation.object_id);
+    for (const auto id : candidates)
+    {
+        const auto working = working_inodes_.find(id);
+        if (working == working_inodes_.end() || working->second.node_type != NodeType::RegularFile ||
+            working->second.link_count != 1 || HasUnsupportedContentTransform(id) || IsCommittedNativeSparseFile(id) ||
+            working->second.allocation_size.value_or(0) != AlignExtentBytes(working->second.logical_size)) continue;
+        const auto prior = committed_inodes_.find(id);
+        const auto ranges = pending_written_ranges_.find(id);
+        const bool written = ranges != pending_written_ranges_.end() && !ranges->second.empty();
+        if (prior != committed_inodes_.end() && NativeSparseRetainedSize(id) < prior->second.logical_size) continue;
+        auto end = prior == committed_inodes_.end() ? 0 : prior->second.logical_size;
+        if (written) for (const auto& range : ranges->second) end = (std::max)(end, range.offset + range.bytes);
+        if (end < working->second.logical_size && working->second.logical_size - end >= at_least)
+            found.push_back({working->second.full_path, id, end, working->second.logical_size});
+    }
+    return found;
 }
 
 std::optional<std::uint64_t> MetadataStore::LastCommittedXid() const noexcept
@@ -20201,21 +9225,6 @@ std::size_t MetadataStore::CommittedAllocationCount() const noexcept
 std::size_t MetadataStore::CommittedFreeExtentCount() const noexcept
 {
     return committed_spaceman_free_extents_.size();
-}
-
-std::size_t MetadataStore::CommittedBtreeRecordCount() const noexcept
-{
-    return committed_btree_records_.size();
-}
-
-std::optional<MetadataStore::ObjectMapUpdate> MetadataStore::LookupCommittedObject(std::uint64_t object_id) const
-{
-    if (auto it = committed_object_map_.find(object_id); it != committed_object_map_.end())
-    {
-        return it->second;
-    }
-
-    return std::nullopt;
 }
 
 std::size_t MetadataStore::CommittedInodeCount() const noexcept
@@ -20255,232 +9264,32 @@ std::optional<MetadataStore::InodeRecord> MetadataStore::DebugLookupWorkingInode
     return LookupWorkingInodeByPath(path);
 }
 
-CheckpointDelta MetadataStore::DebugBuildPendingCheckpointDelta() const
+MetadataStore::PendingState MetadataStore::CapturePendingState() const
 {
-    CheckpointDelta delta;
-    delta.volume_identity =
-        NarrowForCheckpointIdentity(context_.device_path) + ":" +
-        NarrowForCheckpointIdentity(context_.volume_name);
-    delta.base_xid = checkpoint_xid_;
-    delta.target_xid = checkpoint_xid_ == std::numeric_limits<std::uint64_t>::max()
-        ? checkpoint_xid_
-        : checkpoint_xid_ + 1;
-
-    delta.object_map_updates.reserve(pending_object_map_updates_.size());
-    for (const auto& update : pending_object_map_updates_)
+    PendingState state{checkpoint_xid_, pending_object_map_updates_, pending_spaceman_allocations_,
+        pending_spaceman_deallocations_, {}, {}};
+    std::unordered_set<std::uint64_t> every;
+    const auto* touched = working_inodes_.Touched();
+    if (!touched)
     {
-        delta.object_map_updates.push_back(CheckpointDeltaObjectMapUpdate
-        {
-            update.object_id,
-            update.physical_address,
-            update.logical_size,
-            delta.target_xid,
-            !HasPhysicalObjectMapping(update),
-        });
+        for (const auto& [id, _] : working_inodes_) every.insert(id);
+        for (const auto& [id, _] : committed_inodes_) every.insert(id);
+        touched = &every;
     }
-
-    delta.spaceman_allocations.reserve(pending_spaceman_allocations_.size());
-    for (const auto& allocation : pending_spaceman_allocations_)
+    // An undone change leaves its object marked but equal to the last save.
+    auto before = LinksOf(*touched, committed_inodes_, committed_directory_links_, committed_directory_link_index_);
+    auto after = LinksOf(*touched, working_inodes_, working_directory_links_, working_directory_link_index_);
+    for (const auto id : *touched)
     {
-        delta.spaceman_allocations.push_back(allocation);
+        const auto old_inode = committed_inodes_.find(id);
+        const auto inode = working_inodes_.find(id);
+        const bool existed = old_inode != committed_inodes_.end(), exists = inode != working_inodes_.end();
+        auto& links = after[id];
+        if (existed == exists && (!exists || old_inode->second == inode->second) && before[id] == links) continue;
+        state.inodes.emplace(id, exists ? std::optional(inode->second) : std::nullopt);
+        state.links.emplace(id, std::move(links));
     }
-
-    delta.spaceman_deallocations.reserve(pending_spaceman_deallocations_.size());
-    for (const auto& deallocation : pending_spaceman_deallocations_)
-    {
-        delta.spaceman_deallocations.push_back(deallocation);
-    }
-
-    std::vector<std::uint64_t> touched_inode_ids;
-    touched_inode_ids.reserve(pending_object_map_updates_.size() + pending_btree_records_.size());
-    for (const auto& update : pending_object_map_updates_)
-    {
-        if (update.object_id != 0)
-        {
-            touched_inode_ids.push_back(update.object_id);
-        }
-    }
-    for (const auto& record : pending_btree_records_)
-    {
-        DecodedBtreeInode inode{};
-        if (DecodeBtreeInodeRecord(record, inode))
-        {
-            touched_inode_ids.push_back(inode.object_id);
-        }
-        DecodedBtreeDirectoryEntry link{};
-        if (DecodeBtreeDirectoryRecord(record, link))
-        {
-            touched_inode_ids.push_back(link.child_object_id);
-        }
-    }
-    std::sort(touched_inode_ids.begin(), touched_inode_ids.end());
-    touched_inode_ids.erase(std::unique(touched_inode_ids.begin(), touched_inode_ids.end()), touched_inode_ids.end());
-
-    delta.inode_updates.reserve(touched_inode_ids.size());
-    for (const auto object_id : touched_inode_ids)
-    {
-        const auto working_inode = working_inodes_.find(object_id);
-        if (working_inode == working_inodes_.end())
-        {
-            delta.inode_updates.push_back(CheckpointDeltaInodeUpdate
-            {
-                object_id,
-                0,
-                {},
-                {},
-                false,
-                0,
-                0,
-                delta.target_xid,
-                0,
-                true,
-            });
-            continue;
-        }
-
-        const auto& inode = working_inode->second;
-        delta.inode_updates.push_back(CheckpointDeltaInodeUpdate
-        {
-            inode.object_id,
-            inode.parent_object_id,
-            inode.name,
-            inode.full_path,
-            inode.is_directory,
-            inode.logical_size,
-            inode.data_physical_address,
-            delta.target_xid,
-            inode.timestamp_utc,
-            false,
-        });
-    }
-
-    for (const auto& record : pending_btree_records_)
-    {
-        DecodedBtreeDirectoryEntry decoded{};
-        if (!DecodeBtreeDirectoryRecord(record, decoded))
-        {
-            continue;
-        }
-
-        delta.directory_link_updates.push_back(CheckpointDeltaDirectoryLinkUpdate
-        {
-            decoded.parent_object_id,
-            decoded.entry_name,
-            decoded.child_object_id,
-            delta.target_xid,
-            record.tombstone,
-        });
-    }
-
-    delta.btree_records = pending_btree_records_;
-    return delta;
-}
-
-void MetadataStore::ObserveCheckpointDeltaShadow(const CheckpointDelta& delta)
-{
-    const auto encoded = CheckpointDeltaCodec::Encode(delta);
-    if (encoded.empty())
-    {
-        return;
-    }
-
-    const auto record_count =
-        static_cast<std::uint64_t>(delta.object_map_updates.size()) +
-        static_cast<std::uint64_t>(delta.spaceman_allocations.size()) +
-        static_cast<std::uint64_t>(delta.spaceman_deallocations.size()) +
-        static_cast<std::uint64_t>(delta.inode_updates.size()) +
-        static_cast<std::uint64_t>(delta.directory_link_updates.size()) +
-        static_cast<std::uint64_t>(delta.btree_records.size());
-
-    checkpoint_delta_shadow_count_.fetch_add(1, std::memory_order_relaxed);
-    checkpoint_delta_shadow_record_count_.store(record_count, std::memory_order_relaxed);
-    checkpoint_delta_shadow_bytes_.store(static_cast<std::uint64_t>(encoded.size()), std::memory_order_relaxed);
-    checkpoint_delta_shadow_full_bytes_.store(
-        EstimateFullCheckpointFamilyBytes(delta.target_xid),
-        std::memory_order_relaxed);
-}
-
-std::uint64_t MetadataStore::EstimateFullCheckpointFamilyBytes(std::uint64_t target_xid) const
-{
-    if (block_size_ == 0)
-    {
-        return 0;
-    }
-
-    const auto block_size = static_cast<std::size_t>(block_size_);
-    const auto aligned_bytes_for = [&](std::uint64_t raw_bytes) -> std::uint64_t
-    {
-        if (raw_bytes == 0)
-        {
-            return 0;
-        }
-        if (raw_bytes > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(block_size - 1)))
-        {
-            return 0;
-        }
-
-        return ((raw_bytes + static_cast<std::uint64_t>(block_size - 1)) / static_cast<std::uint64_t>(block_size)) *
-            static_cast<std::uint64_t>(block_size);
-    };
-    const auto bounded_add = [](std::uint64_t current, std::uint64_t value) -> std::uint64_t
-    {
-        if (value > (std::numeric_limits<std::uint64_t>::max() - current))
-        {
-            return std::numeric_limits<std::uint64_t>::max();
-        }
-        return current + value;
-    };
-
-    std::uint64_t total = 0;
-
-    std::uint64_t object_map_entries = 0;
-    for (const auto& [_, update] : committed_object_map_)
-    {
-        if (HasPhysicalObjectMapping(update))
-        {
-            ++object_map_entries;
-        }
-    }
-    total = bounded_add(total, aligned_bytes_for(
-        static_cast<std::uint64_t>(kCheckpointHeaderBytes) + (object_map_entries * 32ull)));
-
-    const auto spaceman_entries =
-        static_cast<std::uint64_t>(committed_spaceman_allocations_.size()) +
-        static_cast<std::uint64_t>(committed_spaceman_free_extents_.size());
-    total = bounded_add(total, aligned_bytes_for(
-        static_cast<std::uint64_t>(kCheckpointHeaderBytes) + (spaceman_entries * 16ull)));
-
-    std::uint64_t inode_bytes = static_cast<std::uint64_t>(kCheckpointHeaderBytes);
-    constexpr std::uint64_t kInodeRecordFixedBytes = 60;
-    for (const auto& [_, inode] : committed_inodes_)
-    {
-        std::uint64_t path_chars = 0;
-        const auto persist_full_path = ShouldPersistCommittedInodeFullPath(inode);
-        if (persist_full_path)
-        {
-            path_chars = static_cast<std::uint64_t>(inode.full_path.size());
-        }
-
-        const auto name_bytes = static_cast<std::uint64_t>(inode.name.size() * sizeof(wchar_t));
-        const auto path_bytes = path_chars * static_cast<std::uint64_t>(sizeof(wchar_t));
-        inode_bytes = bounded_add(inode_bytes, kInodeRecordFixedBytes);
-        inode_bytes = bounded_add(inode_bytes, name_bytes);
-        inode_bytes = bounded_add(inode_bytes, path_bytes);
-    }
-    total = bounded_add(total, aligned_bytes_for(inode_bytes));
-
-    std::uint64_t btree_bytes = static_cast<std::uint64_t>(kCheckpointHeaderBytes);
-    constexpr std::uint64_t kBtreeRecordHeaderBytes = 16;
-    for (const auto& record : committed_btree_records_)
-    {
-        btree_bytes = bounded_add(btree_bytes, kBtreeRecordHeaderBytes);
-        btree_bytes = bounded_add(btree_bytes, static_cast<std::uint64_t>(record.key.size()));
-        btree_bytes = bounded_add(btree_bytes, static_cast<std::uint64_t>(record.value.size()));
-    }
-    total = bounded_add(total, aligned_bytes_for(btree_bytes));
-
-    (void)target_xid;
-    return total;
+    return state;
 }
 
 std::optional<MetadataStore::PayloadIdentity> MetadataStore::LookupWorkingPayloadIdentityByPath(const std::wstring& path) const
@@ -20561,12 +9370,18 @@ std::optional<MetadataStore::InodeRecord> MetadataStore::LookupCommittedInodeByO
         : std::optional<InodeRecord>(inode->second);
 }
 
+std::optional<MetadataStore::InodeRecord> MetadataStore::LookupWorkingInodeByObjectId(std::uint64_t object_id) const
+{
+    const auto inode = working_inodes_.find(object_id);
+    return inode == working_inodes_.end() ? std::nullopt : std::optional<InodeRecord>(inode->second);
+}
+
 bool MetadataStore::HasUnsupportedContentTransform(std::uint64_t object_id) const
 {
     // Only the dedicated, fully validated operation grants this working
     // transaction an ordinary-write capability. Rollback removes the operation.
-    for (const auto& mutation : pending_mutations_)
-        if (mutation.operation == MutationOperation::RewriteCompressedContent && mutation.object_id == object_id)
+    for (const auto index : pending_mutations_.WithObject(object_id))
+        if (pending_mutations_[index].operation == MutationOperation::RewriteCompressedContent)
             return false;
     // Original evidence survives a same-transaction flag/xattr removal. Any
     // decmpfs value is evidence, regardless of payload validity or storage form.
@@ -20626,27 +9441,19 @@ std::optional<AppleXattrRecord> MetadataStore::LookupWorkingExtendedAttribute(
 {
     if (immutable_snapshot_view_) return LookupCommittedExtendedAttribute(object_id, name_utf8);
     if (!working_inodes_.contains(object_id)) return std::nullopt;
-    for (auto it = pending_mutations_.rbegin(); it != pending_mutations_.rend(); ++it)
+    const auto& changes = pending_mutations_.WithObject(object_id);
+    for (auto change = changes.rbegin(); change != changes.rend(); ++change)
     {
-        if(it->object_id==object_id && it->operation==MutationOperation::CloneFile) {
-            NativeCloneProof p;std::string error;
-            if(!DecodeNativeClone(it->inline_payload,p))return std::nullopt;
-            for(const auto& record:p.records)if((catalog::ReadU64LE(record.key,0).value()>>60)==kAppleFsRecordTypeXattr) {
-                AppleXattrRecord a;if(!ApfsExtendedRecordCodec::DecodeXattr(record,a,error))return std::nullopt;
-                if(a.name_utf8==name_utf8){a.object_id=object_id;return a;}
-            }
-            return std::nullopt;
-        }
-        if (it->object_id == object_id && it->operation == MutationOperation::RewriteCompressedContent)
+        const auto* it = &pending_mutations_[*change];
+        if (it->operation == MutationOperation::RewriteCompressedContent)
         {
             CompressionRewrite proof;
             if (DecodeCompressionRewrite(it->inline_payload, proof) &&
                 (name_utf8 == "com.apple.decmpfs" || (CompressionRewrite::UsesResourceFork(proof.type) && name_utf8 == "com.apple.ResourceFork")))
                 return std::nullopt;
         }
-        if (it->object_id != object_id ||
-            (it->operation != MutationOperation::SetExtendedAttribute &&
-             it->operation != MutationOperation::RemoveExtendedAttribute)) continue;
+        if (it->operation != MutationOperation::SetExtendedAttribute &&
+            it->operation != MutationOperation::RemoveExtendedAttribute) continue;
         std::string name;
         if (!WideToUtf8Strict(it->secondary_path, name) || name != name_utf8) continue;
         if (it->operation == MutationOperation::RemoveExtendedAttribute) return std::nullopt;
@@ -20669,15 +9476,9 @@ std::vector<AppleXattrRecord> MetadataStore::SnapshotWorkingExtendedAttributes(s
     std::set<std::string> names;
     if (const auto owner = committed_extended_attributes_.find(object_id); owner != committed_extended_attributes_.end())
         for (const auto& [name, attribute] : owner->second) names.insert(name);
-    for (const auto& mutation : pending_mutations_)
+    for (const auto index : pending_mutations_.WithObject(object_id))
     {
-        if(mutation.object_id==object_id && mutation.operation==MutationOperation::CloneFile) {
-            NativeCloneProof p;std::string error;
-            if(!DecodeNativeClone(mutation.inline_payload,p))return {};
-            for(const auto& record:p.records)if((catalog::ReadU64LE(record.key,0).value()>>60)==kAppleFsRecordTypeXattr){
-                AppleXattrRecord a;if(!ApfsExtendedRecordCodec::DecodeXattr(record,a,error))return {};names.insert(a.name_utf8);
-            }
-        }
+        const auto& mutation = pending_mutations_[index];
         if (mutation.object_id != object_id || mutation.operation != MutationOperation::SetExtendedAttribute) continue;
         std::string name;
         if (WideToUtf8Strict(mutation.secondary_path, name)) names.insert(std::move(name));
@@ -20692,7 +9493,6 @@ std::vector<AppleXattrRecord> MetadataStore::SnapshotWorkingExtendedAttributes(s
 
 struct MetadataStore::RawAttributeReadPlan
 {
-    std::shared_ptr<const NativeApfsSnapshotProjection> native_snapshot;
     std::uint64_t object_id = 0;
     std::uint64_t stream_id = 0;
     std::uint64_t logical_size = 0;
@@ -20723,7 +9523,6 @@ std::shared_ptr<const MetadataStore::RawAttributeReadPlan> MetadataStore::Snapsh
             kAppleXattrDataStream | kAppleXattrFileSystemOwned)) != 0) return {};
     const auto storage = attribute->flags & (kAppleXattrDataEmbedded | kAppleXattrDataStream);
     auto plan = std::make_shared<RawAttributeReadPlan>();
-    plan->native_snapshot = native_snapshot_projection_;
     plan->object_id = object_id;
     if (storage == kAppleXattrDataEmbedded)
     {
@@ -20759,9 +9558,6 @@ bool MetadataStore::ReadRawAttributeRange(const RawAttributeReadPlan& plan,
     std::uint64_t offset, std::span<std::byte> destination, std::size_t& out_bytes_read) const
 {
     out_bytes_read = 0;
-    if (immutable_snapshot_view_ &&
-        (!native_snapshot_projection_ || plan.native_snapshot != native_snapshot_projection_ ||
-            !device_->RevalidateStableReadOnlyImage())) return false;
     if (offset >= plan.logical_size || destination.empty()) return true;
     const auto count = static_cast<std::size_t>((std::min)(
         static_cast<std::uint64_t>(destination.size()), plan.logical_size - offset));
@@ -20772,7 +9568,6 @@ bool MetadataStore::ReadRawAttributeRange(const RawAttributeReadPlan& plan,
         return true;
     }
     CommittedFileReadPlan raw;
-    raw.native_snapshot = plan.native_snapshot;
     raw.object_id = plan.object_id;
     raw.logical_size = plan.logical_size;
     raw.extents_snapshot = plan.extents;
@@ -20797,10 +9592,6 @@ bool MetadataStore::ReadCommittedExtendedAttributeRange(
 bool MetadataStore::DecodeCommittedCompressionRange(const CommittedFileReadPlan& plan,
     std::uint64_t offset, std::size_t bytes_to_read, std::vector<std::byte>& output) const
 {
-    if (immutable_snapshot_view_ &&
-        (!native_snapshot_projection_ || plan.native_snapshot != native_snapshot_projection_ ||
-            !device_->RevalidateStableReadOnlyImage())) return false;
-    if (!immutable_snapshot_view_ && plan.native_snapshot) return false;
     if (recovery_required_ || !LookupCommittedExtendedAttribute(plan.object_id, "com.apple.decmpfs")) return false;
     const auto& snapshot = plan.compression_snapshot;
     if (!snapshot || snapshot->store != this || snapshot->object_id != plan.object_id ||
@@ -20829,8 +9620,7 @@ bool MetadataStore::DecodeCommittedCompressionRange(const CommittedFileReadPlan&
             };
         }
         std::vector<std::byte> decoded;
-        if (!ApfsCompression::DecodeRange(decmpfs, resource, offset, bytes_to_read, limits, decoded) ||
-            (immutable_snapshot_view_ && !device_->RevalidateStableReadOnlyImage())) return false;
+        if (!ApfsCompression::DecodeRange(decmpfs, resource, offset, bytes_to_read, limits, decoded)) return false;
         output = std::move(decoded);
         return true;
     }
@@ -20857,263 +9647,6 @@ bool MetadataStore::HasSupportedCompressionRewriteHeader(std::uint64_t object_id
     catch (const std::length_error&) { return false; }
 }
 
-MetadataStore::CloneAcceptance MetadataStore::AcceptNativeClone(TransactionManager& journal,
-    const std::wstring& source, const std::wstring& target, CloneReceipt& receipt)
-{
-    receipt={};
-    if (immutable_snapshot_view_) return CloneAcceptance::Refused;
-    MutationRequest request;std::vector<std::uint64_t> pins;
-    if(journal.CurrentState()!=TransactionManager::State::Idle || !journal.RecoveryStateValid() ||
-        !journal.LoadRequiredCheckpointXidsSinceCleanup(pins) || journal.HasUnappliedAcceptedWork() ||
-        !PrepareNativeClone(source,target,request) ||
-        PreflightNativeCapacityMutation(request,pins)!=MutationStatus::Applied) return CloneAcceptance::Refused;
-    TransactionManager::MutationIntent intent;intent.kind=TransactionManager::MutationKind::CloneFile;
-    intent.path=request.path;intent.secondary_path=request.secondary_path;intent.object_id=request.object_id;
-    intent.generation=request.generation;intent.length=request.length;intent.payload_length=request.length;
-    intent.inline_payload=request.inline_payload;
-    BCRYPT_ALG_HANDLE algorithm=nullptr;
-    if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return CloneAcceptance::Refused;
-    const auto hashed=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(intent.inline_payload.data()),
-        static_cast<ULONG>(intent.inline_payload.size()),intent.payload_checksum.data(),32);
-    BCryptCloseAlgorithmProvider(algorithm,0);
-    if(hashed<0)return CloneAcceptance::Refused;
-    bool completed=false;
-    ScopeExit recovery_guard{[&](){if(!completed)MarkRecoveryRequired(L"NativeCloneAcceptanceRequiresRecovery");}};
-    if(!journal.Begin())return CloneAcceptance::RecoveryRequired;
-    const auto transaction=journal.CurrentTransactionId();
-    if(!journal.RetainAcceptedSequenceProof(transaction) || !journal.RecordMutation(intent) ||
-        !journal.Accept(checkpoint_xid_))return CloneAcceptance::RecoveryRequired;
-    receipt={transaction,journal.Watermarks().accepted_sequence,checkpoint_xid_,request.object_id};
-    // No target has entered the working namespace until this durable boundary.
-    if(StageMutation(request)!=MutationStatus::Applied)return CloneAcceptance::RecoveryRequired;
-    completed=true;
-    return CloneAcceptance::Accepted;
-}
-
-bool MetadataStore::PrepareNativeClone(const std::wstring& source, const std::wstring& target, MutationRequest& out) const
-{ return PrepareNativeCloneCore(source,target,out,false); }
-bool MetadataStore::PrepareNativeCloneCore(const std::wstring& path, const std::wstring& target, MutationRequest& out, bool publishing) const
-{
-    if (immutable_snapshot_view_) { out = {}; return false; }
-    try {
-    if(!CanUseAppleTransactionWriter() || recovery_required_ || (!publishing && !pending_mutations_.empty()))return false;
-    const auto* inode=LookupCommittedInodeByPathView(path);
-    const auto normalized=NormalizePath(target);
-    const auto* parent=LookupCommittedInodeByPathView(ParentPath(normalized));
-    if(!inode || inode->node_type!=NodeType::RegularFile || inode->link_count!=1 || inode->private_id!=inode->object_id ||
-        (inode->internal_flags & ~0x400ULL) || inode->bsd_flags || inode->default_protection_class || inode->reserved_pad ||
-        !inode->logical_size || inode->logical_size%block_size_ || inode->allocation_size.value_or(0)!=inode->logical_size ||
-        !parent || !parent->is_directory || IsRootPath(normalized) || !ApfsNameCodec::EncodeWindowsName(LeafName(normalized)).ok() ||
-        LookupCommittedInodeByPathView(target) || (!publishing && LookupWorkingInodeByPath(target)))return false;
-    for(const auto& [id,other]:committed_inodes_)if(id!=inode->object_id && other.private_id==inode->private_id)return false;
-    const auto& checkpoint = *authoritative_apple_checkpoint_view_;
-    const auto volume = std::find_if(checkpoint.volumes.begin(), checkpoint.volumes.end(), [&](const auto& entry) {
-        return entry.superblock.object_id == context_.volume_object_id;
-    });
-    if (volume == checkpoint.volumes.end() || !volume->extentref_tree) return false;
-    MetadataStoreDeviceSource device_source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint.container.superblock : nullptr);
-    const auto read_budget = std::make_shared<catalog::ApfsReadBudget>(16384, 64ULL << 20, 65536, 64ULL << 20);
-    catalog::BudgetedRandomAccessSource source(device_source, read_budget);
-    const auto read_tree = [&](const catalog::AppleObjectLocation& root, std::uint64_t omap,
-                               std::vector<catalog::BtreeRecord>& records) {
-        catalog::BtreeReadPolicy policy;
-        policy.enforce_object_identity = true; policy.root_object_id = root.object_id;
-        policy.storage_type = root.type; policy.subtype = root.subtype;
-        const auto physical = (root.type & catalog::kObjectStorageTypeMask) == catalog::kObjectPhysical;
-        std::string error;
-        return catalog::ReadBtreeLeafRecords(source, block_size_, root.physical_block, physical,
-            physical ? 0 : omap, checkpoint.container.superblock.xid, policy, records, error);
-    };
-    std::vector<catalog::BtreeRecord> records, references;
-    if (!read_tree(volume->root_tree, volume->superblock.omap_oid, records) ||
-        !read_tree(*volume->extentref_tree, 0, references)) return false;
-    if (volume->file_extent_tree)
-    {
-        std::vector<catalog::BtreeRecord> separate;
-        if (!read_tree(*volume->file_extent_tree, 0, separate) || !separate.empty()) return false;
-    }
-    std::vector<ApplePhysicalExtentRecord> physical;
-    std::string error;
-    if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && volume->object_map.snapshot_tree_oid &&
-        !LoadSnapshotRuntimeLiveReferences(source,checkpoint,context_.volume_object_id,references,error))return false;
-    if (!ValidateApplePayloadExtentGraph(records, references, block_size_,
-            checkpoint.container.superblock.block_count, physical, error)) return false;
-
-    NativeCloneProof p;p.checkpoint=checkpoint_xid_;p.volume=context_.volume_object_id;p.source=inode->object_id;
-    p.generation=inode->xid?inode->xid:inode->object_id;
-    p.container_uuid=checkpoint.container.superblock.uuid_hex;p.volume_uuid=volume->superblock.uuid_hex;
-    p.target=publishing ? pending_mutations_.front().object_id : next_generated_object_id_;
-    if(p.target<volume->superblock.next_object_id || working_inodes_.contains(p.target) && !publishing)return false;
-    unsigned inodes=0,streams=0;std::uint64_t covered=0;
-    std::vector<AppleFileExtentRecord> extents;
-    for(const auto& record:records) {
-        const auto key=catalog::ReadU64LE(record.key,0).value_or(0);const auto id=key&0x0fffffffffffffffULL;const auto type=key>>60;
-        if(id!=p.source)continue;
-        if(type==kAppleFsRecordTypeInode) {
-            AppleInodeRecord raw;if(!DecodeAppleInodeRecord(record,raw) || ++inodes!=1)return false;
-            for(const auto& field:raw.extended_fields)if(field.type!=kAppleInodeNameField && field.type!=kAppleInodeDataStreamField)return false;
-            const auto* stream=FindAppleExtendedField(raw.extended_fields,kAppleInodeDataStreamField);
-            if(!stream || stream->data.size()!=40 || catalog::ReadU64LE(stream->data,16).value_or(1)!=0)return false;
-        } else if(type==kAppleFsRecordTypeXattr) {
-            AppleXattrRecord a;if(!ApfsExtendedRecordCodec::DecodeXattr(record,a,error) || a.flags!=kAppleXattrDataEmbedded ||
-                a.data.size()>kMaximumAppleEmbeddedXattrBytes ||
-                (!IsOrdinaryAppleXattrName(a.name_utf8) && a.name_utf8!="com.apple.ResourceFork"))return false;
-        } else if(type==kAppleFsRecordTypeFileExtent) {
-            AppleFileExtentRecord e;if(!DecodeAppleFileExtentRecord(record,e,block_size_) || !e.physical_block || e.crypto_id)return false;extents.push_back(e);
-        } else if(type==kAppleFsRecordTypeDstreamId) {
-            AppleDataStreamIdRecord d;if(!DecodeAppleDataStreamIdRecord(record,d,error) || d.reference_count!=1 || ++streams!=1)return false;
-        } else return false;
-        p.records.push_back(record);
-    }
-    std::sort(extents.begin(),extents.end(),[](const auto& a,const auto& b){return a.logical_address<b.logical_address;});
-    for(const auto& e:extents){if(e.logical_address!=covered || e.length_bytes>inode->logical_size-covered)return false;covered+=e.length_bytes;}
-    if(inodes!=1 || streams!=1 || covered!=inode->logical_size)return false;
-    if(!SortAppleBtreeRecords(p.records,AppleBtreeKeyOrder::FileSystemCaseSensitive,error))return false;
-    MutationRequest result;result.operation=MutationOperation::CloneFile;result.path=target;result.secondary_path=path;
-    result.object_id=p.target;result.generation=p.checkpoint+1;result.inline_payload=EncodeNativeClone(p);result.length=result.inline_payload.size();
-    NativeCloneProof checked;if(!DecodeNativeClone(result.inline_payload,checked))return false;
-    out=std::move(result);return true;
-    } catch(const std::bad_alloc&){return false;} catch(const std::length_error&){return false;}
-}
-MetadataStore::CloneReplay MetadataStore::ReplayNativeClone(const WriteAheadLog::Record& record,
-    std::uint64_t accepted_preimage_checkpoint)
-{
-    MutationRequest request;NativeCloneProof proof;
-    if(!CanUseAppleTransactionWriter() || recovery_required_ || !pending_mutations_.empty() || !NativeCloneFromWal(record,request) ||
-        !DecodeNativeClone(request.inline_payload,proof) || proof.checkpoint!=accepted_preimage_checkpoint ||
-        proof.volume!=context_.volume_object_id)return CloneReplay::Refused;
-    if(checkpoint_xid_==proof.checkpoint)
-        return StageMutation(request)==MutationStatus::Applied ? CloneReplay::Staged : CloneReplay::Refused;
-    return VerifyPublishedNativeClone(request) ? CloneReplay::AlreadyPublished : CloneReplay::Refused;
-}
-
-bool MetadataStore::VerifyPublishedNativeClone(const MutationRequest& request) const
-{
-    try {
-    NativeCloneProof proof;std::string error;AppleVolumeReplayBoundary boundary;
-    if(!DecodeNativeClone(request.inline_payload,proof) || proof.volume!=context_.volume_object_id ||
-        !ValidateRequiredRecoveryCheckpoints({proof.checkpoint},error) ||
-        !FindAcceptedReplayBoundary(proof.checkpoint,boundary,error) || !boundary.first_changed_checkpoint_xid)return false;
-    MetadataStoreDeviceSource device_source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &authoritative_apple_checkpoint_view_->container.superblock : nullptr);
-    const auto budget=std::make_shared<catalog::ApfsReadBudget>(32768,128ULL<<20,131072,128ULL<<20);
-    catalog::BudgetedRandomAccessSource source(device_source,budget);
-    const auto before=catalog::LoadAppleCheckpointView(source,0,source.SizeBytes(),error,proof.checkpoint);
-    const auto after=catalog::LoadAppleCheckpointView(source,0,source.SizeBytes(),error,*boundary.first_changed_checkpoint_xid);
-    if(!before || !after)return false;
-    auto read=[&](const auto& checkpoint,std::vector<catalog::BtreeRecord>& fs,std::vector<catalog::BtreeRecord>& refs) {
-        const auto v=std::find_if(checkpoint.volumes.begin(),checkpoint.volumes.end(),[&](const auto& v){return v.superblock.object_id==proof.volume;});
-        if(v==checkpoint.volumes.end() || !v->extentref_tree ||
-            v->superblock.uuid_hex!=proof.volume_uuid || checkpoint.container.superblock.uuid_hex!=proof.container_uuid)return false;
-        auto tree=[&](const auto& root,std::uint64_t omap,auto& records){catalog::BtreeReadPolicy p;p.enforce_object_identity=true;p.root_object_id=root.object_id;p.storage_type=root.type;p.subtype=root.subtype;
-            const bool physical=(root.type&catalog::kObjectStorageTypeMask)==catalog::kObjectPhysical;
-            return catalog::ReadBtreeLeafRecords(source,block_size_,root.physical_block,physical,physical?0:omap,checkpoint.container.superblock.xid,p,records,error);};
-        if(!tree(v->root_tree,v->superblock.omap_oid,fs)||!tree(*v->extentref_tree,0,refs))return false;
-        std::vector<ApplePhysicalExtentRecord> physical;
-        if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && v->object_map.snapshot_tree_oid &&
-            !LoadSnapshotRuntimeLiveReferences(source,checkpoint,context_.volume_object_id,refs,error))return false;
-        return ValidateApplePayloadExtentGraph(fs,refs,block_size_,checkpoint.container.superblock.block_count,physical,error);
-    };
-    std::vector<catalog::BtreeRecord> old_records,new_records,old_refs,new_refs;
-    if(!read(*before,old_records,old_refs)||!read(*after,new_records,new_refs))return false;
-    const auto id=[](const auto& r){return catalog::ReadU64LE(r.key,0).value_or(0)&0x0fffffffffffffffULL;};
-    const auto type=[](const auto& r){return catalog::ReadU64LE(r.key,0).value_or(0)>>60;};
-    auto equal=[&](auto a,auto b){
-        const auto order=ApfsNamePolicy::FromIncompatibleFeatures(context_.incompatible_features).UsesHashedDirectoryKeys()
-            ? AppleBtreeKeyOrder::FileSystemHashedDirectory : AppleBtreeKeyOrder::FileSystemCaseSensitive;
-        if(!SortAppleBtreeRecords(a,order,error)||!SortAppleBtreeRecords(b,order,error)||a.size()!=b.size())return false;
-        for(std::size_t i=0;i<a.size();++i)
-            if(a[i].key!=b[i].key||a[i].value!=b[i].value)return false;
-        return true;
-    };
-    std::vector<catalog::BtreeRecord> original;
-    for(const auto& r:old_records){if(id(r)==proof.target)return false;if(id(r)==proof.source)original.push_back(r);}
-    const auto old_volume=std::find_if(before->volumes.begin(),before->volumes.end(),[&](const auto& v){return v.superblock.object_id==proof.volume;});
-    if(old_volume==before->volumes.end() || proof.container_uuid!=before->container.superblock.uuid_hex ||
-        proof.volume_uuid!=old_volume->superblock.uuid_hex || !equal(original,proof.records) ||
-        proof.generation!=old_volume->superblock.xid)return false;
-    const auto policy=ApfsNamePolicy::FromIncompatibleFeatures(context_.incompatible_features);
-    auto resolve=[&](const std::wstring& path)->std::uint64_t {
-        const auto normalized=NormalizePath(path);if(normalized.empty())return 0;
-        std::uint64_t parent=RootDirectoryObjectId();std::size_t at=1;
-        while(at<normalized.size()){
-            auto end=normalized.find(L'\\',at);if(end==std::wstring::npos)end=normalized.size();
-            const auto key=ApfsNameCodec::CanonicalWindowsComponentKey(std::wstring_view(normalized).substr(at,end-at),policy);if(!key.ok())return 0;
-            std::uint64_t found=0;
-            for(const auto& r:old_records)if(type(r)==kAppleFsRecordTypeDirectory && id(r)==parent){AppleDirectoryRecord d;if(!DecodeAppleDirectoryRecord(r,policy,d))return 0;
-                auto name=ApfsNameCodec::Decode(std::as_bytes(std::span(d.name_utf8)),policy);if(!name.ok())return 0;
-                auto candidate=ApfsNameCodec::CanonicalWindowsComponentKey(name.value->windows_display,policy);
-                if(!candidate.ok())return 0;if(*candidate.value==*key.value){if(found)return 0;found=d.file_id;}}
-            if(!found)return 0;parent=found;at=end+1;
-        }return parent;
-    };
-    if(resolve(request.secondary_path)!=proof.source || resolve(request.path)!=0)return false;
-    const auto parent=resolve(ParentPath(NormalizePath(request.path)));
-    const auto name=ApfsNameCodec::EncodeWindowsName(LeafName(NormalizePath(request.path)));
-    if(!parent||!name.ok())return false;
-    std::vector<catalog::BtreeRecord> expected=old_records;
-    // Only the target parent inode changes outside the newly allocated object.
-    bool parent_found=false;
-    for(auto& r:expected)if(id(r)==parent && type(r)==kAppleFsRecordTypeInode){
-        AppleInodeRecord inode;if(!DecodeAppleInodeRecord(r,inode)||inode.children_or_links==INT32_MAX)return false;
-        ++inode.children_or_links;if(inode.write_generation!=UINT32_MAX)++inode.write_generation;
-        RemoveAppleExtendedField(inode.extended_fields,kAppleInodeDataStreamField);
-        if(parent!=RootDirectoryObjectId()){
-            // Namespace lookup may accept a different case or normalization. The
-            // publication retains the parent's original directory-entry bytes.
-            std::optional<std::string> parent_name;
-            for (const auto& record : old_records) {
-                if (type(record) != kAppleFsRecordTypeDirectory) continue;
-                AppleDirectoryRecord directory;
-                if (!DecodeAppleDirectoryRecord(record, policy, directory)) return false;
-                if (directory.file_id != parent) continue;
-                if (parent_name) return false;
-                parent_name = directory.name_utf8;
-            }
-            if (!parent_name) return false;
-            auto* field=FindAppleExtendedField(inode.extended_fields,kAppleInodeNameField);
-            if(!field){inode.extended_fields.push_back({kAppleInodeNameField,0,{}});field=&inode.extended_fields.back();}
-            field->data.assign(reinterpret_cast<const std::byte*>(parent_name->data()),reinterpret_cast<const std::byte*>(parent_name->data()+parent_name->size()));field->data.push_back(std::byte{0});
-        }
-        if(!EncodeAppleInodeRecord(inode,r,error))return false;parent_found=true;
-    }
-    if(!parent_found)return false;
-    // The authoritative planner sets INODE_WAS_EVER_CLONED on both owners.
-    for(auto& r:expected)if(id(r)==proof.source && type(r)==kAppleFsRecordTypeInode){
-        AppleInodeRecord inode;if(!DecodeAppleInodeRecord(r,inode))return false;
-        inode.internal_flags|=0x400;
-        if(!EncodeAppleInodeRecord(inode,r,error))return false;
-    }
-    for(auto r:proof.records){
-        if(type(r)==kAppleFsRecordTypeInode){AppleInodeRecord inode;if(!DecodeAppleInodeRecord(r,inode))return false;
-            inode.object_id=inode.private_id=proof.target;inode.parent_id=parent;inode.children_or_links=1;inode.internal_flags|=0x400;
-            auto* field=FindAppleExtendedField(inode.extended_fields,kAppleInodeNameField);
-            if(!field){inode.extended_fields.push_back({kAppleInodeNameField,0,{}});field=&inode.extended_fields.back();}
-            field->data.assign(reinterpret_cast<const std::byte*>(name.value->data()),reinterpret_cast<const std::byte*>(name.value->data()+name.value->size()));field->data.push_back(std::byte{0});
-            if(!EncodeAppleInodeRecord(inode,r,error))return false;
-        }else WriteAppleFieldU64(r.key,0,(type(r)<<60)|proof.target);
-        expected.push_back(std::move(r));
-    }
-    unsigned links=0;
-    for(const auto& r:new_records)if(type(r)==kAppleFsRecordTypeDirectory){AppleDirectoryRecord d;if(!DecodeAppleDirectoryRecord(r,policy,d))return false;
-        if(d.file_id!=proof.target)continue;
-        if(++links!=1||d.parent_id!=parent||d.name_utf8!=*name.value||d.flags!=8||!d.extended_fields.empty())return false;
-        expected.push_back(r);
-    }
-    return links==1 && equal(expected,new_records);
-    }catch(const std::bad_alloc&){return false;}catch(const std::length_error&){return false;}
-}
-
-bool MetadataStore::NativeCloneFromWal(const WriteAheadLog::Record& record,MutationRequest& out)
-{
-    if(record.operation!=WriteAheadLog::OperationKind::CloneFile || !WriteAheadLog::NativeCloneIsConsistent(record))return false;
-    MutationRequest r;r.operation=MutationOperation::CloneFile;
-    const auto decode=[](const std::string& s,std::wstring& w){const auto n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0);if(n<=0)return false;w.resize(n);return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),w.data(),n)==n;};
-    if(!decode(record.path_utf8,r.path)||!decode(record.secondary_path_utf8,r.secondary_path))return false;
-    r.object_id=record.object_id;r.generation=record.parent_object_id;r.inline_payload=record.inline_payload;r.length=r.inline_payload.size();out=std::move(r);return true;
-}
-
 bool MetadataStore::PrepareCompressionRewrite(const std::wstring& path, MutationRequest& out) const
 {
     if (immutable_snapshot_view_) { out = {}; return false; }
@@ -21135,34 +9668,11 @@ bool MetadataStore::PrepareCompressionRewrite(const std::wstring& path, Mutation
         return entry.superblock.object_id == context_.volume_object_id;
     });
     if (volume == checkpoint.volumes.end() || !volume->extentref_tree) return false;
-    MetadataStoreDeviceSource device_source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint.container.superblock : nullptr);
-    const auto read_budget = std::make_shared<catalog::ApfsReadBudget>(16384, 64ULL << 20, 65536, 64ULL << 20);
-    catalog::BudgetedRandomAccessSource source(device_source, read_budget);
-    const auto read_tree = [&](const catalog::AppleObjectLocation& root, std::uint64_t omap,
-                               std::vector<catalog::BtreeRecord>& records) {
-        catalog::BtreeReadPolicy policy;
-        policy.enforce_object_identity = true; policy.root_object_id = root.object_id;
-        policy.storage_type = root.type; policy.subtype = root.subtype;
-        const auto physical = (root.type & catalog::kObjectStorageTypeMask) == catalog::kObjectPhysical;
-        std::string error;
-        return catalog::ReadBtreeLeafRecords(source, block_size_, root.physical_block, physical,
-            physical ? 0 : omap, checkpoint.container.superblock.xid, policy, records, error);
-    };
+    MetadataStoreDeviceSource device_source(*device_, known_chunks_);
     std::vector<catalog::BtreeRecord> records, references;
-    if (!read_tree(volume->root_tree, volume->superblock.omap_oid, records) ||
-        !read_tree(*volume->extentref_tree, 0, references)) return false;
-    if (volume->file_extent_tree)
-    {
-        std::vector<catalog::BtreeRecord> separate;
-        if (!read_tree(*volume->file_extent_tree, 0, separate) || !separate.empty()) return false;
-    }
-    std::vector<ApplePhysicalExtentRecord> physical;
     std::string error;
-    if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && volume->object_map.snapshot_tree_oid &&
-        !LoadSnapshotRuntimeLiveReferences(source,checkpoint,context_.volume_object_id,references,error))return false;
-    if (!ValidateApplePayloadExtentGraph(records, references, block_size_,
-            checkpoint.container.superblock.block_count, physical, error)) return false;
+    if (!ReadPlainVolumeObjects(device_source, checkpoint, context_.volume_object_id, {inode->object_id, inode->private_id}, {},
+            records, references, error)) return false;
     for (const auto& record : records)
     {
         const auto key = catalog::ReadU64LE(record.key, 0).value_or(0);
@@ -21434,60 +9944,6 @@ bool MetadataStore::SetCommittedReadExtents(std::uint64_t object_id, std::vector
     return true;
 }
 
-bool MetadataStore::DebugMergeNativeProjectionReadExtents(std::uint64_t object_id, std::vector<FileExtent> extents)
-{
-    if (immutable_snapshot_view_) return false;
-    if (object_id == 0)
-    {
-        return false;
-    }
-
-    auto inode_it = committed_inodes_.find(object_id);
-    if (inode_it != committed_inodes_.end() &&
-        !inode_it->second.is_directory &&
-        inode_it->second.logical_size > 0)
-    {
-        std::vector<DecodedBtreeExtent> decoded_btree_extents;
-        for (const auto& record : committed_btree_records_)
-        {
-            if (record.tombstone || record.kind != BtreeRecordKind::FileExtent)
-            {
-                continue;
-            }
-
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded))
-            {
-                continue;
-            }
-            if (decoded.object_id == object_id)
-            {
-                decoded_btree_extents.push_back(std::move(decoded));
-            }
-        }
-
-        if (!decoded_btree_extents.empty())
-        {
-            auto canonical_extents = ExtentsFromDecodedBtreeExtents(decoded_btree_extents);
-            if (HasLogicalExtentCoverage(canonical_extents, inode_it->second.logical_size) &&
-                !canonical_extents.empty() &&
-                canonical_extents.front().logical_offset == 0 &&
-                canonical_extents.front().physical_address == inode_it->second.data_physical_address)
-            {
-                std::vector<FileExtent> candidate_storage;
-                const auto* candidate = SortedOrCopiedFileExtents(extents, candidate_storage);
-                if (HasLogicalExtentCoverage(*candidate, inode_it->second.logical_size) &&
-                    !FileExtentsEqual(canonical_extents, *candidate))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-
-    return SetCommittedReadExtents(object_id, std::move(extents));
-}
-
 bool ExtentEndsBeforeOrAt(const MetadataStore::FileExtent& extent, std::uint64_t logical_offset)
 {
     return extent.logical_offset + extent.bytes <= logical_offset;
@@ -21557,16 +10013,25 @@ bool MetadataStore::ReadCommittedFileRangeInto(
 
 std::optional<MetadataStore::CommittedFileReadPlan>
 MetadataStore::SnapshotCommittedFileReadPlan(
-    const std::wstring& canonical_path_key) const
+    const std::wstring& canonical_path_key, std::uint64_t object_id) const
 {
-    const auto* inode = LookupCommittedInodeByCanonicalPathKeyView(canonical_path_key);
+    // A save can give the file its new name before the caller hears of it, so
+    // a known object is found by its number.
+    const InodeRecord* inode = nullptr;
+    if (object_id == 0)
+    {
+        inode = LookupCommittedInodeByCanonicalPathKeyView(canonical_path_key);
+    }
+    else if (const auto found = committed_inodes_.find(object_id); found != committed_inodes_.end())
+    {
+        inode = &found->second;
+    }
     if (inode == nullptr || inode->is_directory)
     {
         return std::nullopt;
     }
 
     CommittedFileReadPlan plan{};
-    plan.native_snapshot = native_snapshot_projection_;
     plan.object_id = inode->object_id;
     plan.logical_size = inode->logical_size;
     plan.data_physical_address = inode->data_physical_address;
@@ -21727,13 +10192,8 @@ bool MetadataStore::ReadCommittedFileRangeFromPlan(
     ScopedPerfTimer perf_scope(read_committed_range_perf_);
 
     out_bytes_read = 0;
-    if (immutable_snapshot_view_)
-    {
-        if (!native_snapshot_projection_ || plan.native_snapshot != native_snapshot_projection_) return false;
-        if (plan.logical_size != 0 && !plan.compression_snapshot && !plan.has_single_extent &&
-            (!plan.extents_snapshot || plan.extents_snapshot->empty())) return false;
-    }
-    else if (plan.native_snapshot) return false;
+    if (immutable_snapshot_view_ && plan.logical_size != 0 && !plan.compression_snapshot && !plan.has_single_extent &&
+        (!plan.extents_snapshot || plan.extents_snapshot->empty())) return false;
     if (bytes_to_read > destination_size || (bytes_to_read > 0 && destination == nullptr))
     {
         return false;
@@ -22546,11 +11006,6 @@ void MetadataStore::ClearPendingWrittenRanges(std::uint64_t object_id)
     ReplacePendingWrittenRanges(object_id, std::nullopt);
 }
 
-void MetadataStore::ClearPreparedPayloadRanges(std::uint64_t object_id)
-{
-    prepared_payload_ranges_.erase(object_id);
-}
-
 void MetadataStore::SetCommitStageHook(
     std::function<bool(std::string_view stage)> hook,
     bool require_strict_verification)
@@ -22581,11 +11036,7 @@ void MetadataStore::SetFilePayloadRangeProvider(
 
 std::optional<std::uint64_t> MetadataStore::AllocateExtent(std::uint64_t bytes)
 {
-    if (immutable_snapshot_view_) return std::nullopt;
-    if (!SanitizeWorkingFreeExtents())
-    {
-        return std::nullopt;
-    }
+    if (immutable_snapshot_view_ || !SanitizeWorkingFreeExtents()) return std::nullopt;
     return AllocateExtentFromSanitizedWorkingFreeExtents(bytes);
 }
 
@@ -23131,6 +11582,66 @@ bool MetadataStore::EnsureRootState()
     return graph_state_valid;
 }
 
+bool MetadataStore::CheckInodeShape(std::uint64_t object_id, const InodeRecord& inode, bool working) const
+{
+    const auto allow_unresolved_raw_read_extent =
+        context_.allow_raw_physical_write &&
+        IsLikelyRawDevicePath(context_.device_path);
+    if (inode.is_directory != (inode.node_type == NodeType::Directory))
+    {
+        TraceGraphFailure(L"NodeTypeDirectoryMismatch", object_id);
+        return false;
+    }
+
+    if (inode.node_type == NodeType::SymbolicLink)
+    {
+        if (inode.symlink_target_utf8.empty() ||
+            inode.logical_size != inode.symlink_target_utf8.size() ||
+            inode.data_physical_address != 0)
+        {
+            TraceGraphFailure(L"SymbolicLinkTargetInvalid", object_id);
+            return false;
+        }
+    }
+    else if (!inode.symlink_target_utf8.empty())
+    {
+        TraceGraphFailure(L"UnexpectedSymbolicLinkTarget", object_id);
+        return false;
+    }
+
+    if (inode.is_directory)
+    {
+        if (inode.data_physical_address != 0 || inode.logical_size != 0)
+        {
+            TraceGraphFailure(L"DirectoryHasData", object_id);
+            return false;
+        }
+    }
+    else if (inode.node_type == NodeType::RegularFile)
+    {
+        if ((inode.logical_size == 0 && inode.allocation_size.value_or(0) == 0 && inode.data_physical_address != 0) ||
+            ((inode.logical_size > 0 || inode.allocation_size.value_or(0) > 0) &&
+             inode.data_physical_address == 0 &&
+             !committed_read_extents_.contains(object_id) &&
+             !(working && IsCommittedNativeSparseFile(object_id) &&
+               committed_inodes_.at(object_id).allocation_size == 0 &&
+               inode.private_id == object_id && !pending_read_extent_updates_.contains(object_id)) &&
+             !allow_unresolved_raw_read_extent))
+        {
+            TraceGraphFailure(L"FileExtentMissing", object_id);
+            return false;
+        }
+    }
+    else if (inode.node_type != NodeType::SymbolicLink &&
+        (inode.logical_size != 0 || inode.data_physical_address != 0 ||
+         committed_read_extents_.contains(object_id) || working_read_extents_.contains(object_id)))
+    {
+        TraceGraphFailure(L"SpecialNodeHasData", object_id);
+        return false;
+    }
+    return true;
+}
+
 bool MetadataStore::ValidateInodeGraphState(
     const std::unordered_map<std::uint64_t, InodeRecord>& inode_table,
     const std::unordered_map<std::wstring, std::uint64_t>& path_index,
@@ -23145,12 +11656,33 @@ bool MetadataStore::ValidateInodeGraphState(
         return !require_root_object;
     }
 
-    const auto allow_unresolved_raw_read_extent =
-        context_.allow_raw_physical_write &&
-        IsLikelyRawDevicePath(context_.device_path);
-    const auto canonical_name_key = [this](const std::wstring& name)
+    // Canonical keys are pure functions of the string and the (constant)
+    // volume name policy, but each costs a UTF/Unicode normalization pass.
+    // The same paths recur for every file (its own path, its parent's path,
+    // its directory link), so memoize within this validation pass only.
+    // unordered_map keeps element references stable across inserts.
+    std::unordered_map<std::wstring, std::wstring> path_key_cache;
+    path_key_cache.reserve(inode_table.size() * 2 + 1);
+    const auto path_key_of = [&](const std::wstring& normalized_path) -> const std::wstring&
     {
-        return CanonicalNameKey(name);
+        auto found = path_key_cache.find(normalized_path);
+        if (found == path_key_cache.end())
+        {
+            found = path_key_cache.emplace(
+                normalized_path, CanonicalPathKeyFromNormalizedPath(normalized_path)).first;
+        }
+        return found->second;
+    };
+    std::unordered_map<std::wstring, std::wstring> name_key_cache;
+    name_key_cache.reserve(directory_links.size() + 1);
+    const auto canonical_name_key = [&](const std::wstring& name) -> const std::wstring&
+    {
+        auto found = name_key_cache.find(name);
+        if (found == name_key_cache.end())
+        {
+            found = name_key_cache.emplace(name, CanonicalNameKey(name)).first;
+        }
+        return found->second;
     };
     const auto make_link_key = [&](std::uint64_t parent_object_id, const std::wstring& entry_name)
     {
@@ -23176,7 +11708,7 @@ bool MetadataStore::ValidateInodeGraphState(
             return false;
         }
 
-        const auto path_key = CanonicalPathKeyFromNormalizedPath(inode.full_path);
+        const auto& path_key = path_key_of(inode.full_path);
         if (path_key.empty())
         {
             TraceGraphFailure(L"PathKeyEmpty", object_id);
@@ -23221,8 +11753,8 @@ bool MetadataStore::ValidateInodeGraphState(
                 return false;
             }
 
-            const auto parent_path_key = CanonicalPathKeyFromNormalizedPath(ParentPath(inode.full_path));
-            const auto parent_full_path_key = CanonicalPathKeyFromNormalizedPath(parent_it->second.full_path);
+            const auto& parent_path_key = path_key_of(ParentPath(inode.full_path));
+            const auto& parent_full_path_key = path_key_of(parent_it->second.full_path);
             if (parent_path_key != parent_full_path_key)
             {
                 TraceGraphFailure(L"ParentPathMismatch", object_id);
@@ -23230,56 +11762,8 @@ bool MetadataStore::ValidateInodeGraphState(
             }
         }
 
-        if (inode.is_directory != (inode.node_type == NodeType::Directory))
+        if (!CheckInodeShape(object_id, inode, &inode_table == &static_cast<const WorkingInodes::Map&>(working_inodes_)))
         {
-            TraceGraphFailure(L"NodeTypeDirectoryMismatch", object_id);
-            return false;
-        }
-
-        if (inode.node_type == NodeType::SymbolicLink)
-        {
-            if (inode.symlink_target_utf8.empty() ||
-                inode.logical_size != inode.symlink_target_utf8.size() ||
-                inode.data_physical_address != 0)
-            {
-                TraceGraphFailure(L"SymbolicLinkTargetInvalid", object_id);
-                return false;
-            }
-        }
-        else if (!inode.symlink_target_utf8.empty())
-        {
-            TraceGraphFailure(L"UnexpectedSymbolicLinkTarget", object_id);
-            return false;
-        }
-
-        if (inode.is_directory)
-        {
-            if (inode.data_physical_address != 0 || inode.logical_size != 0)
-            {
-                TraceGraphFailure(L"DirectoryHasData", object_id);
-                return false;
-            }
-        }
-        else if (inode.node_type == NodeType::RegularFile)
-        {
-            if ((inode.logical_size == 0 && inode.allocation_size.value_or(0) == 0 && inode.data_physical_address != 0) ||
-                ((inode.logical_size > 0 || inode.allocation_size.value_or(0) > 0) &&
-                 inode.data_physical_address == 0 &&
-                 !committed_read_extents_.contains(object_id) &&
-                 !(&inode_table == &working_inodes_ && IsCommittedNativeSparseFile(object_id) &&
-                   committed_inodes_.at(object_id).allocation_size == 0 &&
-                   inode.private_id == object_id && !pending_read_extent_updates_.contains(object_id)) &&
-                 !allow_unresolved_raw_read_extent))
-            {
-                TraceGraphFailure(L"FileExtentMissing", object_id);
-                return false;
-            }
-        }
-        else if (inode.node_type != NodeType::SymbolicLink &&
-            (inode.logical_size != 0 || inode.data_physical_address != 0 ||
-             committed_read_extents_.contains(object_id) || working_read_extents_.contains(object_id)))
-        {
-            TraceGraphFailure(L"SpecialNodeHasData", object_id);
             return false;
         }
     }
@@ -23359,7 +11843,7 @@ bool MetadataStore::ValidateInodeGraphState(
             continue;
         }
 
-        const auto path_key = CanonicalPathKeyFromNormalizedPath(inode.full_path);
+        const auto& path_key = path_key_of(inode.full_path);
         if (!expected_paths.emplace(path_key, object_id).second)
         {
             TraceGraphFailure(L"RootPathCollision", object_id);
@@ -23404,7 +11888,7 @@ bool MetadataStore::ValidateInodeGraphState(
             link_path.push_back(L'\\');
         }
         link_path.append(link.entry_name);
-        const auto path_key = CanonicalPathKeyFromNormalizedPath(link_path);
+        const auto& path_key = path_key_of(link_path);
         if (path_key.empty())
         {
             TraceGraphFailure(L"DirectoryLinkPathKeyEmpty", link.child_object_id);
@@ -23427,7 +11911,7 @@ bool MetadataStore::ValidateInodeGraphState(
         ++incoming_link_counts[link.child_object_id];
         if (child_it->second.parent_object_id == link.parent_object_id &&
             canonical_name_key(child_it->second.name) == canonical_name_key(link.entry_name) &&
-            CanonicalPathKeyFromNormalizedPath(child_it->second.full_path) == path_key)
+            path_key_of(child_it->second.full_path) == path_key)
         {
             ++primary_link_counts[link.child_object_id];
         }
@@ -23488,7 +11972,9 @@ bool MetadataStore::ValidateInodeGraphState(
     return true;
 }
 
-void MetadataStore::RefreshObjectIdAllocator()
+// The next number is already past every known object. After a save that changed
+// only a few, those are all there is to look at.
+void MetadataStore::RefreshObjectIdAllocator(const std::unordered_set<std::uint64_t>* changed)
 {
     std::uint64_t highest_object_id = 0;
     const auto consider_object_id = [&](std::uint64_t object_id)
@@ -23500,17 +11986,16 @@ void MetadataStore::RefreshObjectIdAllocator()
     };
 
     consider_object_id(RootDirectoryObjectId());
-    for (const auto& [object_id, _] : committed_object_map_)
+    if (changed && next_generated_object_id_ > 1)
     {
-        consider_object_id(object_id);
+        consider_object_id(next_generated_object_id_ - 1);
+        for (const auto object_id : *changed) consider_object_id(object_id);
     }
-    for (const auto& [object_id, _] : committed_inodes_)
+    else
     {
-        consider_object_id(object_id);
-    }
-    for (const auto& [object_id, _] : working_inodes_)
-    {
-        consider_object_id(object_id);
+        for (const auto& [object_id, _] : committed_object_map_) consider_object_id(object_id);
+        for (const auto& [object_id, _] : committed_inodes_) consider_object_id(object_id);
+        for (const auto& [object_id, _] : working_inodes_) consider_object_id(object_id);
     }
     for (const auto& update : pending_object_map_updates_)
     {
@@ -23664,12 +12149,6 @@ std::uint64_t MetadataStore::ResolveUniqueObjectId(const std::wstring& normalize
         next_generated_object_id_ = 1;
     }
     return stable_candidate == 0 ? 1 : stable_candidate;
-}
-
-bool MetadataStore::IsDirectoryInWorkingState(const std::wstring& normalized_path) const
-{
-    auto inode = LookupWorkingInodeByCanonicalPathKeyView(CanonicalPathKeyFromNormalizedPath(normalized_path));
-    return inode != nullptr && inode->is_directory;
 }
 
 std::optional<MetadataStore::InodeRecord> MetadataStore::LookupWorkingInode(const std::wstring& normalized_path) const
@@ -23841,51 +12320,6 @@ void MetadataStore::RemoveCommittedDirectoryChild(std::uint64_t parent_object_id
     }
 }
 
-bool MetadataStore::RebuildCommittedBtreeIndex()
-{
-    ScopedPerfTimer perf_scope(committed_btree_index_rebuild_perf_);
-    committed_btree_index_rebuild_count_.fetch_add(1, std::memory_order_relaxed);
-    committed_btree_index_by_key_.clear();
-    committed_btree_inode_key_by_object_id_.clear();
-    committed_btree_index_by_key_.reserve(committed_btree_records_.size());
-    committed_btree_inode_key_by_object_id_.reserve(committed_btree_records_.size());
-
-    for (std::size_t index = 0; index < committed_btree_records_.size(); ++index)
-    {
-        const auto& record = committed_btree_records_[index];
-        if (record.key.empty() ||
-            record.kind < BtreeRecordKind::Inode ||
-            record.kind > BtreeRecordKind::FileExtent ||
-            std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return false;
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty())
-        {
-            return false;
-        }
-
-        if (record.kind == BtreeRecordKind::Inode)
-        {
-            const auto object_id = DecodeBtreeInodeObjectIdFromKey(record);
-            if (!object_id.has_value())
-            {
-                return false;
-            }
-            committed_btree_inode_key_by_object_id_[*object_id] = key_blob;
-        }
-
-        if (!committed_btree_index_by_key_.emplace(std::move(key_blob), index).second)
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
 void MetadataStore::AddWorkingDirectoryChild(std::uint64_t parent_object_id, std::uint64_t child_object_id)
 {
     if (parent_object_id == 0 || child_object_id == 0)
@@ -23971,16 +12405,6 @@ void MetadataStore::RemoveWorkingDirectoryChild(std::uint64_t parent_object_id, 
     }
 }
 
-std::vector<std::uint64_t> MetadataStore::SnapshotWorkingDirectoryChildObjectIds(std::uint64_t parent_object_id) const
-{
-    auto children_it = working_child_object_ids_by_parent_.find(parent_object_id);
-    if (children_it == working_child_object_ids_by_parent_.end())
-    {
-        return {};
-    }
-    return children_it->second;
-}
-
 std::vector<std::uint64_t> MetadataStore::SnapshotWorkingDirectoryDescendantObjectIds(std::uint64_t parent_object_id) const
 {
     std::vector<std::uint64_t> descendants;
@@ -24036,8 +12460,10 @@ void MetadataStore::UpsertWorkingDirectoryLink(
         index_it->second < working_directory_links_.size())
     {
         auto& link = working_directory_links_[index_it->second];
+        working_inodes_.Touch(child_object_id);
         if (link.child_object_id != child_object_id)
         {
+            working_inodes_.Touch(link.child_object_id);
             RemoveWorkingDirectoryChild(parent_object_id, link.child_object_id);
             AddWorkingDirectoryChild(parent_object_id, child_object_id);
         }
@@ -24051,6 +12477,7 @@ void MetadataStore::UpsertWorkingDirectoryLink(
         return;
     }
 
+    working_inodes_.Touch(child_object_id);
     const auto new_index = working_directory_links_.size();
     working_directory_links_.push_back(DirectoryLink
     {
@@ -24084,6 +12511,7 @@ void MetadataStore::RemoveWorkingDirectoryLink(std::uint64_t parent_object_id, c
 
     const auto removed_index = index_it->second;
     const auto removed_child_object_id = working_directory_links_[removed_index].child_object_id;
+    working_inodes_.Touch(removed_child_object_id);
     const auto last_index = working_directory_links_.size() - 1;
     if (removed_index != last_index)
     {
@@ -24113,52 +12541,6 @@ bool MetadataStore::IsLikelyRawDevicePath(const std::wstring& path)
 
     return normalized.rfind(LR"(\\.\physicaldrive)", 0) == 0 ||
            normalized.rfind(LR"(\\?\physicaldrive)", 0) == 0;
-}
-
-bool MetadataStore::IsFixtureImagePath(const std::wstring& path)
-{
-    if (path.empty() || IsLikelyRawDevicePath(path))
-    {
-        return false;
-    }
-
-    std::wstring normalized = path;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](wchar_t c)
-    {
-        return static_cast<wchar_t>(std::towlower(c));
-    });
-
-    const auto has_suffix = [&normalized](std::wstring_view suffix) -> bool
-    {
-        if (normalized.size() < suffix.size())
-        {
-            return false;
-        }
-        return normalized.compare(normalized.size() - suffix.size(), suffix.size(), suffix.data(), suffix.size()) == 0;
-    };
-
-    if (has_suffix(L".apfs.img") ||
-        has_suffix(L".img") ||
-        has_suffix(L".apfs.fixture"))
-    {
-        return true;
-    }
-
-    std::filesystem::path device_path(path);
-    auto extension = device_path.extension().wstring();
-    std::transform(extension.begin(), extension.end(), extension.begin(), [](wchar_t c)
-    {
-        return static_cast<wchar_t>(std::towlower(c));
-    });
-    if (extension == L".img" || extension == L".apfs" || extension == L".fixture")
-    {
-        return true;
-    }
-
-    // Do not infer fixture mode from parent-directory naming (for example,
-    // "...\\fixtures\\volume.bin"). Production/non-fixture eligibility must be
-    // determined by explicit image naming, not incidental folder segments.
-    return false;
 }
 
 std::uint64_t MetadataStore::RootDirectoryObjectId() const
@@ -24284,237 +12666,6 @@ void MetadataStore::ResizePendingSpacemanAllocationAt(std::size_t index, std::ui
 
     pending_spaceman_allocations_[index].bytes = bytes;
     pending_spaceman_allocation_index_local_resize_count_.fetch_add(1, std::memory_order_relaxed);
-}
-
-void MetadataStore::RebuildPendingBtreeFileMetadataIndex()
-{
-    pending_btree_file_metadata_rebuild_count_.fetch_add(1, std::memory_order_relaxed);
-    pending_btree_inode_record_count_by_object_.clear();
-    pending_btree_file_inode_index_.clear();
-    pending_btree_file_extent_index_.clear();
-    pending_btree_file_extent_offsets_by_object_.clear();
-    pending_btree_file_extent_record_count_by_object_.clear();
-    pending_btree_directory_record_count_by_child_object_.clear();
-    pending_btree_tombstone_record_count_ = 0;
-    pending_btree_directory_inode_record_count_ = 0;
-    pending_btree_untracked_record_count_ = 0;
-    pending_btree_inode_record_count_by_object_.reserve(pending_btree_records_.size());
-    pending_btree_file_inode_index_.reserve(pending_btree_records_.size());
-    pending_btree_file_extent_index_.reserve(pending_btree_records_.size());
-    pending_btree_file_extent_offsets_by_object_.reserve(pending_btree_records_.size());
-    pending_btree_file_extent_record_count_by_object_.reserve(pending_btree_records_.size());
-    pending_btree_directory_record_count_by_child_object_.reserve(pending_btree_records_.size());
-    for (std::size_t index = 0; index < pending_btree_records_.size(); ++index)
-    {
-        TrackPendingBtreeRecordIndex(pending_btree_records_[index], index);
-    }
-}
-
-void MetadataStore::UntrackPendingBtreeRecordIndex(const BtreeRecord& record, std::size_t index)
-{
-    if (record.tombstone && pending_btree_tombstone_record_count_ > 0)
-    {
-        --pending_btree_tombstone_record_count_;
-    }
-
-    switch (record.kind)
-    {
-    case BtreeRecordKind::Inode:
-    {
-        DecodedBtreeInode decoded{};
-        if (!DecodeBtreeInodeRecord(record, decoded))
-        {
-            if (pending_btree_untracked_record_count_ > 0)
-            {
-                --pending_btree_untracked_record_count_;
-            }
-            return;
-        }
-        if (auto count_it = pending_btree_inode_record_count_by_object_.find(decoded.object_id);
-            count_it != pending_btree_inode_record_count_by_object_.end())
-        {
-            if (count_it->second <= 1)
-            {
-                pending_btree_inode_record_count_by_object_.erase(count_it);
-            }
-            else
-            {
-                --count_it->second;
-            }
-        }
-        if (decoded.is_directory)
-        {
-            if (pending_btree_directory_inode_record_count_ > 0)
-            {
-                --pending_btree_directory_inode_record_count_;
-            }
-            return;
-        }
-        if (auto inode_it = pending_btree_file_inode_index_.find(decoded.object_id);
-            inode_it != pending_btree_file_inode_index_.end() && inode_it->second == index)
-        {
-            pending_btree_file_inode_index_.erase(inode_it);
-        }
-        return;
-    }
-    case BtreeRecordKind::FileExtent:
-    {
-        DecodedBtreeExtent decoded{};
-        if (!DecodeBtreeExtentRecord(record, decoded))
-        {
-            if (pending_btree_untracked_record_count_ > 0)
-            {
-                --pending_btree_untracked_record_count_;
-            }
-            return;
-        }
-
-        if (auto count_it = pending_btree_file_extent_record_count_by_object_.find(decoded.object_id);
-            count_it != pending_btree_file_extent_record_count_by_object_.end())
-        {
-            if (count_it->second <= 1)
-            {
-                pending_btree_file_extent_record_count_by_object_.erase(count_it);
-            }
-            else
-            {
-                --count_it->second;
-            }
-        }
-
-        const PendingBtreeExtentKey key{ decoded.object_id, decoded.logical_offset };
-        if (auto extent_it = pending_btree_file_extent_index_.find(key);
-            extent_it != pending_btree_file_extent_index_.end() && extent_it->second == index)
-        {
-            pending_btree_file_extent_index_.erase(extent_it);
-            if (auto offsets_it = pending_btree_file_extent_offsets_by_object_.find(decoded.object_id);
-                offsets_it != pending_btree_file_extent_offsets_by_object_.end())
-            {
-                offsets_it->second.erase(decoded.logical_offset);
-                if (offsets_it->second.empty())
-                {
-                    pending_btree_file_extent_offsets_by_object_.erase(offsets_it);
-                }
-            }
-        }
-        return;
-    }
-    case BtreeRecordKind::DirectoryEntry:
-    {
-        DecodedBtreeDirectoryEntry decoded{};
-        if (!DecodeBtreeDirectoryRecord(record, decoded))
-        {
-            if (pending_btree_untracked_record_count_ > 0)
-            {
-                --pending_btree_untracked_record_count_;
-            }
-            return;
-        }
-
-        if (auto count_it = pending_btree_directory_record_count_by_child_object_.find(decoded.child_object_id);
-            count_it != pending_btree_directory_record_count_by_child_object_.end())
-        {
-            if (count_it->second <= 1)
-            {
-                pending_btree_directory_record_count_by_child_object_.erase(count_it);
-            }
-            else
-            {
-                --count_it->second;
-            }
-        }
-        return;
-    }
-    default:
-        if (pending_btree_untracked_record_count_ > 0)
-        {
-            --pending_btree_untracked_record_count_;
-        }
-        return;
-    }
-}
-
-void MetadataStore::TrackPendingBtreeRecordIndex(const BtreeRecord& record, std::size_t index)
-{
-    if (record.tombstone)
-    {
-        ++pending_btree_tombstone_record_count_;
-    }
-
-    switch (record.kind)
-    {
-    case BtreeRecordKind::Inode:
-    {
-        DecodedBtreeInode decoded{};
-        if (!DecodeBtreeInodeRecord(record, decoded))
-        {
-            ++pending_btree_untracked_record_count_;
-            return;
-        }
-        ++pending_btree_inode_record_count_by_object_[decoded.object_id];
-        if (decoded.is_directory)
-        {
-            ++pending_btree_directory_inode_record_count_;
-            return;
-        }
-        if (record.tombstone)
-        {
-            pending_btree_file_inode_index_.erase(decoded.object_id);
-            return;
-        }
-        pending_btree_file_inode_index_[decoded.object_id] = index;
-        return;
-    }
-    case BtreeRecordKind::FileExtent:
-    {
-        DecodedBtreeExtent decoded{};
-        if (!DecodeBtreeExtentRecord(record, decoded))
-        {
-            ++pending_btree_untracked_record_count_;
-            return;
-        }
-        PendingBtreeExtentKey key{ decoded.object_id, decoded.logical_offset };
-        ++pending_btree_file_extent_record_count_by_object_[decoded.object_id];
-        if (record.tombstone)
-        {
-            pending_btree_file_extent_index_.erase(key);
-            if (auto offsets_it = pending_btree_file_extent_offsets_by_object_.find(decoded.object_id);
-                offsets_it != pending_btree_file_extent_offsets_by_object_.end())
-            {
-                offsets_it->second.erase(decoded.logical_offset);
-                if (offsets_it->second.empty())
-                {
-                    pending_btree_file_extent_offsets_by_object_.erase(offsets_it);
-                }
-            }
-            return;
-        }
-        pending_btree_file_extent_index_[key] = index;
-        pending_btree_file_extent_offsets_by_object_[decoded.object_id].insert(decoded.logical_offset);
-        return;
-    }
-    case BtreeRecordKind::DirectoryEntry:
-    {
-        DecodedBtreeDirectoryEntry decoded{};
-        if (!DecodeBtreeDirectoryRecord(record, decoded))
-        {
-            ++pending_btree_untracked_record_count_;
-            return;
-        }
-        ++pending_btree_directory_record_count_by_child_object_[decoded.child_object_id];
-        return;
-    }
-    default:
-        ++pending_btree_untracked_record_count_;
-        return;
-    }
-}
-
-void MetadataStore::StagePendingBtreeRecord(BtreeRecord record)
-{
-    const auto index = pending_btree_records_.size();
-    pending_btree_records_.push_back(std::move(record));
-    TrackPendingBtreeRecordIndex(pending_btree_records_.back(), index);
 }
 
 std::optional<std::size_t> MetadataStore::FindPendingSpacemanAllocationIndex(
@@ -24719,9 +12870,10 @@ bool MetadataStore::IsCommittedNativeSparseFile(std::uint64_t object_id) const
 std::uint64_t MetadataStore::NativeSparseRetainedSize(std::uint64_t object_id) const
 {
     auto size = committed_inodes_.at(object_id).logical_size;
-    for (const auto& mutation : pending_mutations_)
-        if (mutation.operation == MutationOperation::SetFileSize && mutation.object_id == object_id)
-            size = (std::min)(size, mutation.length);
+    for (const auto index : pending_mutations_.WithObject(object_id))
+        if (pending_mutations_[index].operation == MutationOperation::SetFileSize ||
+            pending_mutations_[index].operation == MutationOperation::SetAllocationSize)
+            size = (std::min)(size, pending_mutations_[index].length);
     return size;
 }
 
@@ -24732,22 +12884,10 @@ bool MetadataStore::NativeSparseOwnershipEligible(std::uint64_t object_id) const
     const auto volume = std::find_if(checkpoint.volumes.begin(), checkpoint.volumes.end(),
         [&](const auto& v) { return v.superblock.object_id == context_.volume_object_id; });
     if (volume == checkpoint.volumes.end() || !volume->extentref_tree) return false;
-    MetadataStoreDeviceSource source(*device_, UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_)
-        ? &checkpoint.container.superblock : nullptr);
+    MetadataStoreDeviceSource source(*device_, known_chunks_);
     std::string error;
-    const auto read = [&](const auto& root, auto omap, auto& records) {
-        catalog::BtreeReadPolicy policy;
-        policy.enforce_object_identity = true; policy.root_object_id = root.object_id;
-        policy.storage_type = root.type; policy.subtype = root.subtype;
-        const bool physical = (root.type & catalog::kObjectStorageTypeMask) == catalog::kObjectPhysical;
-        return catalog::ReadBtreeLeafRecords(source, block_size_, root.physical_block, physical,
-            physical ? 0 : omap, checkpoint.container.superblock.xid, policy, records, error);
-    };
     std::vector<catalog::BtreeRecord> records, refs;
-    if (!read(volume->root_tree, volume->superblock.omap_oid, records) ||
-        !read(*volume->extentref_tree, std::uint64_t{0}, refs)) return false;
-    if(UsesNativeSnapshotHistory(context_, authoritative_apple_checkpoint_view_) && volume->object_map.snapshot_tree_oid &&
-        !LoadSnapshotRuntimeLiveReferences(source,checkpoint,context_.volume_object_id,refs,error))return false;
+    if (!ReadPlainVolumeObjects(source, checkpoint, context_.volume_object_id, {object_id}, {}, records, refs, error)) return false;
     unsigned owners = 0, streams = 0;
     std::vector<AppleFileExtentRecord> extents;
     for (const auto& record : records)
@@ -24799,7 +12939,6 @@ bool MetadataStore::NativeSparseOwnershipEligible(std::uint64_t object_id) const
         if (!physical || physical < end || physical >= capacity || !ref.block_count || ref.block_count > capacity - physical) return false;
         end = physical + ref.block_count;
     }
-    bool shared_payload = false;
     for (const auto& extent : extents)
     {
         if (!extent.physical_block) continue;
@@ -24811,20 +12950,12 @@ bool MetadataStore::NativeSparseOwnershipEligible(std::uint64_t object_id) const
         while (cursor < finish)
         {
             if (ref == references.end() || ref->first > cursor || ref->first + ref->second.block_count <= cursor ||
-                ref->second.reference_count < 1 ||
-                (ref->second.reference_count == 1 && ref->second.owning_object_id != object_id)) return false;
-            shared_payload |= ref->second.reference_count > 1;
+                ref->second.reference_count < 1) return false;
             cursor = (std::min)(finish, ref->first + ref->second.block_count);
             ++ref;
         }
     }
-    if (!shared_payload) return true;
-    // Sharing requires the complete live reference census, not an owner hint.
-    // Snapshot layers retain their existing, separate admission boundary.
-    if (volume->object_map.snapshot_tree_oid || volume->file_extent_tree) return false;
-    std::vector<ApplePhysicalExtentRecord> payload;
-    return ValidateApplePayloadExtentGraph(records, refs, block_size_, capacity, payload, error) &&
-        ValidateAppleCheckpointPayloadOwnership(source, checkpoint, payload, error);
+    return true;
 }
 
 MetadataStore::MutationStatus MetadataStore::PreflightNativeSparseMutation(
@@ -25096,36 +13227,6 @@ bool MetadataStore::HasPendingSpacemanAllocation(std::uint64_t physical_address,
            pending_spaceman_allocations_[allocation_index.value()].bytes == aligned_bytes;
 }
 
-bool MetadataStore::ReleasePendingSpacemanAllocation(std::uint64_t physical_address, std::uint64_t bytes)
-{
-    if (!IsNativeWriteReady() || physical_address == 0 || bytes == 0)
-    {
-        return false;
-    }
-
-    const auto aligned_bytes = AlignExtentBytes(bytes);
-    if (aligned_bytes == 0)
-    {
-        return false;
-    }
-
-    const auto allocation_index = FindPendingSpacemanAllocationIndex(physical_address);
-    if (!allocation_index.has_value() ||
-        pending_spaceman_allocations_[allocation_index.value()].bytes != aligned_bytes)
-    {
-        return false;
-    }
-
-    ErasePendingSpacemanAllocationAt(allocation_index.value());
-    tracking_spaceman_free_extent_delta_ = true;
-    ScopeExit clear_tracking_spaceman_free_extent_delta{
-        [&]()
-        {
-            tracking_spaceman_free_extent_delta_ = false;
-        }};
-    return FreeExtent(physical_address, aligned_bytes);
-}
-
 bool MetadataStore::PendingReadExtentsCoverLogicalRange(
     std::uint64_t object_id,
     std::uint64_t offset,
@@ -25230,8 +13331,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
     {
         pending_write_object_ids_.insert(object_id);
         pending_write_mutation_index_by_object_id_[object_id] = pending_mutations_.size();
-        pending_mutations_.push_back(request);
-        pending_mutation_path_key_cache_.emplace_back();
+        AddPendingMutation(request);
         return false;
     }
 
@@ -25248,8 +13348,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
     {
         pending_write_object_ids_.insert(object_id);
         pending_write_mutation_index_by_object_id_[object_id] = pending_mutations_.size();
-        pending_mutations_.push_back(request);
-        pending_mutation_path_key_cache_.emplace_back();
+        AddPendingMutation(request);
         return false;
     }
 
@@ -25274,8 +13373,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
         {
             pending_write_object_ids_.insert(object_id);
             pending_write_mutation_index_by_object_id_[object_id] = pending_mutations_.size();
-            pending_mutations_.push_back(request);
-            pending_mutation_path_key_cache_.emplace_back();
+            AddPendingMutation(request);
             return false;
         }
     }
@@ -25284,11 +13382,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
     UntrackPendingCloseDelaySummaryWriteMutation(pending_mutations_[indexed_remove]);
     if (indexed_remove + 1 == pending_mutations_.size())
     {
-        pending_mutations_[indexed_remove] = request;
-        if (indexed_remove < pending_mutation_path_key_cache_.size())
-        {
-            pending_mutation_path_key_cache_[indexed_remove] = {};
-        }
+        ReplacePendingMutation(indexed_remove, request);
         TrackPendingCloseDelaySummaryMutation(
             request,
             normalized_path != nullptr ? *normalized_path : NormalizePath(request.path),
@@ -25297,12 +13391,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
         return true;
     }
 
-    pending_mutations_.erase(pending_mutations_.begin() + static_cast<std::ptrdiff_t>(indexed_remove));
-    if (indexed_remove < pending_mutation_path_key_cache_.size())
-    {
-        pending_mutation_path_key_cache_.erase(
-            pending_mutation_path_key_cache_.begin() + static_cast<std::ptrdiff_t>(indexed_remove));
-    }
+    pending_mutations_.Remove(indexed_remove);
     pending_write_mutation_index_by_object_id_.erase(object_id);
     for (auto& entry : pending_write_mutation_index_by_object_id_)
     {
@@ -25322,8 +13411,7 @@ bool MetadataStore::CoalescePendingWriteMutation(
     }
 
     pending_write_mutation_index_by_object_id_[object_id] = pending_mutations_.size();
-    pending_mutations_.push_back(request);
-    pending_mutation_path_key_cache_.emplace_back();
+    AddPendingMutation(request);
     TrackPendingCloseDelaySummaryMutation(
         request,
         normalized_path != nullptr ? *normalized_path : NormalizePath(request.path),
@@ -25344,11 +13432,7 @@ void MetadataStore::RebuildPendingBasicInfoMutationIndex()
             continue;
         }
 
-        const auto inode = LookupWorkingInode(NormalizePath(mutation.path));
-        if (inode.has_value())
-        {
-            pending_basic_info_mutation_index_by_object_id_[inode->object_id] = index;
-        }
+        if (const auto owner = PendingMutationOwner(index)) pending_basic_info_mutation_index_by_object_id_[owner] = index;
     }
 }
 
@@ -25365,7 +13449,7 @@ bool MetadataStore::CoalescePendingSetFileSizeMutation(
     }
 
     const auto last_index = pending_mutations_.size() - 1;
-    auto& last_mutation = pending_mutations_.back();
+    const auto& last_mutation = pending_mutations_.back();
     if (last_mutation.operation != MutationOperation::SetFileSize)
     {
         return false;
@@ -25396,11 +13480,7 @@ bool MetadataStore::CoalescePendingSetFileSizeMutation(
         return false;
     }
 
-    last_mutation = request;
-    if (last_index < pending_mutation_path_key_cache_.size())
-    {
-        pending_mutation_path_key_cache_[last_index] = {};
-    }
+    ReplacePendingMutation(last_index, request);
     return true;
 }
 
@@ -25423,7 +13503,7 @@ bool MetadataStore::CoalescePendingBasicInfoMutation(
         return false;
     }
 
-    auto& indexed_mutation = pending_mutations_[index_it->second];
+    const auto& indexed_mutation = pending_mutations_[index_it->second];
     std::optional<std::wstring> request_key_storage;
     const auto& request_key = canonical_path_key != nullptr
         ? *canonical_path_key
@@ -25454,7 +13534,7 @@ bool MetadataStore::CoalescePendingBasicInfoMutation(
             return false;
         }
 
-        auto& rebuilt_mutation = pending_mutations_[index_it->second];
+        const auto& rebuilt_mutation = pending_mutations_[index_it->second];
         pending_basic_info_coalesce_path_fallback_count_.fetch_add(1, std::memory_order_relaxed);
         const auto rebuilt_key = CanonicalPathKeyFromNormalizedPath(NormalizePath(rebuilt_mutation.path));
         const auto* rebuilt_inode = rebuilt_mutation.operation == MutationOperation::SetBasicInfo
@@ -25467,76 +13547,12 @@ bool MetadataStore::CoalescePendingBasicInfoMutation(
             return false;
         }
 
-        rebuilt_mutation = request;
-        if (index_it->second < pending_mutation_path_key_cache_.size())
-        {
-            pending_mutation_path_key_cache_[index_it->second] = {};
-        }
+        ReplacePendingMutation(index_it->second, request);
         return true;
     }
 
-    indexed_mutation = request;
-    if (index_it->second < pending_mutation_path_key_cache_.size())
-    {
-        pending_mutation_path_key_cache_[index_it->second] = {};
-    }
+    ReplacePendingMutation(index_it->second, request);
     return true;
-}
-
-const std::wstring& MetadataStore::CachedPendingMutationPathKey(std::size_t index)
-{
-    static const std::wstring kEmptyKey;
-    if (index >= pending_mutations_.size())
-    {
-        return kEmptyKey;
-    }
-
-    if (pending_mutation_path_key_cache_.size() < pending_mutations_.size())
-    {
-        pending_mutation_path_key_cache_.resize(pending_mutations_.size());
-    }
-
-    const auto& pending = pending_mutations_[index];
-    auto& cache = pending_mutation_path_key_cache_[index];
-    if (cache.path_key_valid && cache.path == pending.path)
-    {
-        pending_rename_path_key_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return cache.path_key;
-    }
-
-    pending_rename_path_key_cache_miss_count_.fetch_add(1, std::memory_order_relaxed);
-    cache.path = pending.path;
-    cache.path_key = CanonicalPathKeyFromNormalizedPath(NormalizePath(pending.path));
-    cache.path_key_valid = true;
-    return cache.path_key;
-}
-
-const std::wstring& MetadataStore::CachedPendingMutationSecondaryPathKey(std::size_t index)
-{
-    static const std::wstring kEmptyKey;
-    if (index >= pending_mutations_.size())
-    {
-        return kEmptyKey;
-    }
-
-    if (pending_mutation_path_key_cache_.size() < pending_mutations_.size())
-    {
-        pending_mutation_path_key_cache_.resize(pending_mutations_.size());
-    }
-
-    const auto& pending = pending_mutations_[index];
-    auto& cache = pending_mutation_path_key_cache_[index];
-    if (cache.secondary_path_key_valid && cache.secondary_path == pending.secondary_path)
-    {
-        pending_rename_path_key_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-        return cache.secondary_path_key;
-    }
-
-    pending_rename_path_key_cache_miss_count_.fetch_add(1, std::memory_order_relaxed);
-    cache.secondary_path = pending.secondary_path;
-    cache.secondary_path_key = CanonicalPathKeyFromNormalizedPath(NormalizePath(pending.secondary_path));
-    cache.secondary_path_key_valid = true;
-    return cache.secondary_path_key;
 }
 
 bool MetadataStore::CoalescePendingRenameMutation(
@@ -25561,8 +13577,8 @@ bool MetadataStore::CoalescePendingRenameMutation(
         const auto& pending = *reverse_it;
         if (pending.operation == MutationOperation::Rename)
         {
-            const auto& pending_source_key = CachedPendingMutationPathKey(pending_index);
-            const auto& pending_destination_key = CachedPendingMutationSecondaryPathKey(pending_index);
+            const auto& pending_source_key = pending_mutations_.KeysOf(pending_index).path;
+            const auto& pending_destination_key = pending_mutations_.KeysOf(pending_index).secondary;
             if (pending_source_key.empty() || pending_destination_key.empty())
             {
                 return false;
@@ -25583,14 +13599,7 @@ bool MetadataStore::CoalescePendingRenameMutation(
                 auto compacted = request;
                 compacted.path = pending.path;
                 compacted.secondary_path = request.secondary_path;
-                pending_mutations_[pending_index] = std::move(compacted);
-                if (pending_index < pending_mutation_path_key_cache_.size())
-                {
-                    auto& cache = pending_mutation_path_key_cache_[pending_index];
-                    cache.secondary_path.clear();
-                    cache.secondary_path_key.clear();
-                    cache.secondary_path_key_valid = false;
-                }
+                ReplacePendingMutation(pending_index, compacted);
                 return true;
             }
 
@@ -25617,7 +13626,7 @@ bool MetadataStore::CoalescePendingRenameMutation(
             pending.operation == MutationOperation::RestoreDirectoryFromSymbolicLink ||
             pending.operation == MutationOperation::SetAllocationSize)
         {
-            const auto& pending_path_key = CachedPendingMutationPathKey(pending_index);
+            const auto& pending_path_key = pending_mutations_.KeysOf(pending_index).path;
             if (pending_path_key == source_path_key ||
                 pending_path_key == destination_path_key)
             {
@@ -25663,11 +13672,10 @@ void MetadataStore::RebuildPendingWriteObjectIds()
             continue;
         }
 
-        auto inode = LookupWorkingInode(NormalizePath(mutation.path));
-        if (inode.has_value())
+        if (const auto owner = PendingMutationOwner(index); owner && working_inodes_.contains(owner))
         {
-            pending_write_object_ids_.insert(inode->object_id);
-            pending_write_mutation_index_by_object_id_[inode->object_id] = index;
+            pending_write_object_ids_.insert(owner);
+            pending_write_mutation_index_by_object_id_[owner] = index;
         }
     }
 }
@@ -26471,7 +14479,6 @@ void MetadataStore::TrackPendingCloseDelaySummaryMutation(
         break;
     case MutationOperation::RemoveExtendedAttribute:
     case MutationOperation::RestoreDirectoryFromSymbolicLink:
-    case MutationOperation::CloneFile:
     case MutationOperation::RewriteCompressedContent:
         pending_close_delay_mixed_valid_ = false;
         pending_close_delay_continue_valid_ = false;
@@ -26488,223 +14495,6 @@ void MetadataStore::RebuildPendingCloseDelaySummary()
     {
         TrackPendingCloseDelaySummaryMutation(mutation);
     }
-}
-
-MutationCompactor::Summary MetadataStore::SummarizePendingMutations() const
-{
-    const auto map_kind = [](MutationOperation operation)
-    {
-        switch (operation)
-        {
-        case MutationOperation::CreateFile:
-            return MutationCompactor::MutationKind::CreateFile;
-        case MutationOperation::CreateDirectory:
-            return MutationCompactor::MutationKind::CreateDirectory;
-        case MutationOperation::Write:
-            return MutationCompactor::MutationKind::Write;
-        case MutationOperation::SetFileSize:
-            return MutationCompactor::MutationKind::SetFileSize;
-        case MutationOperation::Rename:
-            return MutationCompactor::MutationKind::Rename;
-        case MutationOperation::Delete:
-            return MutationCompactor::MutationKind::Delete;
-        case MutationOperation::SetBasicInfo:
-            return MutationCompactor::MutationKind::SetBasicInfo;
-        case MutationOperation::SetInodeMetadata:
-            return MutationCompactor::MutationKind::SetInodeMetadata;
-        case MutationOperation::SetAllocationSize:
-            return MutationCompactor::MutationKind::SetAllocationSize;
-        case MutationOperation::RestoreDirectoryFromSymbolicLink:
-            return MutationCompactor::MutationKind::RestoreDirectoryFromSymbolicLink;
-        case MutationOperation::CloneFile:
-            return MutationCompactor::MutationKind::CloneFile;
-        case MutationOperation::CreateSnapshot: return MutationCompactor::MutationKind::CreateSnapshot;
-        case MutationOperation::DeleteSnapshot: return MutationCompactor::MutationKind::DeleteSnapshot;
-        case MutationOperation::SetVolumeQuotaReserve:
-            return MutationCompactor::MutationKind::SetVolumeQuotaReserve;
-        case MutationOperation::RenameVolume:
-            return MutationCompactor::MutationKind::RenameVolume;
-        case MutationOperation::RepairVolumeFileCount:
-            return MutationCompactor::MutationKind::RepairVolumeFileCount;
-        case MutationOperation::RewriteCompressedContent:
-            return MutationCompactor::MutationKind::RewriteCompressedContent;
-        case MutationOperation::SetSymbolicLinkTarget:
-            return MutationCompactor::MutationKind::SetSymbolicLinkTarget;
-        case MutationOperation::RemoveSymbolicLinkTarget:
-            return MutationCompactor::MutationKind::RemoveSymbolicLinkTarget;
-        case MutationOperation::SetExtendedAttribute:
-            return MutationCompactor::MutationKind::SetExtendedAttribute;
-        case MutationOperation::RemoveExtendedAttribute:
-            return MutationCompactor::MutationKind::RemoveExtendedAttribute;
-        }
-
-        return MutationCompactor::MutationKind::SetBasicInfo;
-    };
-
-    std::vector<MutationCompactor::MutationView> mutations;
-    mutations.reserve(pending_mutations_.size());
-    for (const auto& mutation : pending_mutations_)
-    {
-        mutations.push_back(MutationCompactor::MutationView{
-            map_kind(mutation.operation),
-            mutation.path,
-            mutation.secondary_path,
-            mutation.length,
-        });
-    }
-
-    auto summary = MutationCompactor::Summarize(
-        mutations,
-        ApfsNamePolicy::FromIncompatibleFeatures(context_.incompatible_features));
-    last_raw_mutation_count_.store(
-        static_cast<std::uint64_t>(summary.raw_mutation_count),
-        std::memory_order_relaxed);
-    last_compacted_mutation_count_.store(
-        static_cast<std::uint64_t>(summary.compacted_mutation_count),
-        std::memory_order_relaxed);
-    return summary;
-}
-
-void MetadataStore::CoalescePendingBtreeFileMetadata(std::uint64_t object_id)
-{
-    const auto tracked_inode = pending_btree_file_inode_index_.find(object_id);
-    bool index_valid = tracked_inode == pending_btree_file_inode_index_.end();
-    if (tracked_inode != pending_btree_file_inode_index_.end() &&
-        tracked_inode->second < pending_btree_records_.size())
-    {
-        DecodedBtreeInode decoded{};
-        const auto& record = pending_btree_records_[tracked_inode->second];
-        index_valid = !record.tombstone &&
-                      record.kind == BtreeRecordKind::Inode &&
-                      DecodeBtreeInodeRecord(record, decoded) &&
-                      !decoded.is_directory &&
-                      decoded.object_id == object_id;
-    }
-    if (auto offsets_it = pending_btree_file_extent_offsets_by_object_.find(object_id);
-        offsets_it != pending_btree_file_extent_offsets_by_object_.end())
-    {
-        if (const auto record_count_it = pending_btree_file_extent_record_count_by_object_.find(object_id);
-            record_count_it == pending_btree_file_extent_record_count_by_object_.end() ||
-            record_count_it->second != offsets_it->second.size())
-        {
-            index_valid = false;
-        }
-        for (const auto logical_offset : offsets_it->second)
-        {
-            const PendingBtreeExtentKey key{ object_id, logical_offset };
-            const auto extent_it = pending_btree_file_extent_index_.find(key);
-            DecodedBtreeExtent decoded{};
-            if (extent_it == pending_btree_file_extent_index_.end() ||
-                extent_it->second >= pending_btree_records_.size() ||
-                pending_btree_records_[extent_it->second].tombstone ||
-                pending_btree_records_[extent_it->second].kind != BtreeRecordKind::FileExtent ||
-                !DecodeBtreeExtentRecord(pending_btree_records_[extent_it->second], decoded) ||
-                decoded.object_id != object_id ||
-                decoded.logical_offset != logical_offset)
-            {
-                index_valid = false;
-                break;
-            }
-        }
-    }
-    else if (pending_btree_file_extent_record_count_by_object_.contains(object_id))
-    {
-        index_valid = false;
-    }
-    if (index_valid)
-    {
-        return;
-    }
-
-    pending_btree_file_metadata_scan_count_.fetch_add(1, std::memory_order_relaxed);
-
-    const auto is_live_file_metadata_for_object = [&](const BtreeRecord& record)
-    {
-        if (record.tombstone)
-        {
-            return false;
-        }
-
-        if (record.kind == BtreeRecordKind::Inode)
-        {
-            DecodedBtreeInode decoded{};
-            return DecodeBtreeInodeRecord(record, decoded) &&
-                   !decoded.is_directory &&
-                   decoded.object_id == object_id;
-        }
-        if (record.kind == BtreeRecordKind::FileExtent)
-        {
-            DecodedBtreeExtent decoded{};
-            return DecodeBtreeExtentRecord(record, decoded) &&
-                   decoded.object_id == object_id;
-        }
-        return false;
-    };
-
-    bool kept_inode = false;
-    std::unordered_set<std::uint64_t> kept_extent_offsets;
-    if (auto offsets_it = pending_btree_file_extent_offsets_by_object_.find(object_id);
-        offsets_it != pending_btree_file_extent_offsets_by_object_.end())
-    {
-        kept_extent_offsets.reserve(offsets_it->second.size());
-    }
-    std::vector<std::size_t> removal_indices;
-    for (auto it = pending_btree_records_.rbegin(); it != pending_btree_records_.rend();)
-    {
-        if (!is_live_file_metadata_for_object(*it))
-        {
-            ++it;
-            continue;
-        }
-
-        bool keep = false;
-        if (it->kind == BtreeRecordKind::Inode)
-        {
-            keep = !std::exchange(kept_inode, true);
-        }
-        else if (it->kind == BtreeRecordKind::FileExtent)
-        {
-            DecodedBtreeExtent decoded{};
-            keep = DecodeBtreeExtentRecord(*it, decoded) &&
-                   kept_extent_offsets.insert(decoded.logical_offset).second;
-        }
-
-        if (keep)
-        {
-            ++it;
-            continue;
-        }
-
-        const auto record_index = static_cast<std::size_t>(std::distance(
-            pending_btree_records_.begin(),
-            std::next(it).base()));
-        removal_indices.push_back(record_index);
-        ++it;
-    }
-
-    if (!removal_indices.empty())
-    {
-        std::sort(removal_indices.begin(), removal_indices.end());
-        std::size_t removal_cursor = 0;
-        std::size_t output_index = 0;
-        for (std::size_t input_index = 0; input_index < pending_btree_records_.size(); ++input_index)
-        {
-            if (removal_cursor < removal_indices.size() &&
-                removal_indices[removal_cursor] == input_index)
-            {
-                ++removal_cursor;
-                continue;
-            }
-
-            if (output_index != input_index)
-            {
-                pending_btree_records_[output_index] = std::move(pending_btree_records_[input_index]);
-            }
-            ++output_index;
-        }
-        pending_btree_records_.resize(output_index);
-    }
-    RebuildPendingBtreeFileMetadataIndex();
 }
 
 std::uint64_t MetadataStore::AlignExtentBytes(std::uint64_t bytes) const noexcept
@@ -26758,21 +14548,7 @@ bool MetadataStore::ExtentOverlapsReservedMetadata(
         return true;
     }
 
-    // The Apple writer allocates from verified spaceman ownership. Its staging
-    // must not reserve geometry used only by the private checkpoint codec.
-    const bool reserve_private_checkpoint_band = !CanUseAppleTransactionWriter();
-    const auto replay_checkpoint_blocks = reserve_private_checkpoint_band
-        ? ResolveReplayCheckpointBlockIndices() : std::vector<std::uint64_t>{};
-    for (std::uint64_t index = 0; index < block_count; ++index)
-    {
-        const auto block = first_block + index;
-        if (IsReservedMetadataBlock(block, reserve_private_checkpoint_band) ||
-            std::find(replay_checkpoint_blocks.begin(), replay_checkpoint_blocks.end(), block) != replay_checkpoint_blocks.end())
-        {
-            return true;
-        }
-    }
-    return false;
+    return RunTouchesReservedMetadata(first_block, block_count);
 }
 
 bool MetadataStore::ExtentOverlapsLiveAllocation(
@@ -26883,9 +14659,6 @@ std::optional<std::uint64_t> MetadataStore::AdvancePastReservedMetadata(
     }
 
     auto candidate_block = physical_address / block_bytes;
-    const bool reserve_private_checkpoint_band = !CanUseAppleTransactionWriter();
-    const auto replay_checkpoint_blocks = reserve_private_checkpoint_band
-        ? ResolveReplayCheckpointBlockIndices() : std::vector<std::uint64_t>{};
     while (true)
     {
         if (candidate_block > (std::numeric_limits<std::uint64_t>::max() - (required_blocks - 1)))
@@ -26912,8 +14685,7 @@ std::optional<std::uint64_t> MetadataStore::AdvancePastReservedMetadata(
         for (std::uint64_t index = 0; index < required_blocks; ++index)
         {
             const auto block = candidate_block + index;
-            if (IsReservedMetadataBlock(block, reserve_private_checkpoint_band) ||
-                std::find(replay_checkpoint_blocks.begin(), replay_checkpoint_blocks.end(), block) != replay_checkpoint_blocks.end())
+            if (IsReservedMetadataBlock(block))
             {
                 if (block == std::numeric_limits<std::uint64_t>::max())
                 {
@@ -27049,157 +14821,17 @@ bool MetadataStore::SanitizeWorkingFreeExtents()
     {
         return false;
     }
-    if (!SubtractExtentsFromAllocations(live_allocations, pending_spaceman_deallocations_))
+    if (!SubtractExtents(live_allocations, pending_spaceman_deallocations_))
     {
         return false;
     }
 
-    if (!SubtractAllocationsFromFreeExtents(working_spaceman_free_extents_, live_allocations))
+    if (!SubtractExtents(working_spaceman_free_extents_, live_allocations))
     {
         return false;
     }
 
     working_free_extents_sanitized_ = true;
-    return true;
-}
-
-bool MetadataStore::ValidateCommitBlobLocation(
-    std::uint64_t physical_address,
-    std::uint64_t bytes) const
-{
-    if (physical_address == 0 ||
-        bytes < 64 ||
-        bytes > (16ull * 1024ull * 1024ull))
-    {
-        return false;
-    }
-
-    const auto aligned_bytes = AlignExtentBytes(bytes);
-    if (aligned_bytes == 0 ||
-        aligned_bytes != bytes ||
-        physical_address > (std::numeric_limits<std::uint64_t>::max() - aligned_bytes))
-    {
-        return false;
-    }
-
-    const auto block_bytes = static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, block_size_));
-    if ((physical_address % block_bytes) != 0 ||
-        (aligned_bytes % block_bytes) != 0)
-    {
-        return false;
-    }
-
-    if (total_blocks_ != 0)
-    {
-        if (block_size_ == 0 ||
-            total_blocks_ > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return false;
-        }
-
-        const auto container_bytes = total_blocks_ * static_cast<std::uint64_t>(block_size_);
-        if ((physical_address + aligned_bytes) > container_bytes)
-        {
-            return false;
-        }
-    }
-
-    return !ExtentOverlapsReservedMetadata(physical_address, aligned_bytes);
-}
-
-bool MetadataStore::ValidateCommitExtentStage(
-    std::uint64_t physical_address,
-    std::uint64_t bytes) const
-{
-    if (!ValidateCommitBlobLocation(physical_address, bytes))
-    {
-        return false;
-    }
-
-    const auto aligned_bytes = AlignExtentBytes(bytes);
-    const auto index_it = pending_spaceman_allocation_index_.find(physical_address);
-    if (pending_spaceman_allocation_index_.size() != pending_spaceman_allocations_.size() ||
-        index_it == pending_spaceman_allocation_index_.end() ||
-        index_it->second >= pending_spaceman_allocations_.size())
-    {
-        return false;
-    }
-
-    const auto& staged = pending_spaceman_allocations_[index_it->second];
-    if (staged.physical_address != physical_address ||
-        staged.bytes != aligned_bytes)
-    {
-        return false;
-    }
-
-    const auto extent_end = physical_address + aligned_bytes;
-    const auto overlaps_candidate = [&](const SpacemanAllocation& allocation)
-    {
-        if (allocation.bytes == 0 ||
-            allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-        {
-            return true;
-        }
-
-        const auto allocation_end = allocation.physical_address + allocation.bytes;
-        return physical_address < allocation_end && allocation.physical_address < extent_end;
-    };
-
-    for (const auto& allocation : committed_spaceman_allocations_)
-    {
-        if (overlaps_candidate(allocation))
-        {
-            return false;
-        }
-    }
-
-    for (const auto& allocation : pending_spaceman_allocations_)
-    {
-        if (allocation.physical_address == physical_address &&
-            allocation.bytes == aligned_bytes)
-        {
-            continue;
-        }
-        if (overlaps_candidate(allocation))
-        {
-            return false;
-        }
-    }
-
-    for (const auto& free_extent : working_spaceman_free_extents_)
-    {
-        if (free_extent.bytes == 0 ||
-            free_extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - free_extent.bytes))
-        {
-            return false;
-        }
-
-        const auto free_end = free_extent.physical_address + free_extent.bytes;
-        if (physical_address < free_end && free_extent.physical_address < extent_end)
-        {
-            return false;
-        }
-    }
-
-    commit_extent_fast_validation_count_.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool MetadataStore::IsLegacyFixtureFallbackAllowedForCurrentContext() const noexcept
-{
-    return context_.allow_legacy_scaffold_for_fixtures &&
-           IsFixtureImagePath(context_.device_path);
-}
-
-bool MetadataStore::RequiresCanonicalNonFixtureCommitPath() const noexcept
-{
-    if (IsFixtureImagePath(context_.device_path))
-    {
-        return false;
-    }
-
-    // All non-fixture media uses canonical commit/replay semantics. Fixture-only
-    // compatibility controls must never relax production non-fixture safety paths.
     return true;
 }
 
@@ -27246,2087 +14878,11 @@ bool MetadataStore::CanUseAppleTransactionWriter(
         return fail(L"NativeAppleTransactionVolumeMissing");
     }
     std::string feature_error;
-    if (context_.allow_native_snapshot_runtime && volume->superblock.role_raw == 0x0180)
-    {
-        const auto* historical = BackupNoIoWriterScope::Find(this);
-        if ((!device_->IsRegularFile() || context_.device_offset_bytes != 0) && !historical)
-            return fail(L"BackupWriterRequiresOrdinaryWholeImage");
-        MetadataStoreDeviceSource source(*device_, &checkpoint.container.superblock);
-        if (!ValidateBackupImageWriterProfile(historical ? *historical : source,
-                checkpoint, context_.volume_object_id, feature_error))
-            return fail(std::wstring(feature_error.begin(), feature_error.end()));
-        return true;
-    }
     if (!CheckAppleVolumeWriteFeatures(checkpoint.container.superblock,
             volume->superblock, feature_error))
     {
         return fail(std::wstring(feature_error.begin(), feature_error.end()));
     }
-    return true;
-}
-
-bool MetadataStore::CanLoadNativeCheckpointXid(std::uint64_t persisted_xid) const noexcept
-{
-    if (persisted_xid <= loaded_superblock_checkpoint_xid_)
-    {
-        return true;
-    }
-
-    if (replay_checkpoint_load_xid_.has_value())
-    {
-        return persisted_xid == replay_checkpoint_load_xid_.value();
-    }
-
-    if (IsLikelyRawDevicePath(context_.device_path))
-    {
-        return false;
-    }
-
-    if (!RequiresCanonicalNonFixtureCommitPath() ||
-        loaded_superblock_checkpoint_xid_ == std::numeric_limits<std::uint64_t>::max())
-    {
-        return false;
-    }
-
-    return persisted_xid == (loaded_superblock_checkpoint_xid_ + 1);
-}
-
-bool MetadataStore::ShouldAcceptScaffoldCommitBlobForCurrentContext() const noexcept
-{
-    const auto is_fixture_image = IsFixtureImagePath(context_.device_path);
-    if (!is_fixture_image)
-    {
-        // Legacy scaffold replay compatibility is fixture-only.
-        return false;
-    }
-
-    if (!IsLegacyFixtureFallbackAllowedForCurrentContext())
-    {
-        return false;
-    }
-
-    // Fixture media keeps legacy scaffold replay compatibility to recover older
-    // interrupted fixture commits during test/image migration workflows.
-    return legacy_fixture_fallback_used_ || is_fixture_image;
-}
-
-bool MetadataStore::ShouldUseScaffoldCommitBlobForCurrentContext() const noexcept
-{
-    const auto is_fixture_image = IsFixtureImagePath(context_.device_path);
-    if (!is_fixture_image)
-    {
-        // Non-fixture commits always emit canonical commit blobs. Relaxed
-        // compatibility flags only affect replay acceptance for fixture/debug flows.
-        return false;
-    }
-
-    return IsLegacyFixtureFallbackAllowedForCurrentContext() &&
-           legacy_fixture_fallback_used_;
-}
-
-void MetadataStore::SyncCommitBlobTelemetryWithMode() noexcept
-{
-    uses_scaffold_commit_blob_ = ShouldUseScaffoldCommitBlobForCurrentContext();
-    if (context_.shared_container_session)
-    {
-        last_commit_blob_magic_ = uses_scaffold_commit_blob_
-            ? "APFSRWSCAFF4"
-            : "APFSRWCANON4";
-    }
-    else
-    {
-        last_commit_blob_magic_ = uses_scaffold_commit_blob_
-            ? "APFSRWSCAFF3"
-            : "APFSRWCANON3";
-    }
-}
-
-bool MetadataStore::ValidateReplayCommitBlobCandidate(
-    std::uint64_t physical_address,
-    std::uint64_t bytes,
-    std::uint64_t expected_source_xid,
-    std::uint64_t expected_target_xid) const
-{
-    if (!ValidateCommitBlobLocation(physical_address, bytes))
-    {
-        return false;
-    }
-
-    std::vector<std::byte> commit_blob;
-    if (!device_->Read(physical_address, static_cast<std::size_t>(bytes), commit_blob))
-    {
-        return false;
-    }
-    if (commit_blob.size() < static_cast<std::size_t>(bytes))
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 13> kCommitBlobMagicCanonicalV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '3', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV2 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '2', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '3', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicCanonicalV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '4', '\0'
-    };
-    constexpr std::array<char, 13> kCommitBlobMagicScaffoldV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '4', '\0'
-    };
-
-    if (commit_blob.size() < kCommitBlobBaseHeaderBytes)
-    {
-        return false;
-    }
-
-    const auto matches_magic = [&](const std::array<char, 13>& magic) -> bool
-    {
-        for (std::size_t index = 0; index < magic.size(); ++index)
-        {
-            if (std::to_integer<unsigned char>(commit_blob[index]) != static_cast<unsigned char>(magic[index]))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-
-    enum class CommitBlobMagicKind
-    {
-        Unknown,
-        CanonicalV4,
-        CanonicalV3,
-        ScaffoldV4,
-        ScaffoldV3,
-        ScaffoldV2,
-    };
-    const auto detected_magic = [&]() -> CommitBlobMagicKind
-    {
-        if (matches_magic(kCommitBlobMagicCanonicalV4))
-        {
-            return CommitBlobMagicKind::CanonicalV4;
-        }
-        if (matches_magic(kCommitBlobMagicCanonicalV3))
-        {
-            return CommitBlobMagicKind::CanonicalV3;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV4))
-        {
-            return CommitBlobMagicKind::ScaffoldV4;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV3))
-        {
-            return CommitBlobMagicKind::ScaffoldV3;
-        }
-        if (matches_magic(kCommitBlobMagicScaffoldV2))
-        {
-            return CommitBlobMagicKind::ScaffoldV2;
-        }
-        return CommitBlobMagicKind::Unknown;
-    }();
-    if (detected_magic == CommitBlobMagicKind::Unknown)
-    {
-        return false;
-    }
-    const auto require_canonical_replay_candidate = RequiresCanonicalNonFixtureCommitPath();
-    if (require_canonical_replay_candidate &&
-        detected_magic != CommitBlobMagicKind::CanonicalV4 &&
-        detected_magic != CommitBlobMagicKind::CanonicalV3)
-    {
-        return false;
-    }
-    const auto allow_scaffold_commit_blob = ShouldAcceptScaffoldCommitBlobForCurrentContext();
-    if ((detected_magic == CommitBlobMagicKind::ScaffoldV4 ||
-         detected_magic == CommitBlobMagicKind::ScaffoldV3 ||
-         detected_magic == CommitBlobMagicKind::ScaffoldV2) &&
-        !allow_scaffold_commit_blob)
-    {
-        return false;
-    }
-    const bool commit_blob_has_checksum =
-        detected_magic == CommitBlobMagicKind::CanonicalV4 ||
-        detected_magic == CommitBlobMagicKind::CanonicalV3 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV4 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV3;
-    const bool identity_bound =
-        detected_magic == CommitBlobMagicKind::CanonicalV4 ||
-        detected_magic == CommitBlobMagicKind::ScaffoldV4;
-    const auto commit_blob_header_bytes = identity_bound
-        ? kCommitBlobPayloadOffsetV4
-        : commit_blob_has_checksum
-            ? kCommitBlobPayloadOffsetV3
-            : kCommitBlobBaseHeaderBytes;
-    if (commit_blob.size() < commit_blob_header_bytes)
-    {
-        return false;
-    }
-
-    const auto source_xid = ReadLe64(commit_blob, 13);
-    const auto target_xid = ReadLe64(commit_blob, 21);
-    if (source_xid != expected_source_xid ||
-        target_xid != expected_target_xid)
-    {
-        return false;
-    }
-
-    if (identity_bound)
-    {
-        const auto volume_object_id = ReadLe64(
-            commit_blob, kCommitBlobIdentityOffset);
-        const auto read_identity = [&](std::size_t offset)
-        {
-            return std::string(
-                reinterpret_cast<const char*>(commit_blob.data() + offset),
-                kCommitBlobIdentityHexBytes);
-        };
-        const auto container_uuid = read_identity(
-            kCommitBlobIdentityOffset + sizeof(std::uint64_t));
-        const auto volume_uuid = read_identity(
-            kCommitBlobIdentityOffset + sizeof(std::uint64_t) +
-            kCommitBlobIdentityHexBytes);
-        if (!context_.shared_container_session ||
-            volume_object_id != context_.volume_object_id ||
-            container_uuid != context_.container_uuid_hex ||
-            volume_uuid != context_.volume_uuid_hex)
-        {
-            return false;
-        }
-    }
-    else if (context_.shared_container_session)
-    {
-        return false;
-    }
-
-    const auto mutation_count = ReadLe32(commit_blob, 29);
-    const auto object_map_updates = ReadLe32(commit_blob, 33);
-    const auto spaceman_allocations = ReadLe32(commit_blob, 37);
-    const auto spaceman_deallocations = ReadLe32(commit_blob, 41);
-    const auto btree_records = ReadLe32(commit_blob, 45);
-
-    const auto mutation_component_total =
-        static_cast<std::uint64_t>(object_map_updates) +
-        static_cast<std::uint64_t>(spaceman_allocations) +
-        static_cast<std::uint64_t>(spaceman_deallocations) +
-        static_cast<std::uint64_t>(btree_records);
-    if (mutation_count == 0 || mutation_component_total == 0 ||
-        mutation_count > mutation_component_total)
-    {
-        return false;
-    }
-
-    const auto commit_blob_payload_checksum =
-        commit_blob_has_checksum ? ReadLe32(commit_blob, kCommitBlobChecksumOffset) : 0;
-    const auto payload_capacity = static_cast<std::uint64_t>(commit_blob.size() - commit_blob_header_bytes);
-    const auto checked_multiply = [](std::uint32_t value, std::uint64_t unit_bytes, std::uint64_t& out_bytes) -> bool
-    {
-        if (unit_bytes == 0)
-        {
-            out_bytes = 0;
-            return true;
-        }
-        if (value > (std::numeric_limits<std::uint64_t>::max() / unit_bytes))
-        {
-            return false;
-        }
-        out_bytes = static_cast<std::uint64_t>(value) * unit_bytes;
-        return true;
-    };
-    const auto checked_add = [](std::uint64_t lhs, std::uint64_t rhs, std::uint64_t& out_sum) -> bool
-    {
-        if (lhs > (std::numeric_limits<std::uint64_t>::max() - rhs))
-        {
-            return false;
-        }
-        out_sum = lhs + rhs;
-        return true;
-    };
-
-    std::uint64_t object_map_min_bytes = 0;
-    std::uint64_t spaceman_allocation_min_bytes = 0;
-    std::uint64_t spaceman_deallocation_min_bytes = 0;
-    std::uint64_t btree_min_bytes = 0;
-    if (!checked_multiply(object_map_updates, 32ull, object_map_min_bytes) ||
-        !checked_multiply(spaceman_allocations, 16ull, spaceman_allocation_min_bytes) ||
-        !checked_multiply(spaceman_deallocations, 16ull, spaceman_deallocation_min_bytes) ||
-        !checked_multiply(btree_records, 17ull, btree_min_bytes))
-    {
-        return false;
-    }
-    std::uint64_t minimum_payload_bytes = 0;
-    if (!checked_add(object_map_min_bytes, spaceman_allocation_min_bytes, minimum_payload_bytes) ||
-        !checked_add(minimum_payload_bytes, spaceman_deallocation_min_bytes, minimum_payload_bytes) ||
-        !checked_add(minimum_payload_bytes, btree_min_bytes, minimum_payload_bytes))
-    {
-        return false;
-    }
-    if (minimum_payload_bytes > payload_capacity)
-    {
-        return false;
-    }
-
-    std::unordered_set<std::uint64_t> parsed_object_map_object_ids;
-    struct ReplayExtent
-    {
-        std::uint64_t physical_address = 0;
-        std::uint64_t bytes = 0;
-    };
-    std::vector<ReplayExtent> parsed_spaceman_allocations;
-    std::vector<ReplayExtent> parsed_spaceman_deallocations;
-    try
-    {
-        parsed_object_map_object_ids.reserve(object_map_updates);
-        parsed_spaceman_allocations.reserve(spaceman_allocations);
-        parsed_spaceman_deallocations.reserve(spaceman_deallocations);
-    }
-    catch (...)
-    {
-        return false;
-    }
-
-    std::size_t cursor = commit_blob_header_bytes;
-    const auto advance = [&](std::uint64_t delta_bytes) -> bool
-    {
-        if (delta_bytes > (std::numeric_limits<std::size_t>::max() - cursor))
-        {
-            return false;
-        }
-        const auto next = cursor + static_cast<std::size_t>(delta_bytes);
-        if (next > commit_blob.size())
-        {
-            return false;
-        }
-        cursor = next;
-        return true;
-    };
-
-    for (std::uint32_t index = 0; index < object_map_updates; ++index)
-    {
-        if (cursor > commit_blob.size() || 32 > (commit_blob.size() - cursor))
-        {
-            return false;
-        }
-        const auto object_id = ReadLe64(commit_blob, cursor + 0);
-        const auto object_physical = ReadLe64(commit_blob, cursor + 8);
-        const auto object_logical = ReadLe64(commit_blob, cursor + 16);
-        const auto object_xid = ReadLe64(commit_blob, cursor + 24);
-        cursor += 32;
-        if (object_id == 0 ||
-            object_xid != expected_target_xid ||
-            ((object_physical == 0) != (object_logical == 0)))
-        {
-            return false;
-        }
-        if (!parsed_object_map_object_ids.insert(object_id).second)
-        {
-            return false;
-        }
-    }
-
-    for (std::uint32_t index = 0; index < spaceman_allocations; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return false;
-        }
-        const auto allocation_address = ReadLe64(commit_blob, cursor + 0);
-        const auto allocation_bytes = ReadLe64(commit_blob, cursor + 8);
-        cursor += 16;
-        if (allocation_address == 0 || allocation_bytes == 0)
-        {
-            return false;
-        }
-        const auto aligned_bytes = AlignExtentBytes(allocation_bytes);
-        if (aligned_bytes == 0 ||
-            aligned_bytes != allocation_bytes ||
-            ExtentOverlapsReservedMetadata(allocation_address, allocation_bytes))
-        {
-            return false;
-        }
-        parsed_spaceman_allocations.push_back({allocation_address, allocation_bytes});
-    }
-
-    for (std::uint32_t index = 0; index < spaceman_deallocations; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return false;
-        }
-        const auto deallocation_address = ReadLe64(commit_blob, cursor + 0);
-        const auto deallocation_bytes = ReadLe64(commit_blob, cursor + 8);
-        cursor += 16;
-        if (deallocation_address == 0 || deallocation_bytes == 0)
-        {
-            return false;
-        }
-        const auto aligned_bytes = AlignExtentBytes(deallocation_bytes);
-        if (aligned_bytes == 0 || aligned_bytes != deallocation_bytes)
-        {
-            return false;
-        }
-        parsed_spaceman_deallocations.push_back({deallocation_address, deallocation_bytes});
-    }
-
-    for (std::uint32_t index = 0; index < btree_records; ++index)
-    {
-        if (cursor > commit_blob.size() || 16 > (commit_blob.size() - cursor))
-        {
-            return false;
-        }
-
-        const auto kind_value = ReadLe32(commit_blob, cursor + 0);
-        const auto tombstone_flag = ReadLe32(commit_blob, cursor + 4);
-        const auto key_size = ReadLe32(commit_blob, cursor + 8);
-        const auto value_size = ReadLe32(commit_blob, cursor + 12);
-        cursor += 16;
-
-        if (kind_value < static_cast<std::uint32_t>(BtreeRecordKind::Inode) ||
-            kind_value > static_cast<std::uint32_t>(BtreeRecordKind::FileExtent) ||
-            tombstone_flag > 1)
-        {
-            return false;
-        }
-
-        const auto payload_size = static_cast<std::uint64_t>(key_size) + static_cast<std::uint64_t>(value_size);
-        const auto key_offset = cursor;
-        if (!advance(payload_size))
-        {
-            return false;
-        }
-        if (key_size == 0)
-        {
-            return false;
-        }
-        if (std::to_integer<unsigned char>(commit_blob[key_offset]) != static_cast<unsigned char>(kind_value))
-        {
-            return false;
-        }
-    }
-
-    const auto validate_no_overlap = [](std::vector<ReplayExtent>& extents) -> bool
-    {
-        if (extents.empty())
-        {
-            return true;
-        }
-
-        std::sort(
-            extents.begin(),
-            extents.end(),
-            [](const ReplayExtent& lhs, const ReplayExtent& rhs)
-            {
-                if (lhs.physical_address == rhs.physical_address)
-                {
-                    return lhs.bytes < rhs.bytes;
-                }
-                return lhs.physical_address < rhs.physical_address;
-            });
-
-        std::optional<std::uint64_t> previous_end;
-        for (const auto& extent : extents)
-        {
-            if (extent.physical_address == 0 || extent.bytes == 0)
-            {
-                return false;
-            }
-            if (extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-            {
-                return false;
-            }
-            const auto extent_end = extent.physical_address + extent.bytes;
-            if (previous_end.has_value() && extent.physical_address < previous_end.value())
-            {
-                return false;
-            }
-            previous_end = extent_end;
-        }
-        return true;
-    };
-
-    if (!validate_no_overlap(parsed_spaceman_allocations) ||
-        !validate_no_overlap(parsed_spaceman_deallocations))
-    {
-        return false;
-    }
-
-    if (!parsed_spaceman_allocations.empty() && !parsed_spaceman_deallocations.empty())
-    {
-        std::size_t allocation_index = 0;
-        std::size_t deallocation_index = 0;
-        while (allocation_index < parsed_spaceman_allocations.size() &&
-               deallocation_index < parsed_spaceman_deallocations.size())
-        {
-            const auto& allocation = parsed_spaceman_allocations[allocation_index];
-            const auto& deallocation = parsed_spaceman_deallocations[deallocation_index];
-            const auto allocation_end = allocation.physical_address + allocation.bytes;
-            const auto deallocation_end = deallocation.physical_address + deallocation.bytes;
-
-            if (allocation_end <= deallocation.physical_address)
-            {
-                ++allocation_index;
-                continue;
-            }
-            if (deallocation_end <= allocation.physical_address)
-            {
-                ++deallocation_index;
-                continue;
-            }
-
-            if (allocation.physical_address == deallocation.physical_address &&
-                allocation.bytes == deallocation.bytes)
-            {
-                ++allocation_index;
-                ++deallocation_index;
-                continue;
-            }
-
-            if (allocation.physical_address < deallocation_end &&
-                deallocation.physical_address < allocation_end)
-            {
-                return false;
-            }
-        }
-    }
-
-    if (commit_blob_has_checksum)
-    {
-        const auto payload_bytes = cursor - kCommitBlobIdentityOffset;
-        const auto computed_payload_checksum = UpdateFnv1a(
-            kCheckpointChecksumSeed,
-            commit_blob.data() + static_cast<std::vector<std::byte>::difference_type>(kCommitBlobIdentityOffset),
-            payload_bytes);
-        if (commit_blob_payload_checksum != computed_payload_checksum)
-        {
-            return false;
-        }
-    }
-
-    if (cursor > commit_blob.size())
-    {
-        return false;
-    }
-    for (std::size_t index = cursor; index < commit_blob.size(); ++index)
-    {
-        if (commit_blob[index] != std::byte{0})
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool MetadataStore::ValidatePendingCommitState(
-    bool validate_inode_graphs,
-    bool validate_projected_btree_state) const
-{
-    const auto record_failure = [this](
-        std::wstring_view reason,
-        std::uint64_t object_id,
-        std::wstring detail) -> bool
-    {
-        TracePendingCommitFailure(reason, object_id);
-        last_commit_failure_reason_.assign(reason);
-        last_commit_failure_detail_ = std::move(detail);
-        last_commit_failure_object_id_ = object_id == 0
-            ? std::nullopt
-            : std::optional<std::uint64_t>(object_id);
-        return false;
-    };
-    const auto fail_pending = [&](std::wstring_view reason, std::uint64_t object_id = 0) -> bool
-    {
-        return record_failure(reason, object_id, {});
-    };
-
-    if (pending_mutations_.empty())
-    {
-        return fail_pending(L"NoPendingMutations");
-    }
-    if (validate_inode_graphs)
-    {
-        if (!ValidateInodeGraphState(
-                committed_inodes_,
-                committed_path_index_,
-                committed_directory_links_,
-                /*require_root_object=*/true))
-        {
-            return fail_pending(L"CommittedInodeGraph");
-        }
-        if (!ValidateInodeGraphState(
-                working_inodes_,
-                working_path_index_,
-                working_directory_links_,
-                /*require_root_object=*/true))
-        {
-            return fail_pending(L"WorkingInodeGraph");
-        }
-    }
-
-    std::optional<std::uint64_t> container_bytes;
-    if (total_blocks_ != 0)
-    {
-        if (block_size_ == 0 ||
-            total_blocks_ > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-        {
-            return fail_pending(L"ContainerSizeOverflow");
-        }
-        container_bytes = total_blocks_ * static_cast<std::uint64_t>(block_size_);
-    }
-
-    const auto is_valid_extent = [this, &container_bytes](const SpacemanAllocation& extent) -> bool
-    {
-        if (extent.physical_address == 0 || extent.bytes == 0)
-        {
-            return false;
-        }
-        if (ExtentOverlapsReservedMetadata(extent.physical_address, extent.bytes))
-        {
-            return false;
-        }
-        if (AlignExtentBytes(extent.bytes) != extent.bytes)
-        {
-            return false;
-        }
-        if (extent.physical_address > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-        {
-            return false;
-        }
-        if (container_bytes.has_value() && (extent.physical_address + extent.bytes) > container_bytes.value())
-        {
-            return false;
-        }
-        return true;
-    };
-
-    const auto overlaps = [](const SpacemanAllocation& lhs, const SpacemanAllocation& rhs) -> bool
-    {
-        const auto lhs_begin = lhs.physical_address;
-        const auto lhs_end = lhs.physical_address + lhs.bytes;
-        const auto rhs_begin = rhs.physical_address;
-        const auto rhs_end = rhs.physical_address + rhs.bytes;
-        return lhs_begin < rhs_end && rhs_begin < lhs_end;
-    };
-
-    std::vector<SpacemanAllocation> sorted_committed_allocations_storage;
-    const std::vector<SpacemanAllocation>* sorted_committed_allocations = &committed_spaceman_allocations_;
-    bool pending_allocation_validation_can_use_sorted =
-        SpacemanExtentsAreSortedNonOverlapping(committed_spaceman_allocations_);
-    const bool committed_sorted_reused = pending_allocation_validation_can_use_sorted;
-    if (!pending_allocation_validation_can_use_sorted)
-    {
-        sorted_committed_allocations_storage = committed_spaceman_allocations_;
-        pending_allocation_validation_can_use_sorted =
-            SortNonOverlappingSpacemanExtents(sorted_committed_allocations_storage);
-        sorted_committed_allocations = &sorted_committed_allocations_storage;
-    }
-
-    std::map<std::uint64_t, std::uint64_t> committed_allocation_index;
-    bool committed_allocation_index_built = false;
-    bool committed_allocation_index_complete = false;
-    const auto ensure_committed_allocation_index = [&]() -> bool
-    {
-        if (committed_allocation_index_built)
-        {
-            return committed_allocation_index_complete;
-        }
-
-        committed_allocation_index_built = true;
-        committed_allocation_index_complete = true;
-        pending_allocation_validation_committed_index_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& allocation : committed_spaceman_allocations_)
-        {
-            if (!committed_allocation_index.emplace(allocation.physical_address, allocation.bytes).second)
-            {
-                committed_allocation_index_complete = false;
-            }
-        }
-        return committed_allocation_index_complete;
-    };
-
-    const auto pending_allocation_contains_bytes = [&](std::uint64_t physical_address, std::uint64_t bytes) -> bool
-    {
-        if (physical_address == 0 || bytes == 0 ||
-            physical_address > (std::numeric_limits<std::uint64_t>::max() - bytes) ||
-            pending_spaceman_allocation_index_.size() != pending_spaceman_allocations_.size())
-        {
-            return false;
-        }
-
-        auto index_it = pending_spaceman_allocation_index_.upper_bound(physical_address);
-        if (index_it == pending_spaceman_allocation_index_.begin())
-        {
-            return false;
-        }
-        --index_it;
-        if (index_it->second >= pending_spaceman_allocations_.size())
-        {
-            return false;
-        }
-
-        const auto& allocation = pending_spaceman_allocations_[index_it->second];
-        return allocation.physical_address == index_it->first &&
-               PhysicalRangeContains(allocation.physical_address, allocation.bytes, physical_address, bytes);
-    };
-
-    const auto committed_allocation_contains_bytes = [&](std::uint64_t physical_address, std::uint64_t bytes) -> bool
-    {
-        if (physical_address == 0 || bytes == 0 ||
-            physical_address > (std::numeric_limits<std::uint64_t>::max() - bytes))
-        {
-            return false;
-        }
-
-        if (pending_allocation_validation_can_use_sorted)
-        {
-            auto index_it = std::upper_bound(
-                sorted_committed_allocations->begin(),
-                sorted_committed_allocations->end(),
-                physical_address,
-                [](std::uint64_t physical_address, const SpacemanAllocation& candidate)
-                {
-                    return physical_address < candidate.physical_address;
-                });
-            if (index_it == sorted_committed_allocations->begin())
-            {
-                return false;
-            }
-            --index_it;
-            return PhysicalRangeContains(
-                index_it->physical_address,
-                index_it->bytes,
-                physical_address,
-                bytes);
-        }
-
-        if (ensure_committed_allocation_index())
-        {
-            auto index_it = committed_allocation_index.upper_bound(physical_address);
-            if (index_it == committed_allocation_index.begin())
-            {
-                return false;
-            }
-            --index_it;
-            return PhysicalRangeContains(index_it->first, index_it->second, physical_address, bytes);
-        }
-
-        for (const auto& allocation : committed_spaceman_allocations_)
-        {
-            if (PhysicalRangeContains(allocation.physical_address, allocation.bytes, physical_address, bytes))
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    const auto has_pending_allocation_for_physical = [&](std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-    {
-        if (physical_address == 0 || logical_size == 0)
-        {
-            return false;
-        }
-
-        const auto required_bytes = AlignExtentBytes(logical_size);
-        if (required_bytes == 0)
-        {
-            return false;
-        }
-
-        return pending_allocation_contains_bytes(physical_address, required_bytes);
-    };
-    const auto has_recovered_extent_coverage = [this](std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-    {
-        if (!context_.allow_raw_physical_write ||
-            physical_address == 0 ||
-            logical_size == 0)
-        {
-            return false;
-        }
-
-        const auto required_bytes = AlignExtentBytes(logical_size);
-        if (required_bytes == 0 ||
-            physical_address > (std::numeric_limits<std::uint64_t>::max() - required_bytes))
-        {
-            return false;
-        }
-
-        for (const auto& [_, extents] : committed_read_extents_)
-        {
-            for (const auto& extent : extents)
-            {
-                if (ConservativePhysicalRangeContains(
-                        extent.physical_address,
-                        extent.bytes,
-                        physical_address,
-                        required_bytes,
-                        block_size_))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    };
-
-    const auto has_committed_allocation_for_physical = [&](std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-    {
-        if (physical_address == 0 || logical_size == 0)
-        {
-            return false;
-        }
-
-        const auto required_bytes = AlignExtentBytes(logical_size);
-        if (required_bytes == 0)
-        {
-            return false;
-        }
-
-        return committed_allocation_contains_bytes(physical_address, required_bytes);
-    };
-    const auto has_allocation_for_physical = [&](std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-    {
-        return has_pending_allocation_for_physical(physical_address, logical_size) ||
-               has_committed_allocation_for_physical(physical_address, logical_size);
-    };
-
-    const auto describe_extent_coverage = [&](std::uint64_t physical_address, std::uint64_t extent_bytes)
-    {
-        const auto aligned_bytes = AlignExtentBytes(extent_bytes);
-        const auto find_covering = [&](const std::vector<SpacemanAllocation>& allocations)
-            -> std::optional<SpacemanAllocation>
-        {
-            for (const auto& allocation : allocations)
-            {
-                if (PhysicalRangeContains(
-                        allocation.physical_address,
-                        allocation.bytes,
-                        physical_address,
-                        aligned_bytes))
-                {
-                    return allocation;
-                }
-            }
-            return std::nullopt;
-        };
-        const auto pending_cover = find_covering(pending_spaceman_allocations_);
-        const auto committed_cover = find_covering(committed_spaceman_allocations_);
-        const auto recovered_cover = [&]() -> std::optional<FileExtent>
-        {
-            for (const auto& [_, extents] : committed_read_extents_)
-            {
-                for (const auto& extent : extents)
-                {
-                    if (ConservativePhysicalRangeContains(
-                            extent.physical_address,
-                            extent.bytes,
-                            physical_address,
-                            aligned_bytes,
-                            block_size_))
-                    {
-                        return extent;
-                    }
-                }
-            }
-            return std::nullopt;
-        }();
-
-        std::wstring detail = L"physical=" + std::to_wstring(physical_address) +
-            L",extentBytes=" + std::to_wstring(extent_bytes) +
-            L",alignedBytes=" + std::to_wstring(aligned_bytes) +
-            L",pendingAllocations=" + std::to_wstring(pending_spaceman_allocations_.size()) +
-            L",committedAllocations=" + std::to_wstring(committed_spaceman_allocations_.size()) +
-            L",pendingExtentObjects=" + std::to_wstring(pending_read_extent_updates_.size()) +
-            L",workingExtentObjects=" + std::to_wstring(working_read_extents_.size()) +
-            L",recoveredExtentObjects=" + std::to_wstring(committed_read_extents_.size());
-        const auto append_coverage = [&](std::wstring_view label, const auto& coverage)
-        {
-            detail.append(L",");
-            detail.append(label);
-            if (coverage.has_value())
-            {
-                detail.append(L"=");
-                detail.append(std::to_wstring(coverage->physical_address));
-                detail.append(L"/");
-                detail.append(std::to_wstring(coverage->bytes));
-            }
-            else
-            {
-                detail.append(L"none");
-            }
-        };
-        append_coverage(L"pendingCover", pending_cover);
-        append_coverage(L"committedCover", committed_cover);
-        append_coverage(L"recoveredCover", recovered_cover);
-        return detail;
-    };
-
-    if (pending_object_map_update_index_.size() != pending_object_map_updates_.size())
-    {
-        return fail_pending(L"PendingObjectMapIndexMismatch");
-    }
-    for (std::size_t index = 0; index < pending_object_map_updates_.size(); ++index)
-    {
-        const auto& update = pending_object_map_updates_[index];
-        if (update.object_id == 0 ||
-            update.xid != checkpoint_xid_ + 1)
-        {
-            return fail_pending(L"PendingObjectMapInvalid", update.object_id);
-        }
-
-        const auto indexed_update = pending_object_map_update_index_.find(update.object_id);
-        if (indexed_update == pending_object_map_update_index_.end() ||
-            indexed_update->second != index)
-        {
-            return fail_pending(L"PendingObjectMapIndexMismatch", update.object_id);
-        }
-    }
-    const bool fresh_ingest_overlay_preflight =
-        !validate_inode_graphs &&
-        !validate_projected_btree_state &&
-        PendingMutationsCanSkipPreflightProjectedBtreeValidation();
-
-    const auto pending_object_map_update_for = [&](std::uint64_t object_id) -> const ObjectMapUpdate*
-    {
-        const auto pending = pending_object_map_update_index_.find(object_id);
-        if (pending == pending_object_map_update_index_.end())
-        {
-            return nullptr;
-        }
-        if (pending->second >= pending_object_map_updates_.size())
-        {
-            return nullptr;
-        }
-        commit_object_map_preflight_index_lookup_count_.fetch_add(1, std::memory_order_relaxed);
-        return &pending_object_map_updates_[pending->second];
-    };
-    const auto effective_object_map_update_for = [&](std::uint64_t object_id) -> const ObjectMapUpdate*
-    {
-        if (const auto* pending = pending_object_map_update_for(object_id); pending != nullptr)
-        {
-            return HasPhysicalObjectMapping(*pending) ? pending : nullptr;
-        }
-
-        const auto committed = committed_object_map_.find(object_id);
-        return committed == committed_object_map_.end() ? nullptr : &committed->second;
-    };
-    const auto effective_read_extents_for = [&](std::uint64_t object_id) -> const std::vector<FileExtent>*
-    {
-        const auto pending = pending_read_extent_updates_.find(object_id);
-        if (pending != pending_read_extent_updates_.end())
-        {
-            return pending->second.empty() ? nullptr : &pending->second;
-        }
-
-        if (const auto* pending_object = pending_object_map_update_for(object_id);
-            pending_object != nullptr &&
-            !HasPhysicalObjectMapping(*pending_object))
-        {
-            return nullptr;
-        }
-
-        const auto committed = committed_read_extents_.find(object_id);
-        return committed == committed_read_extents_.end() ? nullptr : &committed->second;
-    };
-    const auto append_object_map_entry = [](std::vector<ApfsObjectMapEntry>& entries, const ObjectMapUpdate& update)
-    {
-        if (!HasPhysicalObjectMapping(update))
-        {
-            return;
-        }
-        entries.push_back(
-            {
-                update.object_id,
-                update.physical_address,
-                update.logical_size,
-                update.xid,
-            });
-    };
-
-    const auto committed_read_extents_cover_inode =
-        [&](std::uint64_t object_id, std::uint64_t physical_address, std::uint64_t logical_size) -> bool
-    {
-        if (object_id == 0 || physical_address == 0 || logical_size == 0)
-        {
-            return false;
-        }
-
-        const auto* extents_for_object = effective_read_extents_for(object_id);
-        if (extents_for_object == nullptr)
-        {
-            return false;
-        }
-
-        const auto inode_it = working_inodes_.find(object_id);
-        if (inode_it == working_inodes_.end() ||
-            inode_it->second.is_directory ||
-            inode_it->second.data_physical_address != physical_address ||
-            inode_it->second.logical_size != logical_size)
-        {
-            return false;
-        }
-
-        const auto* extents = extents_for_object;
-        if (!HasLogicalExtentCoverage(*extents, logical_size))
-        {
-            return false;
-        }
-
-        for (const auto& extent : *extents)
-        {
-            if (extent.physical_address == 0 || extent.bytes == 0)
-            {
-                continue;
-            }
-            if (!has_allocation_for_physical(extent.physical_address, extent.bytes) &&
-                !has_recovered_extent_coverage(extent.physical_address, extent.bytes))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    };
-    const auto canonical_extents_for_inode = [&](const InodeRecord& inode) -> std::optional<std::vector<FileExtent>>
-    {
-        if (inode.is_directory ||
-            inode.logical_size == 0 ||
-            inode.data_physical_address == 0)
-        {
-            return std::nullopt;
-        }
-
-        const auto* extents_for_object = effective_read_extents_for(inode.object_id);
-        if (extents_for_object == nullptr)
-        {
-            return std::vector<FileExtent>{ FileExtent{ 0, inode.data_physical_address, inode.logical_size } };
-        }
-
-        const auto* extents = extents_for_object;
-        const auto has_pending_extent_update = pending_read_extent_updates_.contains(inode.object_id);
-        if (HasLogicalExtentCoverage(*extents, inode.logical_size) &&
-            !extents->empty() &&
-            extents->front().logical_offset == 0 &&
-            extents->front().physical_address == inode.data_physical_address)
-        {
-            return *extents;
-        }
-
-        if (has_pending_extent_update)
-        {
-            return std::nullopt;
-        }
-
-        return std::vector<FileExtent>{ FileExtent{ 0, inode.data_physical_address, inode.logical_size } };
-    };
-    const auto has_projection_only_read_coverage = [&](const InodeRecord& inode) -> bool
-    {
-        if (inode.is_directory ||
-            inode.logical_size == 0 ||
-            inode.data_physical_address != 0)
-        {
-            return false;
-        }
-
-        const auto* extents_for_object = effective_read_extents_for(inode.object_id);
-        if (extents_for_object == nullptr)
-        {
-            return false;
-        }
-
-        const auto* extents = extents_for_object;
-        std::uint64_t covered_until = 0;
-        for (const auto& extent : *extents)
-        {
-            if (extent.bytes == 0 ||
-                extent.logical_offset != covered_until ||
-                extent.logical_offset > (std::numeric_limits<std::uint64_t>::max() - extent.bytes))
-            {
-                return false;
-            }
-
-            covered_until = extent.logical_offset + extent.bytes;
-            if (covered_until >= inode.logical_size)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    };
-
-    if (fresh_ingest_overlay_preflight)
-    {
-        bool pending_physical_addresses_are_ordered = true;
-        bool have_previous_pending_physical_address = false;
-        std::uint64_t previous_pending_physical_address = 0;
-        for (const auto& update : pending_object_map_updates_)
-        {
-            const auto object_id = update.object_id;
-            if (!pending_close_delay_created_file_object_ids_.contains(object_id))
-            {
-                return fail_pending(L"FreshIngestObjectMapUnexpectedObject", object_id);
-            }
-            if (committed_object_map_.contains(object_id))
-            {
-                return fail_pending(L"FreshIngestObjectMapOverwritesCommitted", object_id);
-            }
-            if ((update.physical_address == 0) != (update.logical_size == 0))
-            {
-                return fail_pending(L"FreshIngestObjectMapInvalidMapping", object_id);
-            }
-            if (update.physical_address != 0 &&
-                pending_physical_addresses_are_ordered &&
-                have_previous_pending_physical_address &&
-                update.physical_address <= previous_pending_physical_address)
-            {
-                pending_physical_addresses_are_ordered = false;
-            }
-            if (update.physical_address != 0)
-            {
-                previous_pending_physical_address = update.physical_address;
-                have_previous_pending_physical_address = true;
-            }
-            if (HasPhysicalObjectMapping(update))
-            {
-                const auto inode_it = working_inodes_.find(object_id);
-                const bool update_matches_working_inode =
-                    inode_it != working_inodes_.end() &&
-                    !inode_it->second.is_directory &&
-                    inode_it->second.logical_size == update.logical_size &&
-                    inode_it->second.data_physical_address == update.physical_address;
-                if (!update_matches_working_inode)
-                {
-                    return fail_pending(L"FreshIngestObjectMapMissingExtentCoverage", object_id);
-                }
-                const auto canonical_extents = canonical_extents_for_inode(inode_it->second);
-                if (!canonical_extents.has_value())
-                {
-                    return fail_pending(L"FreshIngestObjectMapMissingExtentCoverage", object_id);
-                }
-                for (const auto& extent : canonical_extents.value())
-                {
-                    if (extent.physical_address != 0 &&
-                        extent.bytes != 0 &&
-                        !has_pending_allocation_for_physical(extent.physical_address, extent.bytes) &&
-                        !has_recovered_extent_coverage(extent.physical_address, extent.bytes))
-                    {
-                        return fail_pending(L"FreshIngestObjectMapMissingAllocation", object_id);
-                    }
-                }
-            }
-        }
-        if (pending_physical_addresses_are_ordered)
-        {
-            commit_fresh_ingest_physical_order_fast_path_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        else
-        {
-            std::unordered_set<std::uint64_t> pending_physical_addresses;
-            pending_physical_addresses.reserve(pending_object_map_updates_.size());
-            for (const auto& update : pending_object_map_updates_)
-            {
-                if (update.physical_address != 0 &&
-                    !pending_physical_addresses.insert(update.physical_address).second)
-                {
-                    return fail_pending(L"FreshIngestObjectMapDuplicatePhysical", update.object_id);
-                }
-            }
-            commit_fresh_ingest_physical_set_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        commit_fresh_ingest_overlay_preflight_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        std::vector<ApfsObjectMapEntry> effective_object_entries;
-        effective_object_entries.reserve(
-            committed_object_map_.size() + pending_object_map_updates_.size());
-        for (const auto& [object_id, update] : committed_object_map_)
-        {
-            if (pending_object_map_update_for(object_id) != nullptr)
-            {
-                continue;
-            }
-            append_object_map_entry(effective_object_entries, update);
-        }
-        for (const auto& update : pending_object_map_updates_)
-        {
-            append_object_map_entry(effective_object_entries, update);
-        }
-        ApfsObjectMapStore object_map_store;
-        if (!object_map_store.ValidateEntries(effective_object_entries))
-        {
-            return fail_pending(L"ObjectMapValidateEntries");
-        }
-    }
-
-    if (pending_spaceman_allocation_index_.size() != pending_spaceman_allocations_.size())
-    {
-        return fail_pending(L"PendingAllocationIndexMismatch");
-    }
-    for (const auto& [physical_address, index] : pending_spaceman_allocation_index_)
-    {
-        if (index >= pending_spaceman_allocations_.size() ||
-            pending_spaceman_allocations_[index].physical_address != physical_address)
-        {
-            return fail_pending(L"PendingAllocationIndexMismatch", physical_address);
-        }
-    }
-
-    bool pending_allocations_are_sorted = true;
-    bool have_previous_pending_allocation = false;
-    std::uint64_t previous_pending_allocation_end = 0;
-
-    for (const auto& allocation : pending_spaceman_allocations_)
-    {
-        if (!is_valid_extent(allocation))
-        {
-            return fail_pending(L"PendingAllocationInvalid", allocation.physical_address);
-        }
-        const auto allocation_end = allocation.physical_address + allocation.bytes;
-        if (have_previous_pending_allocation &&
-            allocation.physical_address < previous_pending_allocation_end)
-        {
-            pending_allocations_are_sorted = false;
-        }
-        previous_pending_allocation_end = allocation_end;
-        have_previous_pending_allocation = true;
-    }
-
-    const std::vector<SpacemanAllocation>* sorted_pending_allocations = &pending_spaceman_allocations_;
-    bool use_pending_allocation_index_order = false;
-    if (pending_allocations_are_sorted)
-    {
-        pending_allocation_validation_pending_sorted_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        use_pending_allocation_index_order = true;
-        pending_allocation_validation_pending_index_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    const auto indexed_pending_allocation_at =
-        [&](std::map<std::uint64_t, std::size_t>::const_iterator index_it) -> const SpacemanAllocation&
-    {
-        return pending_spaceman_allocations_[index_it->second];
-    };
-    const auto validate_sorted_pending_allocation =
-        [&](const SpacemanAllocation& allocation, const SpacemanAllocation* previous_allocation) -> bool
-    {
-        if (RangeOverlapsSorted(*sorted_committed_allocations, allocation))
-        {
-            return fail_pending(L"PendingAllocationOverlapsCommitted", allocation.physical_address);
-        }
-        if (previous_allocation != nullptr && overlaps(*previous_allocation, allocation))
-        {
-            return fail_pending(L"PendingAllocationOverlap", allocation.physical_address);
-        }
-
-        return true;
-    };
-
-    if (pending_allocation_validation_can_use_sorted)
-    {
-        const SpacemanAllocation* previous_allocation = nullptr;
-        if (use_pending_allocation_index_order)
-        {
-            for (auto index_it = pending_spaceman_allocation_index_.begin();
-                 index_it != pending_spaceman_allocation_index_.end();
-                 ++index_it)
-            {
-                const auto& allocation = indexed_pending_allocation_at(index_it);
-                if (!validate_sorted_pending_allocation(allocation, previous_allocation))
-                {
-                    return false;
-                }
-                previous_allocation = &allocation;
-            }
-        }
-        else
-        {
-            for (const auto& allocation : *sorted_pending_allocations)
-            {
-                if (!validate_sorted_pending_allocation(allocation, previous_allocation))
-                {
-                    return false;
-                }
-                previous_allocation = &allocation;
-            }
-        }
-
-        pending_allocation_validation_sorted_count_.fetch_add(1, std::memory_order_relaxed);
-        if (committed_sorted_reused)
-        {
-            pending_allocation_validation_committed_sorted_reuse_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-    else
-    {
-        pending_allocation_validation_fallback_scan_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& allocation : pending_spaceman_allocations_)
-        {
-            for (const auto& committed_allocation : committed_spaceman_allocations_)
-            {
-                if (overlaps(allocation, committed_allocation))
-                {
-                    return fail_pending(L"PendingAllocationOverlapsCommitted", allocation.physical_address);
-                }
-            }
-        }
-        for (std::size_t i = 0; i < pending_spaceman_allocations_.size(); ++i)
-        {
-            for (std::size_t j = i + 1; j < pending_spaceman_allocations_.size(); ++j)
-            {
-                if (overlaps(pending_spaceman_allocations_[i], pending_spaceman_allocations_[j]))
-                {
-                    return fail_pending(L"PendingAllocationOverlap", pending_spaceman_allocations_[i].physical_address);
-                }
-            }
-        }
-    }
-
-    for (const auto& deallocation : pending_spaceman_deallocations_)
-    {
-        if (deallocation.physical_address == 0 ||
-            deallocation.bytes == 0 ||
-            deallocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - deallocation.bytes))
-        {
-            continue;
-        }
-
-        const auto deallocation_end = deallocation.physical_address + deallocation.bytes;
-        const auto validate_deallocation_overlap = [&](const SpacemanAllocation& allocation) -> std::optional<bool>
-        {
-            if (allocation.physical_address >= deallocation_end)
-            {
-                return true;
-            }
-            if (!overlaps(allocation, deallocation))
-            {
-                return std::nullopt;
-            }
-            if (allocation.physical_address == deallocation.physical_address &&
-                allocation.bytes == deallocation.bytes)
-            {
-                return std::nullopt;
-            }
-
-            return fail_pending(L"PendingAllocationDeallocationPartialOverlap", allocation.physical_address);
-        };
-
-        if (use_pending_allocation_index_order)
-        {
-            auto allocation_it = pending_spaceman_allocation_index_.lower_bound(deallocation.physical_address);
-            if (allocation_it != pending_spaceman_allocation_index_.begin())
-            {
-                --allocation_it;
-            }
-
-            for (; allocation_it != pending_spaceman_allocation_index_.end(); ++allocation_it)
-            {
-                const auto result = validate_deallocation_overlap(indexed_pending_allocation_at(allocation_it));
-                if (result.has_value())
-                {
-                    if (!result.value())
-                    {
-                        return false;
-                    }
-                    break;
-                }
-            }
-        }
-        else
-        {
-            auto allocation_it = std::lower_bound(
-                sorted_pending_allocations->begin(),
-                sorted_pending_allocations->end(),
-                deallocation.physical_address,
-                [](const SpacemanAllocation& candidate, std::uint64_t physical_address)
-                {
-                    return candidate.physical_address < physical_address;
-                });
-            if (allocation_it != sorted_pending_allocations->begin())
-            {
-                --allocation_it;
-            }
-
-            for (; allocation_it != sorted_pending_allocations->end(); ++allocation_it)
-            {
-                const auto result = validate_deallocation_overlap(*allocation_it);
-                if (result.has_value())
-                {
-                    if (!result.value())
-                    {
-                        return false;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    std::set<std::uint64_t> live_extent_addresses;
-    if (!fresh_ingest_overlay_preflight)
-    {
-        for (const auto& [object_id, inode] : working_inodes_)
-        {
-            if (inode.is_directory ||
-                inode.data_physical_address == 0 ||
-                inode.logical_size == 0)
-            {
-                continue;
-            }
-
-            const auto* mapped = effective_object_map_update_for(object_id);
-            if (mapped == nullptr)
-            {
-                return fail_pending(L"LiveExtentMissingObjectMap", object_id);
-            }
-            if (mapped->physical_address != inode.data_physical_address ||
-                mapped->logical_size != inode.logical_size)
-            {
-                return fail_pending(L"LiveExtentObjectMapMismatch", object_id);
-            }
-            auto live_extents = canonical_extents_for_inode(inode);
-            if (!live_extents.has_value())
-            {
-                return fail_pending(L"LiveExtentCoverageInvalid", object_id);
-            }
-
-            for (const auto& extent : live_extents.value())
-            {
-                if (!has_allocation_for_physical(extent.physical_address, extent.bytes) &&
-                    !has_recovered_extent_coverage(extent.physical_address, extent.bytes))
-                {
-                    return record_failure(
-                        L"LiveExtentMissingAllocation",
-                        object_id,
-                        describe_extent_coverage(extent.physical_address, extent.bytes));
-                }
-
-                live_extent_addresses.insert(extent.physical_address);
-            }
-        }
-    }
-
-    const auto validate_effective_object_mapping = [&](const ObjectMapUpdate& update) -> bool
-    {
-        if (update.physical_address == 0 || update.logical_size == 0)
-        {
-            return true;
-        }
-        const auto committed_it = committed_object_map_.find(update.object_id);
-        const auto update_matches_committed =
-            committed_it != committed_object_map_.end() &&
-            committed_it->second.physical_address == update.physical_address &&
-            committed_it->second.logical_size == update.logical_size;
-        if (update_matches_committed)
-        {
-            if (!has_committed_allocation_for_physical(update.physical_address, update.logical_size) &&
-                !committed_read_extents_cover_inode(update.object_id, update.physical_address, update.logical_size) &&
-                !has_recovered_extent_coverage(update.physical_address, update.logical_size))
-            {
-                return fail_pending(L"ObjectMapMissingCommittedAllocation", update.object_id);
-            }
-        }
-        else
-        {
-            auto inode_it = working_inodes_.find(update.object_id);
-            const auto read_extents_cover_update =
-                inode_it != working_inodes_.end() &&
-                !inode_it->second.is_directory &&
-                inode_it->second.logical_size == update.logical_size &&
-                inode_it->second.data_physical_address == update.physical_address &&
-                canonical_extents_for_inode(inode_it->second).has_value();
-            if (!read_extents_cover_update &&
-                !has_pending_allocation_for_physical(update.physical_address, update.logical_size) &&
-                !has_recovered_extent_coverage(update.physical_address, update.logical_size))
-            {
-                return fail_pending(L"ObjectMapMissingAllocation", update.object_id);
-            }
-        }
-
-        return true;
-    };
-    if (fresh_ingest_overlay_preflight)
-    {
-        commit_fresh_ingest_mapping_recheck_skip_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        commit_full_object_preflight_sweep_count_.fetch_add(1, std::memory_order_relaxed);
-        for (const auto& [object_id, update] : committed_object_map_)
-        {
-            if (pending_object_map_update_for(object_id) != nullptr)
-            {
-                continue;
-            }
-            if (!validate_effective_object_mapping(update))
-            {
-                return false;
-            }
-        }
-        for (const auto& update : pending_object_map_updates_)
-        {
-            if (!validate_effective_object_mapping(update))
-            {
-                return false;
-            }
-        }
-    }
-
-    std::set<std::pair<std::uint64_t, std::uint64_t>> seen_deallocations;
-    for (const auto& deallocation : pending_spaceman_deallocations_)
-    {
-        if (!is_valid_extent(deallocation))
-        {
-            return fail_pending(L"PendingDeallocationInvalid", deallocation.physical_address);
-        }
-        if (!seen_deallocations.emplace(deallocation.physical_address, deallocation.bytes).second)
-        {
-            return fail_pending(L"PendingDeallocationDuplicate", deallocation.physical_address);
-        }
-        if (live_extent_addresses.contains(deallocation.physical_address))
-        {
-            return fail_pending(L"PendingDeallocationStillLive", deallocation.physical_address);
-        }
-
-        bool matched = committed_allocation_contains_bytes(deallocation.physical_address, deallocation.bytes);
-        if (!matched)
-        {
-            for (const auto& allocation : pending_spaceman_allocations_)
-            {
-                if (allocation.physical_address == deallocation.physical_address &&
-                    allocation.bytes == deallocation.bytes)
-                {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (!matched)
-        {
-            if (has_recovered_extent_coverage(deallocation.physical_address, deallocation.bytes))
-            {
-                matched = true;
-            }
-        }
-        if (!matched)
-        {
-            return fail_pending(L"DeallocationMissingSourceAllocation", deallocation.physical_address);
-        }
-    }
-
-    const auto validate_free_extents_do_not_overlap_allocations =
-        [&](const std::vector<SpacemanAllocation>& free_extents) -> bool
-    {
-        const auto is_valid_spaceman_state_extent = [](const SpacemanAllocation& extent) noexcept -> bool
-        {
-            return extent.physical_address != 0 &&
-                   extent.bytes != 0 &&
-                   extent.physical_address <= (std::numeric_limits<std::uint64_t>::max() - extent.bytes);
-        };
-
-        for (const auto& free_extent : free_extents)
-        {
-            if (!is_valid_spaceman_state_extent(free_extent))
-            {
-                return fail_pending(L"ProjectedSpacemanInvalid", free_extent.physical_address);
-            }
-            if (RangeOverlapsSorted(*sorted_committed_allocations, free_extent))
-            {
-                return fail_pending(L"ProjectedSpacemanInvalid", free_extent.physical_address);
-            }
-            if (use_pending_allocation_index_order)
-            {
-                auto allocation_it = pending_spaceman_allocation_index_.lower_bound(free_extent.physical_address);
-                if (allocation_it != pending_spaceman_allocation_index_.begin())
-                {
-                    --allocation_it;
-                }
-
-                for (; allocation_it != pending_spaceman_allocation_index_.end(); ++allocation_it)
-                {
-                    const auto& allocation = indexed_pending_allocation_at(allocation_it);
-                    if (allocation.physical_address >= free_extent.physical_address + free_extent.bytes)
-                    {
-                        break;
-                    }
-                    if (overlaps(allocation, free_extent))
-                    {
-                        return fail_pending(L"ProjectedSpacemanInvalid", free_extent.physical_address);
-                    }
-                }
-            }
-            else if (RangeOverlapsSorted(*sorted_pending_allocations, free_extent))
-            {
-                return fail_pending(L"ProjectedSpacemanInvalid", free_extent.physical_address);
-            }
-        }
-
-        return true;
-    };
-
-    const auto can_use_projected_spaceman_fast_path =
-        pending_spaceman_deallocations_.empty() &&
-        pending_allocation_validation_can_use_sorted &&
-        SpacemanExtentsAreSortedNonOverlapping(working_spaceman_free_extents_);
-    if (can_use_projected_spaceman_fast_path)
-    {
-        if (!validate_free_extents_do_not_overlap_allocations(working_spaceman_free_extents_))
-        {
-            return false;
-        }
-        projected_spaceman_validation_fast_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        auto projected_spaceman_allocations = committed_spaceman_allocations_;
-        projected_spaceman_allocations.insert(
-            projected_spaceman_allocations.end(),
-            pending_spaceman_allocations_.begin(),
-            pending_spaceman_allocations_.end());
-        if (!SubtractExtentsFromAllocations(projected_spaceman_allocations, pending_spaceman_deallocations_))
-        {
-            return fail_pending(L"ProjectedAllocationDeallocationInvalid");
-        }
-
-        std::vector<ApfsExtent> projected_allocations;
-        projected_allocations.reserve(projected_spaceman_allocations.size());
-        for (const auto& allocation : projected_spaceman_allocations)
-        {
-            projected_allocations.push_back(
-                {
-                    allocation.physical_address,
-                    allocation.bytes,
-                });
-        }
-
-        std::vector<ApfsExtent> projected_free_extents;
-        projected_free_extents.reserve(working_spaceman_free_extents_.size());
-        for (const auto& extent : working_spaceman_free_extents_)
-        {
-            projected_free_extents.push_back(
-                {
-                    extent.physical_address,
-                    extent.bytes,
-                });
-        }
-
-        ApfsSpacemanStore spaceman_store;
-        if (!spaceman_store.ValidateState(projected_allocations, projected_free_extents))
-        {
-            return fail_pending(L"ProjectedSpacemanInvalid");
-        }
-        projected_spaceman_validation_full_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    for (const auto& record : pending_btree_records_)
-    {
-        if (record.key.empty() ||
-            record.kind < BtreeRecordKind::Inode ||
-            record.kind > BtreeRecordKind::FileExtent)
-        {
-            return fail_pending(L"PendingBtreeRecordInvalidKind");
-        }
-        if (std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return fail_pending(L"PendingBtreeRecordKindPrefix");
-        }
-    }
-
-    if (!validate_projected_btree_state)
-    {
-        if (!PendingMutationsCanSkipPreflightProjectedBtreeValidation())
-        {
-            return fail_pending(L"ProjectedBtreeFastPathUnsafe");
-        }
-
-        return true;
-    }
-
-    auto projected_btree_records = committed_btree_records_;
-    if (!ApplyBtreeRecordDeltas(projected_btree_records, pending_btree_records_))
-    {
-        return fail_pending(L"ProjectedBtreeDeltaApplyFailed");
-    }
-
-    std::size_t expected_non_root_inode_count = 0;
-    std::size_t expected_extent_count = 0;
-    for (const auto& [_, inode] : working_inodes_)
-    {
-        if (IsRootPath(inode.full_path))
-        {
-            continue;
-        }
-
-        ++expected_non_root_inode_count;
-        if (!inode.is_directory &&
-            inode.logical_size > 0)
-        {
-            if (auto canonical_extents = canonical_extents_for_inode(inode);
-                canonical_extents.has_value())
-            {
-                expected_extent_count += canonical_extents->size();
-            }
-        }
-    }
-
-    ApfsVolumeTreeStore volume_tree_store;
-    ApfsVolumeTreeProjection volume_tree_projection{};
-    std::wstring volume_tree_error;
-    if (!volume_tree_store.TryProjectFromBtreeRecords(
-            projected_btree_records,
-            volume_tree_projection,
-            volume_tree_error))
-    {
-        return fail_pending(volume_tree_error.empty() ? L"ProjectedVolumeTreeInvalid" : volume_tree_error);
-    }
-    const auto count_mismatch_reason = [](std::wstring_view label, std::size_t actual, std::size_t expected)
-    {
-        std::wstring reason(L"ProjectedVolumeTree");
-        reason.append(label);
-        reason.append(L"CountMismatch:");
-        reason.append(std::to_wstring(actual));
-        reason.push_back(L'/');
-        reason.append(std::to_wstring(expected));
-        return reason;
-    };
-    if (volume_tree_projection.inode_record_count != expected_non_root_inode_count)
-    {
-        return fail_pending(count_mismatch_reason(
-            L"Inode",
-            volume_tree_projection.inode_record_count,
-            expected_non_root_inode_count));
-    }
-    if (volume_tree_projection.directory_entry_record_count != working_directory_links_.size())
-    {
-        return fail_pending(count_mismatch_reason(
-            L"Directory",
-            volume_tree_projection.directory_entry_record_count,
-            working_directory_links_.size()));
-    }
-    if (volume_tree_projection.extent_record_count != expected_extent_count)
-    {
-        return fail_pending(count_mismatch_reason(
-            L"Extent",
-            volume_tree_projection.extent_record_count,
-            expected_extent_count));
-    }
-
-    std::unordered_set<std::string> projected_btree_keys;
-    projected_btree_keys.reserve(projected_btree_records.size());
-    for (const auto& record : projected_btree_records)
-    {
-        if (record.key.empty() ||
-            record.kind < BtreeRecordKind::Inode ||
-            record.kind > BtreeRecordKind::FileExtent)
-        {
-            return fail_pending(L"ProjectedBtreeRecordInvalidKind");
-        }
-        if (std::to_integer<unsigned char>(record.key.front()) != static_cast<unsigned char>(record.kind))
-        {
-            return fail_pending(L"ProjectedBtreeRecordKindPrefix");
-        }
-
-        auto key_blob = BuildBtreeKeyBlob(record.key);
-        if (key_blob.empty() || !projected_btree_keys.insert(std::move(key_blob)).second)
-        {
-            return fail_pending(L"ProjectedBtreeDuplicateKey");
-        }
-    }
-
-    const auto target_xid = checkpoint_xid_ + 1;
-    std::unordered_set<std::string> expected_btree_keys;
-    expected_btree_keys.reserve(
-        working_inodes_.size() +
-        working_directory_links_.size() +
-        working_inodes_.size());
-
-    for (const auto& [object_id, inode] : working_inodes_)
-    {
-        if (IsRootPath(inode.full_path))
-        {
-            continue;
-        }
-
-        auto inode_key_record = BtreeMutationCodec::EncodeInodeRecord(
-            object_id,
-            inode.parent_object_id,
-            inode.name,
-            inode.is_directory,
-            inode.logical_size,
-            inode.data_physical_address,
-            inode.timestamp_utc,
-            target_xid,
-            false);
-        auto inode_key = BuildBtreeKeyBlob(inode_key_record.key);
-        if (inode_key.empty() || !expected_btree_keys.insert(std::move(inode_key)).second)
-        {
-            return fail_pending(L"ExpectedBtreeInodeDuplicate", object_id);
-        }
-
-        if (!inode.is_directory &&
-            inode.logical_size > 0)
-        {
-            auto expected_extents = canonical_extents_for_inode(inode);
-            if (!expected_extents.has_value())
-            {
-                if (has_projection_only_read_coverage(inode))
-                {
-                    continue;
-                }
-                return fail_pending(L"ExpectedBtreeExtentCoverage", object_id);
-            }
-
-            for (const auto& extent : expected_extents.value())
-            {
-                auto extent_key_record = BtreeMutationCodec::EncodeExtentRecord(
-                    object_id,
-                    extent.logical_offset,
-                    extent.physical_address,
-                    extent.bytes,
-                    target_xid,
-                    false);
-                auto extent_key = BuildBtreeKeyBlob(extent_key_record.key);
-                if (extent_key.empty() || !expected_btree_keys.insert(std::move(extent_key)).second)
-                {
-                    return fail_pending(L"ExpectedBtreeExtentDuplicate", object_id);
-                }
-            }
-        }
-    }
-
-    for (const auto& link : working_directory_links_)
-    {
-        auto directory_key_record = BtreeMutationCodec::EncodeDirectoryRecord(
-            link.parent_object_id,
-            link.entry_name,
-            link.child_object_id,
-            target_xid,
-            false);
-        auto directory_key = BuildBtreeKeyBlob(directory_key_record.key);
-        if (directory_key.empty() || !expected_btree_keys.insert(std::move(directory_key)).second)
-        {
-            return fail_pending(L"ExpectedBtreeDirectoryDuplicate", link.child_object_id);
-        }
-    }
-
-    if (projected_btree_keys.size() != expected_btree_keys.size())
-    {
-        return fail_pending(L"ProjectedBtreeSizeMismatch");
-    }
-    for (const auto& expected_key : expected_btree_keys)
-    {
-        if (!projected_btree_keys.contains(expected_key))
-        {
-            return fail_pending(L"ProjectedBtreeMissingExpectedKey");
-        }
-    }
-
-    std::unordered_map<std::uint64_t, DecodedBtreeInode> decoded_inodes_by_object;
-    std::unordered_map<std::wstring, DecodedBtreeDirectoryEntry> decoded_directory_entries;
-    std::unordered_map<std::uint64_t, std::vector<DecodedBtreeExtent>> decoded_extents_by_object;
-    decoded_inodes_by_object.reserve(projected_btree_records.size());
-    decoded_directory_entries.reserve(projected_btree_records.size());
-    decoded_extents_by_object.reserve(projected_btree_records.size());
-
-    for (const auto& record : projected_btree_records)
-    {
-        if (record.tombstone)
-        {
-            return fail_pending(L"ProjectedBtreeTombstone");
-        }
-
-        switch (record.kind)
-        {
-        case BtreeRecordKind::Inode:
-        {
-            DecodedBtreeInode decoded{};
-            if (!DecodeBtreeInodeRecord(record, decoded))
-            {
-                return fail_pending(L"ProjectedBtreeDecodeInode");
-            }
-            if (!decoded_inodes_by_object.emplace(decoded.object_id, std::move(decoded)).second)
-            {
-                return fail_pending(L"ProjectedBtreeDuplicateInode", decoded.object_id);
-            }
-            break;
-        }
-        case BtreeRecordKind::DirectoryEntry:
-        {
-            DecodedBtreeDirectoryEntry decoded{};
-            if (!DecodeBtreeDirectoryRecord(record, decoded))
-            {
-                return fail_pending(L"ProjectedBtreeDecodeDirectory");
-            }
-            auto key = BuildDirectoryEntryIndexKey(decoded.parent_object_id, decoded.entry_name);
-            if (!decoded_directory_entries.emplace(std::move(key), std::move(decoded)).second)
-            {
-                return fail_pending(L"ProjectedBtreeDuplicateDirectory", decoded.child_object_id);
-            }
-            break;
-        }
-        case BtreeRecordKind::FileExtent:
-        {
-            DecodedBtreeExtent decoded{};
-            if (!DecodeBtreeExtentRecord(record, decoded))
-            {
-                return fail_pending(L"ProjectedBtreeDecodeExtent");
-            }
-            decoded_extents_by_object[decoded.object_id].push_back(std::move(decoded));
-            break;
-        }
-        default:
-            return fail_pending(L"ProjectedBtreeUnknownKind");
-        }
-    }
-
-    if (decoded_inodes_by_object.size() != expected_non_root_inode_count)
-    {
-        return fail_pending(L"ProjectedBtreeInodeCountMismatch");
-    }
-
-    for (const auto& [object_id, inode] : working_inodes_)
-    {
-        if (IsRootPath(inode.full_path))
-        {
-            continue;
-        }
-
-        auto decoded_it = decoded_inodes_by_object.find(object_id);
-        if (decoded_it == decoded_inodes_by_object.end())
-        {
-            return fail_pending(L"ProjectedBtreeMissingDecodedInode", object_id);
-        }
-        const auto& decoded = decoded_it->second;
-        if (decoded.parent_object_id != inode.parent_object_id ||
-            decoded.is_directory != inode.is_directory ||
-            decoded.logical_size != inode.logical_size ||
-            decoded.data_physical_address != inode.data_physical_address ||
-            decoded.name != inode.name)
-        {
-            return fail_pending(L"ProjectedBtreeDecodedInodeMismatch", object_id);
-        }
-        if (decoded.xid == 0 || decoded.xid > target_xid)
-        {
-            return fail_pending(L"ProjectedBtreeDecodedInodeXid", object_id);
-        }
-        if (decoded.parent_object_id == 0 || !working_inodes_.contains(decoded.parent_object_id))
-        {
-            return fail_pending(L"ProjectedBtreeDecodedParentMissing", object_id);
-        }
-        if (auto parent_it = working_inodes_.find(decoded.parent_object_id);
-            parent_it == working_inodes_.end() || !parent_it->second.is_directory)
-        {
-            return fail_pending(L"ProjectedBtreeDecodedParentNotDirectory", object_id);
-        }
-
-        if (inode.is_directory || inode.logical_size == 0)
-        {
-            if (decoded_extents_by_object.contains(object_id) ||
-                (!inode.is_directory &&
-                 inode.logical_size > 0 &&
-                 inode.data_physical_address == 0 &&
-                 effective_read_extents_for(object_id) == nullptr))
-            {
-                return fail_pending(L"ProjectedBtreeUnexpectedOrMissingExtent", object_id);
-            }
-        }
-        else
-        {
-            if (has_projection_only_read_coverage(inode))
-            {
-                if (decoded_extents_by_object.contains(object_id))
-                {
-                    return fail_pending(L"ProjectedBtreeUnexpectedProjectionExtent", object_id);
-                }
-                continue;
-            }
-
-            auto extent_it = decoded_extents_by_object.find(object_id);
-            if (extent_it == decoded_extents_by_object.end())
-            {
-                return fail_pending(L"ProjectedBtreeMissingExtent", object_id);
-            }
-            if (auto canonical_extents = canonical_extents_for_inode(inode);
-                canonical_extents.has_value())
-            {
-                if (!ExtentsMatchDecodedBtreeExtents(
-                    canonical_extents.value(),
-                    extent_it->second,
-                    inode.logical_size,
-                    inode.data_physical_address,
-                    target_xid))
-                {
-                    TraceExtentMismatchDetail(
-                        object_id,
-                        canonical_extents.value(),
-                        extent_it->second,
-                        inode.logical_size,
-                        inode.data_physical_address,
-                        target_xid);
-                    return fail_pending(L"ProjectedBtreeExtentMismatch", object_id);
-                }
-            }
-            else
-            {
-                return fail_pending(L"ProjectedBtreeExtentMismatch", object_id);
-            }
-
-            const auto* mapped = effective_object_map_update_for(object_id);
-            if (mapped == nullptr)
-            {
-                return fail_pending(L"ProjectedBtreeMissingObjectMap", object_id);
-            }
-            if (mapped->physical_address != inode.data_physical_address ||
-                mapped->logical_size != inode.logical_size)
-            {
-                return fail_pending(L"ProjectedBtreeObjectMapMismatch", object_id);
-            }
-        }
-    }
-
-    if (decoded_directory_entries.size() != working_directory_links_.size())
-    {
-        return fail_pending(L"ProjectedBtreeDirectoryCountMismatch");
-    }
-    for (const auto& link : working_directory_links_)
-    {
-        auto entry_key = BuildDirectoryEntryIndexKey(link.parent_object_id, link.entry_name);
-        auto decoded_it = decoded_directory_entries.find(entry_key);
-        if (decoded_it == decoded_directory_entries.end())
-        {
-            return fail_pending(L"ProjectedBtreeMissingDirectory", link.child_object_id);
-        }
-        const auto& decoded = decoded_it->second;
-        if (decoded.child_object_id != link.child_object_id ||
-            decoded.xid == 0 ||
-            decoded.xid > target_xid)
-        {
-            return fail_pending(L"ProjectedBtreeDirectoryMismatch", link.child_object_id);
-        }
-
-        auto parent_it = working_inodes_.find(link.parent_object_id);
-        auto child_it = working_inodes_.find(link.child_object_id);
-        if (parent_it == working_inodes_.end() ||
-            child_it == working_inodes_.end() ||
-            !parent_it->second.is_directory ||
-            child_it->second.parent_object_id != link.parent_object_id ||
-            child_it->second.name != link.entry_name)
-        {
-            return fail_pending(L"ProjectedBtreeDirectoryLinkMismatch", link.child_object_id);
-        }
-    }
-
     return true;
 }
 
@@ -29347,3261 +14903,6 @@ bool MetadataStore::AllowCommitStage(std::string_view stage)
     }
 
     return commit_stage_hook_(stage);
-}
-
-bool MetadataStore::PersistObjectMapCheckpoint(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(persist_object_map_checkpoint_perf_);
-
-    auto object_map_blocks = ResolveObjectMapCheckpointBlockIndices();
-    if (object_map_blocks.empty())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'O', 'M', 'A', 'P', '3', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kEntryBytes = 32;
-
-    const auto* object_entries = OrderedCommittedObjectMapEntries();
-    if (!object_entries)
-    {
-        return false;
-    }
-
-    const auto required_bytes = kHeaderBytes + (object_entries->size() * kEntryBytes);
-    if (block_size_ == 0 ||
-        object_map_blocks.size() > (std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(block_size_)))
-    {
-        return false;
-    }
-    const auto checkpoint_capacity = object_map_blocks.size() * static_cast<std::size_t>(block_size_);
-    if (required_bytes > checkpoint_capacity ||
-        required_bytes < kHeaderBytes ||
-        (required_bytes - kHeaderBytes) > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-    {
-        return false;
-    }
-
-    auto target_slots = SelectWritableChunkedCheckpointBlocks(
-        object_map_blocks,
-        target_xid,
-        (required_bytes + static_cast<std::size_t>(block_size_) - 1) / static_cast<std::size_t>(block_size_));
-    if (target_slots.empty())
-    {
-        return false;
-    }
-
-    std::vector<std::byte> local_block;
-    auto prepared_block = PrepareCheckpointSerializationBuffer(
-        object_map_checkpoint_serialization_buffer_,
-        local_block,
-        required_bytes,
-        target_slots.size() * static_cast<std::size_t>(block_size_));
-    auto& block = *prepared_block.bytes;
-    for (std::size_t index = 0; index < kMagic.size(); ++index)
-    {
-        block[index] = static_cast<std::byte>(kMagic[index]);
-    }
-    WriteLe64(block, 12, target_xid);
-    WriteLe32(block, 20, static_cast<std::uint32_t>(object_entries->size()));
-
-    std::size_t cursor = kHeaderBytes;
-    for (const auto& entry : *object_entries)
-    {
-        if (entry.update == nullptr)
-        {
-            return false;
-        }
-
-        WriteLe64(block, cursor + 0, entry.update->object_id);
-        WriteLe64(block, cursor + 8, entry.update->physical_address);
-        WriteLe64(block, cursor + 16, entry.update->logical_size);
-        WriteLe64(block, cursor + 24, entry.update->xid);
-        cursor += kEntryBytes;
-    }
-
-    const auto payload_bytes = cursor - kHeaderBytes;
-    WriteLe32(block, 24, static_cast<std::uint32_t>(payload_bytes));
-    WriteLe32(block, kCheckpointChecksumOffset, ComputeCheckpointChecksum(block, payload_bytes));
-    if (!PadCheckpointWriteDataToBlockBoundary(block))
-    {
-        return false;
-    }
-    return WritePreparedCheckpointBlocks(target_slots, prepared_block);
-}
-
-bool MetadataStore::PersistSpacemanCheckpoint(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(persist_spaceman_checkpoint_perf_);
-
-    auto spaceman_blocks = ResolveSpacemanCheckpointBlockIndices();
-    if (spaceman_blocks.empty())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'P', 'M', '3', '\0', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kEntryBytes = 16;
-
-    const auto* allocations = &committed_spaceman_allocations_;
-    const auto* free_extents = &committed_spaceman_free_extents_;
-    std::vector<SpacemanAllocation> normalized_allocations;
-    std::vector<SpacemanAllocation> normalized_free_extents;
-    if (!IsCanonicalSpacemanExtents(*allocations) ||
-        !IsCanonicalSpacemanExtents(*free_extents))
-    {
-        normalized_allocations = *allocations;
-        normalized_free_extents = *free_extents;
-        if (!NormalizeSpacemanExtents(normalized_allocations) ||
-            !NormalizeSpacemanExtents(normalized_free_extents))
-        {
-            return false;
-        }
-        allocations = &normalized_allocations;
-        free_extents = &normalized_free_extents;
-        spaceman_checkpoint_normalize_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        spaceman_checkpoint_fast_path_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    const auto required_entries = allocations->size() + free_extents->size();
-    if (required_entries > ((std::numeric_limits<std::size_t>::max() - kHeaderBytes) / kEntryBytes) ||
-        required_entries > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-    {
-        return false;
-    }
-    const auto required_bytes = kHeaderBytes + (required_entries * kEntryBytes);
-    if (block_size_ == 0 ||
-        spaceman_blocks.size() > (std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(block_size_)))
-    {
-        return false;
-    }
-    constexpr std::size_t kCompactSpacemanCheckpointBlocks =
-        static_cast<std::size_t>(kNativeInodeCheckpointOffset - kNativeSpacemanCheckpointOffset);
-    if (spaceman_blocks.size() >= kCompactSpacemanCheckpointBlocks &&
-        required_bytes <= (kCompactSpacemanCheckpointBlocks * static_cast<std::size_t>(block_size_)))
-    {
-        spaceman_blocks.resize(kCompactSpacemanCheckpointBlocks);
-    }
-    const auto checkpoint_capacity = spaceman_blocks.size() * static_cast<std::size_t>(block_size_);
-    if (required_bytes > checkpoint_capacity)
-    {
-        return false;
-    }
-
-    auto target_slots = SelectWritableChunkedCheckpointBlocks(
-        spaceman_blocks,
-        target_xid,
-        (required_bytes + static_cast<std::size_t>(block_size_) - 1) / static_cast<std::size_t>(block_size_));
-    if (target_slots.empty())
-    {
-        return false;
-    }
-
-    std::vector<std::byte> local_block;
-    auto prepared_block = PrepareCheckpointSerializationBuffer(
-        spaceman_checkpoint_serialization_buffer_,
-        local_block,
-        required_bytes,
-        target_slots.size() * static_cast<std::size_t>(block_size_));
-    auto& block = *prepared_block.bytes;
-    for (std::size_t index = 0; index < kMagic.size(); ++index)
-    {
-        block[index] = static_cast<std::byte>(kMagic[index]);
-    }
-    WriteLe64(block, 12, target_xid);
-    WriteLe32(block, 20, static_cast<std::uint32_t>(allocations->size()));
-    WriteLe32(block, 24, static_cast<std::uint32_t>(free_extents->size()));
-
-    std::size_t cursor = kHeaderBytes;
-    for (const auto& allocation : *allocations)
-    {
-        WriteLe64(block, cursor + 0, allocation.physical_address);
-        WriteLe64(block, cursor + 8, allocation.bytes);
-        cursor += kEntryBytes;
-    }
-    for (const auto& extent : *free_extents)
-    {
-        WriteLe64(block, cursor + 0, extent.physical_address);
-        WriteLe64(block, cursor + 8, extent.bytes);
-        cursor += kEntryBytes;
-    }
-
-    const auto payload_bytes = cursor - kHeaderBytes;
-    WriteLe32(block, kCheckpointChecksumOffset, ComputeCheckpointChecksum(block, payload_bytes));
-    if (!PadCheckpointWriteDataToBlockBoundary(block))
-    {
-        return false;
-    }
-    return WritePreparedCheckpointBlocks(target_slots, prepared_block);
-}
-
-bool MetadataStore::PersistInodeCheckpoint(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(persist_inode_checkpoint_perf_);
-
-    auto inode_blocks = ResolveInodeCheckpointBlockIndices();
-    if (inode_blocks.empty())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '6', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kRecordFixedBytes = 60;
-    const auto* ordered_entries = OrderedCommittedInodeEntries();
-    if (!ordered_entries)
-    {
-        return false;
-    }
-
-    auto required_bytes_cache = CommittedInodeCheckpointRequiredBytesFromCache();
-    std::size_t required_bytes = required_bytes_cache.value_or(kHeaderBytes);
-    if (required_bytes_cache.has_value())
-    {
-        inode_checkpoint_size_cache_hit_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        for (const auto& entry : *ordered_entries)
-        {
-            if (entry.inode == nullptr)
-            {
-                return false;
-            }
-            const auto& inode = *entry.inode;
-            const auto name_bytes = inode.name.size() * sizeof(wchar_t);
-            const auto path_bytes = entry.persist_full_path
-                ? inode.full_path.size() * sizeof(wchar_t)
-                : 0;
-            if (required_bytes > (std::numeric_limits<std::size_t>::max() - kRecordFixedBytes - name_bytes - path_bytes))
-            {
-                return false;
-            }
-            required_bytes += kRecordFixedBytes + name_bytes + path_bytes;
-        }
-    }
-    if (block_size_ == 0 ||
-        inode_blocks.size() > (std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(block_size_)))
-    {
-        return false;
-    }
-    const auto checkpoint_capacity = inode_blocks.size() * static_cast<std::size_t>(block_size_);
-    if (required_bytes > checkpoint_capacity ||
-        required_bytes < kHeaderBytes ||
-        (required_bytes - kHeaderBytes) > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-    {
-        return false;
-    }
-
-    auto target_slots = SelectWritableChunkedCheckpointBlocks(
-        inode_blocks,
-        target_xid,
-        (required_bytes + static_cast<std::size_t>(block_size_) - 1) / static_cast<std::size_t>(block_size_));
-    if (target_slots.empty())
-    {
-        return false;
-    }
-
-    std::vector<std::byte> local_block;
-    auto prepared_block = PrepareCheckpointSerializationBuffer(
-        inode_checkpoint_serialization_buffer_,
-        local_block,
-        required_bytes,
-        target_slots.size() * static_cast<std::size_t>(block_size_));
-    auto& block = *prepared_block.bytes;
-    for (std::size_t index = 0; index < kMagic.size(); ++index)
-    {
-        block[index] = static_cast<std::byte>(kMagic[index]);
-    }
-    WriteLe64(block, 12, target_xid);
-    WriteLe32(block, 20, static_cast<std::uint32_t>(ordered_entries->size()));
-
-    std::size_t cursor = kHeaderBytes;
-    for (const auto& entry : *ordered_entries)
-    {
-        if (entry.inode == nullptr)
-        {
-            return false;
-        }
-        const auto& inode = *entry.inode;
-        WriteLe64(block, cursor + 0, inode.object_id);
-        WriteLe64(block, cursor + 8, inode.parent_object_id);
-        WriteLe64(block, cursor + 16, inode.logical_size);
-        WriteLe64(block, cursor + 24, inode.data_physical_address);
-        WriteLe64(block, cursor + 32, inode.xid);
-        WriteLe64(block, cursor + 40, inode.timestamp_utc);
-        WriteLe32(block, cursor + 48, inode.is_directory ? 1u : 0u);
-        WriteLe32(block, cursor + 52, static_cast<std::uint32_t>(inode.name.size()));
-        WriteLe32(block, cursor + 56, entry.persist_full_path ? static_cast<std::uint32_t>(inode.full_path.size()) : 0u);
-        cursor += kRecordFixedBytes;
-
-        const auto name_bytes = inode.name.size() * sizeof(wchar_t);
-        if (name_bytes > 0)
-        {
-            std::memcpy(block.data() + cursor, inode.name.data(), name_bytes);
-            cursor += name_bytes;
-        }
-
-        const auto path_bytes = entry.persist_full_path ? inode.full_path.size() * sizeof(wchar_t) : 0;
-        if (path_bytes > 0)
-        {
-            std::memcpy(block.data() + cursor, inode.full_path.data(), path_bytes);
-            cursor += path_bytes;
-        }
-    }
-
-    const auto payload_bytes = cursor - kHeaderBytes;
-    WriteLe32(block, 24, static_cast<std::uint32_t>(payload_bytes));
-    WriteLe32(block, kCheckpointChecksumOffset, ComputeCheckpointChecksum(block, payload_bytes));
-    if (!PadCheckpointWriteDataToBlockBoundary(block))
-    {
-        return false;
-    }
-    return WritePreparedCheckpointBlocks(target_slots, prepared_block);
-}
-
-bool MetadataStore::PersistBtreeCheckpoint(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(persist_btree_checkpoint_perf_);
-
-    auto btree_blocks = ResolveBtreeCheckpointBlockIndices();
-    if (btree_blocks.empty())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 12> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'B', 'T', 'R', '5', '\0', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kRecordHeaderBytes = 16;
-
-    if (block_size_ == 0 ||
-        btree_blocks.size() > (std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(block_size_)))
-    {
-        return false;
-    }
-    std::vector<std::byte> local_block;
-    const auto checkpoint_capacity = btree_blocks.size() * static_cast<std::size_t>(block_size_);
-    const auto estimated_record_bytes = kRecordHeaderBytes + 96;
-    const auto estimated_bytes =
-        committed_btree_records_.size() > ((std::numeric_limits<std::size_t>::max() - kHeaderBytes) / estimated_record_bytes)
-            ? checkpoint_capacity
-            : kHeaderBytes + (committed_btree_records_.size() * estimated_record_bytes);
-    const auto reserve_capacity = std::min<std::size_t>(checkpoint_capacity, estimated_bytes);
-    auto prepared_block = PrepareCheckpointSerializationBuffer(
-        btree_checkpoint_serialization_buffer_,
-        local_block,
-        0,
-        reserve_capacity);
-    auto& block = *prepared_block.bytes;
-    block.resize(kHeaderBytes, std::byte{0});
-    for (std::size_t index = 0; index < kMagic.size(); ++index)
-    {
-        block[index] = static_cast<std::byte>(kMagic[index]);
-    }
-    WriteLe64(block, 12, target_xid);
-    if (committed_btree_records_.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-    {
-        return false;
-    }
-    WriteLe32(block, 20, static_cast<std::uint32_t>(committed_btree_records_.size()));
-
-    for (const auto& record : committed_btree_records_)
-    {
-        if (record.key.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
-            record.value.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
-            block.size() > (std::numeric_limits<std::size_t>::max() - kRecordHeaderBytes - record.key.size() - record.value.size()))
-        {
-            return false;
-        }
-
-        const auto cursor = block.size();
-        block.resize(cursor + kRecordHeaderBytes + record.key.size() + record.value.size(), std::byte{0});
-        WriteLe32(block, cursor + 0, static_cast<std::uint32_t>(record.kind));
-        WriteLe32(block, cursor + 4, record.tombstone ? 1u : 0u);
-        WriteLe32(block, cursor + 8, static_cast<std::uint32_t>(record.key.size()));
-        WriteLe32(block, cursor + 12, static_cast<std::uint32_t>(record.value.size()));
-
-        auto payload_cursor = cursor + kRecordHeaderBytes;
-        if (!record.key.empty())
-        {
-            std::memcpy(block.data() + payload_cursor, record.key.data(), record.key.size());
-            payload_cursor += record.key.size();
-        }
-        if (!record.value.empty())
-        {
-            std::memcpy(block.data() + payload_cursor, record.value.data(), record.value.size());
-        }
-    }
-    const auto required_bytes = block.size();
-    if (required_bytes > checkpoint_capacity ||
-        required_bytes < kHeaderBytes ||
-        (required_bytes - kHeaderBytes) > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()))
-    {
-        return false;
-    }
-
-    auto target_slots = SelectWritableChunkedCheckpointBlocks(
-        btree_blocks,
-        target_xid,
-        (required_bytes + static_cast<std::size_t>(block_size_) - 1) / static_cast<std::size_t>(block_size_));
-    if (target_slots.empty())
-    {
-        return false;
-    }
-
-    const auto payload_bytes = required_bytes - kHeaderBytes;
-    WriteLe32(block, 24, static_cast<std::uint32_t>(payload_bytes));
-    WriteLe32(block, kCheckpointChecksumOffset, ComputeCheckpointChecksum(block, payload_bytes));
-    if (!PadCheckpointWriteDataToBlockBoundary(block))
-    {
-        return false;
-    }
-    return WritePreparedCheckpointBlocks(target_slots, prepared_block);
-}
-
-bool MetadataStore::PersistReplayCheckpoint(std::uint64_t target_xid, bool validate_commit_blob_candidate)
-{
-    ScopedPerfTimer perf_scope(persist_replay_checkpoint_perf_);
-
-    auto replay_blocks = ResolveReplayCheckpointBlockIndices();
-    if (replay_blocks.empty() ||
-        !AreNativeCheckpointBlocksWritable(replay_blocks) ||
-        target_xid == 0 ||
-        !last_commit_blob_address_.has_value() ||
-        !last_commit_blob_bytes_.has_value() ||
-        last_commit_blob_address_.value() == 0 ||
-        last_commit_blob_bytes_.value() == 0 ||
-        !ValidateCommitBlobLocation(
-            last_commit_blob_address_.value(),
-            last_commit_blob_bytes_.value()))
-    {
-        return false;
-    }
-    const auto source_xid = target_xid - 1;
-    if (validate_commit_blob_candidate &&
-        !ValidateReplayCommitBlobCandidate(
-            last_commit_blob_address_.value(),
-            last_commit_blob_bytes_.value(),
-            source_xid,
-            target_xid))
-    {
-        return false;
-    }
-
-    const auto target_slot = replay_blocks[
-        static_cast<std::size_t>(target_xid % static_cast<std::uint64_t>(replay_blocks.size()))];
-
-    constexpr std::array<char, 12> kMagicV1 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'R', 'P', 'L', '1', '\0', '\0'
-    };
-    constexpr std::array<char, 12> kMagicV2 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'R', 'P', 'L', '2', '\0', '\0'
-    };
-    constexpr std::size_t kHeaderBytes = kCheckpointHeaderBytes;
-    constexpr std::size_t kReplayPayloadBytesV1 = 24;
-    constexpr std::size_t kIdentityHexBytes = 32;
-    constexpr std::size_t kReplayPayloadBytesV2 =
-        kReplayPayloadBytesV1 + sizeof(std::uint64_t) +
-        (2 * kIdentityHexBytes);
-    const bool identity_bound = context_.shared_container_session;
-    const auto replay_payload_bytes = identity_bound
-        ? kReplayPayloadBytesV2
-        : kReplayPayloadBytesV1;
-    if (identity_bound &&
-        (context_.volume_object_id == 0 ||
-         context_.container_uuid_hex.size() != kIdentityHexBytes ||
-         context_.volume_uuid_hex.size() != kIdentityHexBytes))
-    {
-        return false;
-    }
-    if ((kHeaderBytes + replay_payload_bytes) > static_cast<std::size_t>(block_size_))
-    {
-        return false;
-    }
-
-    std::vector<std::byte> local_block;
-    auto prepared_block = PrepareCheckpointSerializationBuffer(
-        replay_checkpoint_serialization_buffer_,
-        local_block,
-        static_cast<std::size_t>(block_size_),
-        static_cast<std::size_t>(block_size_));
-    auto& block = *prepared_block.bytes;
-    const auto& magic = identity_bound ? kMagicV2 : kMagicV1;
-    for (std::size_t index = 0; index < magic.size(); ++index)
-    {
-        block[index] = static_cast<std::byte>(magic[index]);
-    }
-
-    WriteLe64(block, 12, target_xid);
-    WriteLe32(block, 20, identity_bound ? 2u : 1u);
-    WriteLe32(block, 24, static_cast<std::uint32_t>(replay_payload_bytes));
-    WriteLe64(block, kHeaderBytes + 0, source_xid);
-    WriteLe64(block, kHeaderBytes + 8, last_commit_blob_address_.value());
-    WriteLe64(block, kHeaderBytes + 16, last_commit_blob_bytes_.value());
-    if (identity_bound)
-    {
-        WriteLe64(block, kHeaderBytes + 24, context_.volume_object_id);
-        std::memcpy(
-            block.data() + kHeaderBytes + 32,
-            context_.container_uuid_hex.data(),
-            kIdentityHexBytes);
-        std::memcpy(
-            block.data() + kHeaderBytes + 64,
-            context_.volume_uuid_hex.data(),
-            kIdentityHexBytes);
-    }
-    WriteLe32(
-        block,
-        kCheckpointChecksumOffset,
-        ComputeCheckpointChecksum(block, replay_payload_bytes));
-    if (active_checkpoint_write_batch_)
-    {
-        if (block_size_ == 0 ||
-            target_slot == 0 ||
-            target_slot > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)) ||
-            (total_blocks_ != 0 && target_slot >= total_blocks_))
-        {
-            return false;
-        }
-        const auto block_offset = target_slot * static_cast<std::uint64_t>(block_size_);
-        if (prepared_block.reusable)
-        {
-            ObserveCheckpointSerializationBuffer(prepared_block);
-            active_checkpoint_write_batch_->writes.push_back(BlockDevice::WriteSpan{
-                block_offset,
-                std::span<const std::byte>(block.data(), block.size()),
-            });
-            return true;
-        }
-        auto& queued_block = active_checkpoint_write_batch_->storage.emplace_back(std::move(block));
-        if (queued_block.size() < static_cast<std::size_t>(block_size_))
-        {
-            queued_block.resize(static_cast<std::size_t>(block_size_), std::byte{0});
-        }
-        active_checkpoint_write_batch_->writes.push_back(BlockDevice::WriteSpan{
-            block_offset,
-            std::span<const std::byte>(queued_block.data(), queued_block.size()),
-        });
-        return true;
-    }
-    return WriteBlockByIndexDirect(target_slot, std::move(block));
-}
-
-bool MetadataStore::PersistCheckpointSuperblock(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(persist_superblock_checkpoint_perf_);
-
-    if (!container_loaded_)
-    {
-        return false;
-    }
-
-    // NXSB superblock field offsets used by the native APFS metadata writer.
-    constexpr std::size_t kSuperblockBytes = 0x570;
-    constexpr std::size_t kMagicOffset = 0x20;
-    constexpr std::size_t kBlockSizeOffset = 0x24;
-    constexpr std::size_t kCheckpointXidOffset = 0x10;
-    constexpr std::uint32_t kNxsbMagic = 0x4253584E; // 'NXSB'
-
-    const auto resolve_target_offset = [&]() -> std::optional<std::uint64_t>
-    {
-        auto candidate = alternate_superblock_offset_;
-        if (candidate == active_superblock_offset_)
-        {
-            candidate = active_superblock_offset_ == 0
-                ? static_cast<std::uint64_t>(block_size_)
-                : 0;
-        }
-        if (candidate > (std::numeric_limits<std::uint64_t>::max() - kSuperblockBytes))
-        {
-            return std::nullopt;
-        }
-        if (total_blocks_ != 0)
-        {
-            if (total_blocks_ > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-            {
-                return std::nullopt;
-            }
-            const auto total_bytes = total_blocks_ * static_cast<std::uint64_t>(block_size_);
-            if (candidate + kSuperblockBytes > total_bytes)
-            {
-                return std::nullopt;
-            }
-        }
-        return candidate;
-    };
-
-    auto target_offset = resolve_target_offset();
-    if (!target_offset.has_value())
-    {
-        return false;
-    }
-
-    std::vector<std::byte> superblock;
-    auto source_offset = active_superblock_offset_;
-    if (active_superblock_bytes_.size() >= static_cast<std::size_t>(block_size_))
-    {
-        superblock = active_superblock_bytes_;
-    }
-    else if (!device_->Read(source_offset, static_cast<std::size_t>(block_size_), superblock) ||
-             superblock.size() < kSuperblockBytes)
-    {
-        source_offset = 0;
-        if (!device_->Read(source_offset, static_cast<std::size_t>(block_size_), superblock) ||
-            superblock.size() < kSuperblockBytes)
-        {
-            return false;
-        }
-    }
-    if (superblock.size() > static_cast<std::size_t>(block_size_))
-    {
-        superblock.resize(static_cast<std::size_t>(block_size_));
-    }
-    if (ReadLe32(superblock, kMagicOffset) != kNxsbMagic)
-    {
-        return false;
-    }
-
-    if (ReadLe32(superblock, kBlockSizeOffset) != block_size_)
-    {
-        return false;
-    }
-
-    if (!AllowCommitStage("before-checkpoint-write"))
-    {
-        return false;
-    }
-
-    WriteLe64(superblock, kCheckpointXidOffset, target_xid);
-    const auto checksum = ComputeApfsObjectChecksum(superblock);
-    if (!checksum.has_value())
-    {
-        return false;
-    }
-    WriteLe64(superblock, 0, checksum.value());
-    if (!device_->Write(*target_offset, superblock))
-    {
-        return false;
-    }
-
-    active_superblock_offset_ = *target_offset;
-    alternate_superblock_offset_ = source_offset;
-    active_superblock_bytes_ = std::move(superblock);
-    return true;
-}
-
-bool MetadataStore::LoadPersistentState()
-{
-    if (immutable_snapshot_view_) return false;
-    if (authoritative_apple_checkpoint_view_.has_value())
-    {
-        // File data can occupy former private slots. Only the validated Apple
-        // checkpoint owns canonical state; preserve any accepted recovery debt.
-        persistent_state_loaded_ = true;
-        return true;
-    }
-    persistent_state_path_ = BuildPersistentStatePath(context_);
-    persistent_state_loaded_ = true;
-    working_free_extents_sanitized_ = false;
-    recovery_required_ = false;
-    recovery_reason_.clear();
-    auto disk_loaded_object_map = committed_object_map_;
-    auto disk_loaded_allocations = committed_spaceman_allocations_;
-    auto disk_loaded_free_extents = committed_spaceman_free_extents_;
-    const auto disk_loaded_btree_records = committed_btree_records_;
-    auto disk_loaded_last_committed_xid = last_committed_xid_;
-    auto disk_loaded_next_extent = next_ephemeral_extent_;
-    auto disk_loaded_checkpoint_xid = checkpoint_xid_;
-    const auto native_loaded_inodes = committed_inodes_;
-    const auto native_loaded_path_index = committed_path_index_;
-    const auto native_loaded_directory_links = committed_directory_links_;
-    auto native_loaded_read_extents = authoritative_apple_checkpoint_view_
-        ? std::make_optional(committed_read_extents_) : std::nullopt;
-    std::optional<decltype(committed_read_extents_)> disk_loaded_native_read_extents;
-    committed_object_map_.clear();
-    InvalidateCommittedObjectMapOrderCache();
-    committed_spaceman_allocations_.clear();
-    committed_spaceman_free_extents_.clear();
-    committed_inodes_.clear();
-    InvalidateCommittedInodeOrderCache();
-    committed_path_index_.clear();
-    committed_directory_links_.clear();
-    ClearCommittedDirectoryLinkIndexes();
-    committed_btree_records_.clear();
-    committed_btree_index_by_key_.clear();
-    committed_btree_inode_key_by_object_id_.clear();
-    working_inodes_.clear();
-    working_path_index_.clear();
-    working_directory_links_.clear();
-    RebuildWorkingDirectoryIndexes();
-    working_spaceman_free_extents_.clear();
-    last_commit_blob_address_.reset();
-    last_commit_blob_bytes_.reset();
-    pending_mutations_.clear();
-    pending_mutation_path_key_cache_.clear();
-    pending_write_object_ids_.clear();
-    pending_write_mutation_index_by_object_id_.clear();
-    pending_basic_info_mutation_index_by_object_id_.clear();
-    ClearPendingPayloadPathKeys();
-    ClearPendingPayloadObjectSummary();
-    ClearPendingCloseDelaySummary();
-    pending_object_map_updates_.clear();
-    pending_object_map_update_index_.clear();
-    pending_spaceman_allocations_.clear();
-    pending_spaceman_allocation_index_.clear();
-    pending_spaceman_deallocations_.clear();
-    tracking_spaceman_free_extent_delta_ = false;
-    pending_spaceman_untracked_free_extent_delta_ = false;
-    pending_spaceman_released_existing_allocation_ = false;
-    pending_btree_records_.clear();
-    pending_btree_inode_record_count_by_object_.clear();
-    pending_btree_file_inode_index_.clear();
-    pending_btree_file_extent_index_.clear();
-    pending_btree_file_extent_offsets_by_object_.clear();
-    pending_btree_file_extent_record_count_by_object_.clear();
-    pending_btree_directory_record_count_by_child_object_.clear();
-    pending_btree_tombstone_record_count_ = 0;
-    pending_btree_directory_inode_record_count_ = 0;
-    pending_btree_untracked_record_count_ = 0;
-    prepared_payload_ranges_.clear();
-    pending_written_ranges_.clear();
-    pending_payload_dirty_bytes_ = 0;
-
-    std::unordered_map<std::uint64_t, InodeRecord> disk_loaded_inodes;
-    std::unordered_map<std::wstring, std::uint64_t> disk_loaded_path_index;
-    std::vector<DirectoryLink> disk_loaded_directory_links;
-    std::vector<BtreeRecord> disk_loaded_btree_checkpoint_records;
-    std::optional<std::uint64_t> disk_loaded_btree_last_committed_xid;
-    std::optional<std::uint64_t> disk_loaded_inode_last_committed_xid;
-    std::optional<std::uint64_t> disk_loaded_replay_target_xid;
-    std::optional<std::uint64_t> disk_loaded_replay_commit_blob_address;
-    std::optional<std::uint64_t> disk_loaded_replay_commit_blob_bytes;
-    std::optional<int> disk_loaded_replay_priority;
-    last_replay_checkpoint_candidate_present_ = false;
-    last_replay_checkpoint_pending_window_ = false;
-    const auto discard_native_read_extent_selection = [&]()
-    {
-        // A private checkpoint cannot inherit the map owned by the earlier
-        // native graph, even when subsequent legacy reconstruction fails.
-        disk_loaded_native_read_extents.reset();
-        native_read_extent_projection_checkpoint_xid_.reset();
-        committed_read_extents_.clear();
-        InvalidateCommittedReadExtentSnapshotCache();
-    };
-    const auto reconcile_inode_state_from_btree = [&]() -> bool
-    {
-        if (disk_loaded_btree_checkpoint_records.empty())
-        {
-            return false;
-        }
-
-        std::unordered_map<std::uint64_t, InodeRecord> rebuilt_inodes;
-        std::unordered_map<std::wstring, std::uint64_t> rebuilt_path_index;
-        std::vector<DirectoryLink> rebuilt_directory_links;
-        if (!RebuildInodeStateFromBtreeRecords(
-                disk_loaded_btree_checkpoint_records,
-                rebuilt_inodes,
-                rebuilt_path_index,
-                rebuilt_directory_links))
-        {
-            return false;
-        }
-
-        if (!disk_loaded_inodes.empty() &&
-            rebuilt_inodes.size() <= disk_loaded_inodes.size() &&
-            rebuilt_path_index.size() <= disk_loaded_path_index.size() &&
-            rebuilt_directory_links.size() <= disk_loaded_directory_links.size())
-        {
-            return false;
-        }
-
-        discard_native_read_extent_selection();
-        disk_loaded_inodes = std::move(rebuilt_inodes);
-        disk_loaded_path_index = std::move(rebuilt_path_index);
-        disk_loaded_directory_links = std::move(rebuilt_directory_links);
-        std::unordered_map<std::uint64_t, std::vector<FileExtent>> rebuilt_read_extents;
-        if (RebuildReadExtentsFromBtreeRecords(
-                disk_loaded_btree_checkpoint_records,
-                disk_loaded_inodes,
-                rebuilt_read_extents))
-        {
-            committed_read_extents_ = std::move(rebuilt_read_extents);
-            InvalidateCommittedReadExtentSnapshotCache();
-        }
-        if (disk_loaded_btree_last_committed_xid.has_value())
-        {
-            disk_loaded_inode_last_committed_xid = std::max(
-                disk_loaded_inode_last_committed_xid.value_or(0),
-                disk_loaded_btree_last_committed_xid.value());
-        }
-        return true;
-    };
-    const auto reconcile_inode_state_from_native_projection = [&]() -> bool
-    {
-        if (!IsLikelyRawDevicePath(context_.device_path))
-        {
-            return false;
-        }
-
-        NativeApfsVolumeProjection projection{};
-        std::wstring projection_error;
-        if (!NativeApfsReader::TryLoadVolumeProjection(
-                *device_,
-                context_.volume_object_id,
-                projection,
-                projection_error))
-        {
-            if (IsReadTraceEnabled())
-            {
-                std::wcerr << L"[MetadataStore] Native projection rebuild failed"
-                           << L" reason=" << (projection_error.empty() ? L"Unknown" : projection_error)
-                           << std::endl;
-            }
-            return false;
-        }
-        if (projection.inodes.empty() || projection.btree_records.empty())
-        {
-            return false;
-        }
-        context_.incompatible_features = projection.incompatible_features;
-
-        std::unordered_map<std::uint64_t, InodeRecord> projected_inodes;
-        std::unordered_map<std::wstring, std::uint64_t> projected_path_index;
-        std::vector<DirectoryLink> projected_directory_links;
-        if (!BuildNativeProjectionInodeGraph(
-                projection,
-                [this](const std::wstring& path)
-                {
-                    return CanonicalPathKeyFromNormalizedPath(path);
-                },
-                projected_inodes,
-                projected_path_index,
-                projected_directory_links))
-        {
-            return false;
-        }
-
-        const auto read_extents_snapshot = committed_read_extents_;
-        native_read_extent_projection_checkpoint_xid_.reset();
-        committed_read_extents_.clear();
-        InvalidateCommittedReadExtentSnapshotCache();
-        for (auto& [object_id, extents] : projection.read_extents_by_inode)
-        {
-            if (!SetCommittedReadExtents(object_id, std::move(extents)))
-            {
-                committed_read_extents_.erase(object_id);
-                InvalidateCommittedReadExtentSnapshotCacheForObject(object_id);
-            }
-        }
-
-        if (!ValidateInodeGraphState(
-                projected_inodes,
-                projected_path_index,
-                projected_directory_links,
-                /*require_root_object=*/true))
-        {
-            committed_read_extents_ = read_extents_snapshot;
-            InvalidateCommittedReadExtentSnapshotCache();
-            return false;
-        }
-
-        if (!disk_loaded_inodes.empty() &&
-            projected_inodes.size() <= disk_loaded_inodes.size() &&
-            projection.btree_records.size() <= disk_loaded_btree_checkpoint_records.size())
-        {
-            committed_read_extents_ = read_extents_snapshot;
-            InvalidateCommittedReadExtentSnapshotCache();
-            return false;
-        }
-
-        disk_loaded_inodes = std::move(projected_inodes);
-        disk_loaded_path_index = std::move(projected_path_index);
-        disk_loaded_directory_links = std::move(projected_directory_links);
-        disk_loaded_native_read_extents = committed_read_extents_;
-        disk_loaded_btree_checkpoint_records = std::move(projection.btree_records);
-        disk_loaded_btree_last_committed_xid = std::max(
-            disk_loaded_btree_last_committed_xid.value_or(0),
-            projection.checkpoint_xid);
-        disk_loaded_inode_last_committed_xid = std::max(
-            disk_loaded_inode_last_committed_xid.value_or(0),
-            projection.checkpoint_xid);
-
-        disk_loaded_object_map.clear();
-        for (const auto& [object_id, inode] : disk_loaded_inodes)
-        {
-            if (!inode.is_directory &&
-                inode.data_physical_address != 0 &&
-                (inode.logical_size != 0 || inode.allocation_size.value_or(0) != 0))
-            {
-                disk_loaded_object_map[object_id] = ObjectMapUpdate
-                {
-                    object_id,
-                    inode.data_physical_address,
-                    inode.logical_size,
-                    projection.checkpoint_xid
-                };
-            }
-        }
-        return true;
-    };
-
-    struct ObjectMapCheckpointCandidate
-    {
-        std::uint64_t xid = 0;
-        std::unordered_map<std::uint64_t, ObjectMapUpdate> object_map;
-        std::optional<std::uint64_t> last_committed_xid;
-    };
-    struct SpacemanCheckpointCandidate
-    {
-        std::uint64_t xid = 0;
-        std::vector<SpacemanAllocation> allocations;
-        std::vector<SpacemanAllocation> free_extents;
-        std::uint64_t next_extent = 0;
-        std::uint64_t working_next_extent = 0;
-        std::optional<std::uint64_t> last_committed_xid;
-    };
-    struct InodeCheckpointCandidate
-    {
-        std::uint64_t xid = 0;
-        std::unordered_map<std::uint64_t, InodeRecord> inodes;
-        std::unordered_map<std::wstring, std::uint64_t> path_index;
-        std::vector<DirectoryLink> directory_links;
-        std::optional<std::uint64_t> last_committed_xid;
-    };
-    struct BtreeCheckpointCandidate
-    {
-        std::uint64_t xid = 0;
-        std::vector<BtreeRecord> records;
-        std::optional<std::uint64_t> last_committed_xid;
-    };
-
-    const auto clear_checkpoint_load_scratch = [&]()
-    {
-        committed_object_map_.clear();
-        InvalidateCommittedObjectMapOrderCache();
-        committed_spaceman_allocations_.clear();
-        committed_spaceman_free_extents_.clear();
-        committed_btree_records_.clear();
-        committed_btree_index_by_key_.clear();
-        committed_btree_inode_key_by_object_id_.clear();
-        committed_inodes_.clear();
-        InvalidateCommittedInodeOrderCache();
-        committed_path_index_.clear();
-        committed_directory_links_.clear();
-        ClearCommittedDirectoryLinkIndexes();
-        working_inodes_.clear();
-        working_path_index_.clear();
-        working_directory_links_.clear();
-        RebuildWorkingDirectoryIndexes();
-        working_spaceman_free_extents_.clear();
-        next_ephemeral_extent_ = disk_loaded_next_extent;
-        working_next_ephemeral_extent_ = disk_loaded_next_extent;
-        last_committed_xid_.reset();
-    };
-
-    const auto require_coherent_native_checkpoint_set = RequiresCanonicalNonFixtureCommitPath();
-    bool coherent_native_checkpoint_selected = false;
-    if (require_coherent_native_checkpoint_set)
-    {
-        std::vector<ObjectMapCheckpointCandidate> object_map_candidates;
-        std::vector<SpacemanCheckpointCandidate> spaceman_candidates;
-        std::vector<InodeCheckpointCandidate> inode_candidates;
-        std::vector<BtreeCheckpointCandidate> btree_candidates;
-
-        for (const auto object_map_block : ResolveObjectMapCheckpointBlockIndices())
-        {
-            std::vector<std::byte> object_map_bytes;
-            if (!ReadBlockByIndexDirect(object_map_block, object_map_bytes))
-            {
-                continue;
-            }
-
-            clear_checkpoint_load_scratch();
-            if (!LoadObjectMapCheckpointBlock(object_map_block, object_map_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(object_map_bytes, 12);
-            if (candidate_xid == 0)
-            {
-                continue;
-            }
-            object_map_candidates.push_back(
-                ObjectMapCheckpointCandidate
-                {
-                    candidate_xid,
-                    committed_object_map_,
-                    last_committed_xid_,
-                });
-        }
-
-        for (const auto spaceman_checkpoint_block : ResolveSpacemanCheckpointBlockIndices())
-        {
-            std::vector<std::byte> spaceman_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(spaceman_checkpoint_block, spaceman_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            clear_checkpoint_load_scratch();
-            if (!LoadSpacemanCheckpointBlock(spaceman_checkpoint_block, spaceman_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(spaceman_checkpoint_bytes, 12);
-            if (candidate_xid == 0)
-            {
-                continue;
-            }
-            spaceman_candidates.push_back(
-                SpacemanCheckpointCandidate
-                {
-                    candidate_xid,
-                    committed_spaceman_allocations_,
-                    committed_spaceman_free_extents_,
-                    next_ephemeral_extent_,
-                    working_next_ephemeral_extent_,
-                    last_committed_xid_,
-                });
-        }
-
-        for (const auto inode_checkpoint_block : ResolveInodeCheckpointBlockIndices())
-        {
-            std::vector<std::byte> inode_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(inode_checkpoint_block, inode_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            clear_checkpoint_load_scratch();
-            if (!LoadInodeCheckpointBlock(inode_checkpoint_block, inode_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(inode_checkpoint_bytes, 12);
-            if (candidate_xid == 0)
-            {
-                continue;
-            }
-            inode_candidates.push_back(
-                InodeCheckpointCandidate
-                {
-                    candidate_xid,
-                    committed_inodes_,
-                    committed_path_index_,
-                    committed_directory_links_,
-                    last_committed_xid_,
-                });
-        }
-
-        for (const auto btree_checkpoint_block : ResolveBtreeCheckpointBlockIndices())
-        {
-            std::vector<std::byte> btree_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(btree_checkpoint_block, btree_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            clear_checkpoint_load_scratch();
-            if (!LoadBtreeCheckpointBlock(btree_checkpoint_block, btree_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(btree_checkpoint_bytes, 12);
-            if (candidate_xid == 0)
-            {
-                continue;
-            }
-            btree_candidates.push_back(
-                BtreeCheckpointCandidate
-                {
-                    candidate_xid,
-                    committed_btree_records_,
-                    last_committed_xid_,
-                });
-        }
-
-        clear_checkpoint_load_scratch();
-
-        const auto find_object_map_candidate = [&](std::uint64_t xid) -> const ObjectMapCheckpointCandidate*
-        {
-            for (const auto& candidate : object_map_candidates)
-            {
-                if (candidate.xid == xid)
-                {
-                    return &candidate;
-                }
-            }
-            return nullptr;
-        };
-        const auto find_spaceman_candidate = [&](std::uint64_t xid) -> const SpacemanCheckpointCandidate*
-        {
-            for (const auto& candidate : spaceman_candidates)
-            {
-                if (candidate.xid == xid)
-                {
-                    return &candidate;
-                }
-            }
-            return nullptr;
-        };
-        const auto find_inode_candidate = [&](std::uint64_t xid) -> const InodeCheckpointCandidate*
-        {
-            for (const auto& candidate : inode_candidates)
-            {
-                if (candidate.xid == xid)
-                {
-                    return &candidate;
-                }
-            }
-            return nullptr;
-        };
-        const auto find_btree_candidate = [&](std::uint64_t xid) -> const BtreeCheckpointCandidate*
-        {
-            for (const auto& candidate : btree_candidates)
-            {
-                if (candidate.xid == xid)
-                {
-                    return &candidate;
-                }
-            }
-            return nullptr;
-        };
-
-        std::set<std::uint64_t> candidate_xids;
-        for (const auto& candidate : object_map_candidates)
-        {
-            candidate_xids.insert(candidate.xid);
-        }
-        for (const auto& candidate : inode_candidates)
-        {
-            candidate_xids.insert(candidate.xid);
-        }
-        for (const auto& candidate : btree_candidates)
-        {
-            candidate_xids.insert(candidate.xid);
-        }
-
-        std::uint64_t selected_coherent_xid = 0;
-        const ObjectMapCheckpointCandidate* selected_object_map = nullptr;
-        const SpacemanCheckpointCandidate* selected_spaceman = nullptr;
-        const InodeCheckpointCandidate* selected_inode = nullptr;
-        const BtreeCheckpointCandidate* selected_btree = nullptr;
-        for (auto it = candidate_xids.rbegin(); it != candidate_xids.rend(); ++it)
-        {
-            const auto xid = *it;
-            const auto object_map_candidate = find_object_map_candidate(xid);
-            const auto inode_candidate = find_inode_candidate(xid);
-            const auto btree_candidate = find_btree_candidate(xid);
-            if (object_map_candidate == nullptr ||
-                inode_candidate == nullptr ||
-                btree_candidate == nullptr)
-            {
-                continue;
-            }
-
-            selected_coherent_xid = xid;
-            selected_object_map = object_map_candidate;
-            selected_inode = inode_candidate;
-            selected_btree = btree_candidate;
-            break;
-        }
-
-        if (context_.shared_container_session)
-        {
-            for (const auto& candidate : spaceman_candidates)
-            {
-                if (selected_spaceman == nullptr ||
-                    candidate.xid > selected_spaceman->xid)
-                {
-                    selected_spaceman = &candidate;
-                }
-            }
-        }
-        else if (selected_coherent_xid != 0)
-        {
-            selected_spaceman = find_spaceman_candidate(selected_coherent_xid);
-        }
-
-        if (selected_coherent_xid != 0 &&
-            selected_object_map != nullptr &&
-            selected_spaceman != nullptr &&
-            selected_inode != nullptr &&
-            selected_btree != nullptr)
-        {
-            disk_loaded_object_map = selected_object_map->object_map;
-            disk_loaded_allocations = selected_spaceman->allocations;
-            disk_loaded_free_extents = selected_spaceman->free_extents;
-            disk_loaded_next_extent = std::max(disk_loaded_next_extent, selected_spaceman->next_extent);
-            disk_loaded_inodes = selected_inode->inodes;
-            disk_loaded_path_index = selected_inode->path_index;
-            disk_loaded_directory_links = selected_inode->directory_links;
-            disk_loaded_btree_checkpoint_records = selected_btree->records;
-            disk_loaded_checkpoint_xid = std::max(
-                disk_loaded_checkpoint_xid,
-                selected_spaceman->xid);
-            disk_loaded_last_committed_xid = selected_coherent_xid;
-            disk_loaded_inode_last_committed_xid = selected_inode->last_committed_xid.value_or(selected_coherent_xid);
-            disk_loaded_btree_last_committed_xid = selected_btree->last_committed_xid.value_or(selected_coherent_xid);
-            coherent_native_checkpoint_selected = true;
-            reconcile_inode_state_from_btree();
-        }
-        else
-        {
-            disk_loaded_object_map.clear();
-            disk_loaded_allocations.clear();
-            disk_loaded_free_extents.clear();
-            disk_loaded_inodes.clear();
-            disk_loaded_path_index.clear();
-            disk_loaded_directory_links.clear();
-            disk_loaded_btree_checkpoint_records.clear();
-            disk_loaded_btree_last_committed_xid.reset();
-            disk_loaded_inode_last_committed_xid.reset();
-            disk_loaded_last_committed_xid.reset();
-        }
-
-        if (IsReadTraceEnabled())
-        {
-            std::wcerr << L"[MetadataStore] Coherent native checkpoint selection"
-                       << L" selectedXid=" << selected_coherent_xid
-                       << L" objectMapCandidates=" << object_map_candidates.size()
-                       << L" spacemanCandidates=" << spaceman_candidates.size()
-                       << L" inodeCandidates=" << inode_candidates.size()
-                       << L" btreeCandidates=" << btree_candidates.size()
-                       << std::endl;
-        }
-    }
-
-    auto btree_checkpoint_blocks = ResolveBtreeCheckpointBlockIndices();
-    if (!require_coherent_native_checkpoint_set && !btree_checkpoint_blocks.empty())
-    {
-        std::uint64_t selected_checkpoint_xid = 0;
-        bool selected_checkpoint_valid = false;
-        std::vector<BtreeRecord> selected_btree_records;
-        std::optional<std::uint64_t> selected_last_committed_xid;
-
-        for (const auto btree_checkpoint_block : btree_checkpoint_blocks)
-        {
-            std::vector<std::byte> btree_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(btree_checkpoint_block, btree_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            committed_btree_records_.clear();
-            committed_btree_index_by_key_.clear();
-            committed_btree_inode_key_by_object_id_.clear();
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-            if (!LoadBtreeCheckpointBlock(btree_checkpoint_block, btree_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(btree_checkpoint_bytes, 12);
-            if (!selected_checkpoint_valid || candidate_xid > selected_checkpoint_xid)
-            {
-                selected_checkpoint_xid = candidate_xid;
-                selected_btree_records = committed_btree_records_;
-                selected_last_committed_xid = last_committed_xid_;
-                selected_checkpoint_valid = true;
-            }
-        }
-
-        if (selected_checkpoint_valid)
-        {
-            disk_loaded_btree_checkpoint_records = std::move(selected_btree_records);
-            disk_loaded_btree_last_committed_xid = selected_last_committed_xid;
-        }
-        committed_btree_records_.clear();
-        committed_btree_index_by_key_.clear();
-        committed_btree_inode_key_by_object_id_.clear();
-    }
-
-    auto inode_checkpoint_blocks = ResolveInodeCheckpointBlockIndices();
-    if (!require_coherent_native_checkpoint_set && !inode_checkpoint_blocks.empty())
-    {
-        std::uint64_t selected_checkpoint_xid = 0;
-        bool selected_checkpoint_valid = false;
-        std::unordered_map<std::uint64_t, InodeRecord> selected_inodes;
-        std::unordered_map<std::wstring, std::uint64_t> selected_path_index;
-        std::vector<DirectoryLink> selected_directory_links;
-        std::optional<std::uint64_t> selected_last_committed_xid;
-
-        for (const auto inode_checkpoint_block : inode_checkpoint_blocks)
-        {
-            std::vector<std::byte> inode_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(inode_checkpoint_block, inode_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            committed_inodes_.clear();
-            InvalidateCommittedInodeOrderCache();
-            committed_path_index_.clear();
-            committed_directory_links_.clear();
-            ClearCommittedDirectoryLinkIndexes();
-            working_inodes_.clear();
-            working_path_index_.clear();
-            working_directory_links_.clear();
-            RebuildWorkingDirectoryIndexes();
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-
-            if (!LoadInodeCheckpointBlock(inode_checkpoint_block, inode_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            const auto candidate_xid = ReadLe64(inode_checkpoint_bytes, 12);
-            if (!selected_checkpoint_valid || candidate_xid > selected_checkpoint_xid)
-            {
-                selected_checkpoint_xid = candidate_xid;
-                selected_inodes = committed_inodes_;
-                selected_path_index = committed_path_index_;
-                selected_directory_links = committed_directory_links_;
-                selected_last_committed_xid = last_committed_xid_;
-                selected_checkpoint_valid = true;
-            }
-        }
-
-        if (selected_checkpoint_valid)
-        {
-            disk_loaded_inodes = std::move(selected_inodes);
-            disk_loaded_path_index = std::move(selected_path_index);
-            disk_loaded_directory_links = std::move(selected_directory_links);
-            disk_loaded_inode_last_committed_xid = selected_last_committed_xid;
-        }
-        committed_inodes_.clear();
-        InvalidateCommittedInodeOrderCache();
-        committed_path_index_.clear();
-        committed_directory_links_.clear();
-        ClearCommittedDirectoryLinkIndexes();
-        working_inodes_.clear();
-        working_path_index_.clear();
-        working_directory_links_.clear();
-        RebuildWorkingDirectoryIndexes();
-    }
-
-    if (!require_coherent_native_checkpoint_set || !coherent_native_checkpoint_selected)
-    {
-        reconcile_inode_state_from_btree();
-        reconcile_inode_state_from_native_projection();
-    }
-    if (disk_loaded_inodes.empty() &&
-        !native_loaded_inodes.empty())
-    {
-        disk_loaded_inodes = native_loaded_inodes;
-        disk_loaded_path_index = native_loaded_path_index;
-        disk_loaded_directory_links = native_loaded_directory_links;
-        if (disk_loaded_btree_checkpoint_records.empty())
-        {
-            disk_loaded_native_read_extents = std::move(native_loaded_read_extents);
-        }
-    }
-
-    auto replay_checkpoint_blocks = ResolveReplayCheckpointBlockIndices();
-    if (!replay_checkpoint_blocks.empty())
-    {
-        std::uint64_t selected_replay_target_xid = 0;
-        std::uint64_t selected_replay_commit_blob_address = 0;
-        std::uint64_t selected_replay_commit_blob_bytes = 0;
-        int selected_replay_priority = 0;
-        bool selected_replay_valid = false;
-        const auto can_advance_superblock_xid =
-            loaded_superblock_checkpoint_xid_ < std::numeric_limits<std::uint64_t>::max();
-        for (const auto replay_checkpoint_block : replay_checkpoint_blocks)
-        {
-            std::vector<std::byte> replay_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(replay_checkpoint_block, replay_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            std::uint64_t candidate_target_xid = 0;
-            std::uint64_t candidate_source_xid = 0;
-            std::uint64_t candidate_commit_blob_address = 0;
-            std::uint64_t candidate_commit_blob_bytes = 0;
-            if (!LoadReplayCheckpointBlock(
-                    replay_checkpoint_block,
-                    replay_checkpoint_bytes,
-                    candidate_target_xid,
-                    candidate_source_xid,
-                    candidate_commit_blob_address,
-                    candidate_commit_blob_bytes))
-            {
-                continue;
-            }
-
-            const auto matches_pending_window =
-                can_advance_superblock_xid &&
-                candidate_source_xid == loaded_superblock_checkpoint_xid_ &&
-                candidate_target_xid == (loaded_superblock_checkpoint_xid_ + 1);
-            const auto matches_applied_window =
-                candidate_target_xid == loaded_superblock_checkpoint_xid_;
-            if (!matches_pending_window && !matches_applied_window)
-            {
-                continue;
-            }
-            if (!ValidateReplayCommitBlobCandidate(
-                    candidate_commit_blob_address,
-                    candidate_commit_blob_bytes,
-                    candidate_source_xid,
-                    candidate_target_xid))
-            {
-                continue;
-            }
-
-            const int candidate_priority = matches_pending_window ? 2 : 1;
-            if (!selected_replay_valid ||
-                candidate_priority > selected_replay_priority ||
-                (candidate_priority == selected_replay_priority &&
-                 candidate_target_xid > selected_replay_target_xid))
-            {
-                selected_replay_target_xid = candidate_target_xid;
-                selected_replay_commit_blob_address = candidate_commit_blob_address;
-                selected_replay_commit_blob_bytes = candidate_commit_blob_bytes;
-                selected_replay_priority = candidate_priority;
-                selected_replay_valid = true;
-            }
-        }
-
-        if (selected_replay_valid)
-        {
-            disk_loaded_replay_target_xid = selected_replay_target_xid;
-            disk_loaded_replay_commit_blob_address = selected_replay_commit_blob_address;
-            disk_loaded_replay_commit_blob_bytes = selected_replay_commit_blob_bytes;
-            disk_loaded_replay_priority = selected_replay_priority;
-        }
-    }
-
-    const auto has_disk_replay_commit_blob_metadata_for_checkpoint_load =
-        disk_loaded_replay_target_xid.has_value() &&
-        disk_loaded_replay_commit_blob_address.has_value() &&
-        disk_loaded_replay_commit_blob_bytes.has_value() &&
-        disk_loaded_replay_commit_blob_address.value() > 0 &&
-        disk_loaded_replay_commit_blob_bytes.value() > 0;
-    const auto can_advance_superblock_xid_for_checkpoint_load =
-        loaded_superblock_checkpoint_xid_ < std::numeric_limits<std::uint64_t>::max();
-    const auto disk_replay_pending_window_for_checkpoint_load =
-        has_disk_replay_commit_blob_metadata_for_checkpoint_load &&
-        can_advance_superblock_xid_for_checkpoint_load &&
-        disk_loaded_replay_priority.value_or(0) >= 2 &&
-        disk_loaded_replay_target_xid.value() == (loaded_superblock_checkpoint_xid_ + 1);
-
-    std::optional<std::uint64_t> disk_loaded_native_pending_xid;
-    const auto remember_native_pending_xid = [&](std::uint64_t persisted_xid)
-    {
-        if (can_advance_superblock_xid_for_checkpoint_load &&
-            persisted_xid == (loaded_superblock_checkpoint_xid_ + 1))
-        {
-            disk_loaded_native_pending_xid = std::max(
-                disk_loaded_native_pending_xid.value_or(0),
-                persisted_xid);
-        }
-    };
-    const auto block_matches_magic = [](const std::vector<std::byte>& block, const std::array<char, 12>& magic)
-    {
-        if (block.size() < kCheckpointHeaderBytes)
-        {
-            return false;
-        }
-        for (std::size_t index = 0; index < magic.size(); ++index)
-        {
-            if (std::to_integer<unsigned char>(block[index]) != static_cast<unsigned char>(magic[index]))
-            {
-                return false;
-            }
-        }
-        return true;
-    };
-    const auto scan_native_pending_xids = [&](const std::vector<std::uint64_t>& blocks, const std::vector<std::array<char, 12>>& magics)
-    {
-        for (const auto block_index : blocks)
-        {
-            std::vector<std::byte> block;
-            if (!ReadBlockByIndexDirect(block_index, block))
-            {
-                continue;
-            }
-            for (const auto& magic : magics)
-            {
-                if (block_matches_magic(block, magic))
-                {
-                    remember_native_pending_xid(ReadLe64(block, 12));
-                    break;
-                }
-            }
-        }
-    };
-    scan_native_pending_xids(
-        ResolveObjectMapCheckpointBlockIndices(),
-        { { { 'A', 'P', 'F', 'S', 'R', 'W', 'O', 'M', 'A', 'P', '3', '\0' } } });
-    if (!context_.shared_container_session)
-    {
-        scan_native_pending_xids(
-            ResolveSpacemanCheckpointBlockIndices(),
-            { { { 'A', 'P', 'F', 'S', 'R', 'W', 'S', 'P', 'M', '3', '\0', '\0' } } });
-    }
-    scan_native_pending_xids(
-        ResolveInodeCheckpointBlockIndices(),
-        {
-            { { 'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '4', '\0' } },
-            { { 'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '5', '\0' } },
-            { { 'A', 'P', 'F', 'S', 'R', 'W', 'I', 'N', 'O', 'D', '6', '\0' } },
-        });
-    scan_native_pending_xids(
-        ResolveBtreeCheckpointBlockIndices(),
-        { { { 'A', 'P', 'F', 'S', 'R', 'W', 'B', 'T', 'R', '5', '\0', '\0' } } });
-
-    if (disk_replay_pending_window_for_checkpoint_load)
-    {
-        const auto target_xid = disk_loaded_replay_target_xid.value();
-        replay_checkpoint_load_xid_ = target_xid;
-
-        std::unordered_map<std::uint64_t, ObjectMapUpdate> selected_object_map;
-        bool selected_object_map_valid = false;
-        for (const auto object_map_block : ResolveObjectMapCheckpointBlockIndices())
-        {
-            std::vector<std::byte> object_map_bytes;
-            if (!ReadBlockByIndexDirect(object_map_block, object_map_bytes))
-            {
-                continue;
-            }
-
-            committed_object_map_.clear();
-            InvalidateCommittedObjectMapOrderCache();
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-            if (!LoadObjectMapCheckpointBlock(object_map_block, object_map_bytes) ||
-                ReadLe64(object_map_bytes, 12) != target_xid)
-            {
-                continue;
-            }
-
-            selected_object_map = committed_object_map_;
-            selected_object_map_valid = true;
-            break;
-        }
-        if (selected_object_map_valid)
-        {
-            disk_loaded_object_map = std::move(selected_object_map);
-        }
-        committed_object_map_.clear();
-        InvalidateCommittedObjectMapOrderCache();
-
-        std::vector<SpacemanAllocation> selected_allocations;
-        std::vector<SpacemanAllocation> selected_free_extents;
-        std::uint64_t selected_next_extent = disk_loaded_next_extent;
-        bool selected_spaceman_valid = false;
-        for (const auto spaceman_checkpoint_block : ResolveSpacemanCheckpointBlockIndices())
-        {
-            std::vector<std::byte> spaceman_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(spaceman_checkpoint_block, spaceman_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            committed_spaceman_allocations_.clear();
-            committed_spaceman_free_extents_.clear();
-            working_spaceman_free_extents_.clear();
-            next_ephemeral_extent_ = disk_loaded_next_extent;
-            working_next_ephemeral_extent_ = disk_loaded_next_extent;
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-            if (!LoadSpacemanCheckpointBlock(spaceman_checkpoint_block, spaceman_checkpoint_bytes) ||
-                ReadLe64(spaceman_checkpoint_bytes, 12) != target_xid)
-            {
-                continue;
-            }
-
-            selected_allocations = committed_spaceman_allocations_;
-            selected_free_extents = committed_spaceman_free_extents_;
-            selected_next_extent = next_ephemeral_extent_;
-            selected_spaceman_valid = true;
-            break;
-        }
-        if (selected_spaceman_valid)
-        {
-            disk_loaded_allocations = std::move(selected_allocations);
-            disk_loaded_free_extents = std::move(selected_free_extents);
-            disk_loaded_next_extent = std::max(disk_loaded_next_extent, selected_next_extent);
-        }
-        committed_spaceman_allocations_.clear();
-        committed_spaceman_free_extents_.clear();
-        working_spaceman_free_extents_.clear();
-
-        std::vector<BtreeRecord> selected_btree_records;
-        std::optional<std::uint64_t> selected_btree_last_committed_xid;
-        bool selected_btree_valid = false;
-        for (const auto btree_checkpoint_block : ResolveBtreeCheckpointBlockIndices())
-        {
-            std::vector<std::byte> btree_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(btree_checkpoint_block, btree_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            committed_btree_records_.clear();
-            committed_btree_index_by_key_.clear();
-            committed_btree_inode_key_by_object_id_.clear();
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-            if (!LoadBtreeCheckpointBlock(btree_checkpoint_block, btree_checkpoint_bytes) ||
-                ReadLe64(btree_checkpoint_bytes, 12) != target_xid)
-            {
-                continue;
-            }
-
-            selected_btree_records = committed_btree_records_;
-            selected_btree_last_committed_xid = last_committed_xid_;
-            selected_btree_valid = true;
-            break;
-        }
-        if (selected_btree_valid)
-        {
-            discard_native_read_extent_selection();
-            disk_loaded_btree_checkpoint_records = std::move(selected_btree_records);
-            disk_loaded_btree_last_committed_xid = selected_btree_last_committed_xid;
-        }
-        committed_btree_records_.clear();
-        committed_btree_index_by_key_.clear();
-        committed_btree_inode_key_by_object_id_.clear();
-
-        std::unordered_map<std::uint64_t, InodeRecord> selected_inodes;
-        std::unordered_map<std::wstring, std::uint64_t> selected_path_index;
-        std::vector<DirectoryLink> selected_directory_links;
-        std::optional<std::uint64_t> selected_inode_last_committed_xid;
-        bool selected_inode_valid = false;
-        for (const auto inode_checkpoint_block : ResolveInodeCheckpointBlockIndices())
-        {
-            std::vector<std::byte> inode_checkpoint_bytes;
-            if (!ReadBlockByIndexDirect(inode_checkpoint_block, inode_checkpoint_bytes))
-            {
-                continue;
-            }
-
-            committed_inodes_.clear();
-            InvalidateCommittedInodeOrderCache();
-            committed_path_index_.clear();
-            committed_directory_links_.clear();
-            ClearCommittedDirectoryLinkIndexes();
-            working_inodes_.clear();
-            working_path_index_.clear();
-            working_directory_links_.clear();
-            RebuildWorkingDirectoryIndexes();
-            last_committed_xid_ = disk_loaded_last_committed_xid;
-
-            if (!LoadInodeCheckpointBlock(inode_checkpoint_block, inode_checkpoint_bytes) ||
-                ReadLe64(inode_checkpoint_bytes, 12) != target_xid)
-            {
-                continue;
-            }
-
-            selected_inodes = committed_inodes_;
-            selected_path_index = committed_path_index_;
-            selected_directory_links = committed_directory_links_;
-            selected_inode_last_committed_xid = last_committed_xid_;
-            selected_inode_valid = true;
-            break;
-        }
-        if (selected_inode_valid)
-        {
-            discard_native_read_extent_selection();
-            disk_loaded_inodes = std::move(selected_inodes);
-            disk_loaded_path_index = std::move(selected_path_index);
-            disk_loaded_directory_links = std::move(selected_directory_links);
-            disk_loaded_inode_last_committed_xid = selected_inode_last_committed_xid;
-        }
-        committed_inodes_.clear();
-        InvalidateCommittedInodeOrderCache();
-        committed_path_index_.clear();
-        committed_directory_links_.clear();
-        ClearCommittedDirectoryLinkIndexes();
-        working_inodes_.clear();
-        working_path_index_.clear();
-        working_directory_links_.clear();
-        RebuildWorkingDirectoryIndexes();
-
-        reconcile_inode_state_from_btree();
-        reconcile_inode_state_from_native_projection();
-
-        replay_checkpoint_load_xid_.reset();
-    }
-
-    const auto apply_disk_fallback = [&](bool persistent_state_corrupt) -> bool
-    {
-        const auto require_canonical_non_fixture_commit_path = RequiresCanonicalNonFixtureCommitPath();
-        const auto has_disk_replay_commit_blob_metadata =
-            disk_loaded_replay_target_xid.has_value() &&
-            disk_loaded_replay_commit_blob_address.has_value() &&
-            disk_loaded_replay_commit_blob_bytes.has_value() &&
-            disk_loaded_replay_commit_blob_address.value() > 0 &&
-            disk_loaded_replay_commit_blob_bytes.value() > 0;
-        const auto can_advance_superblock_xid =
-            loaded_superblock_checkpoint_xid_ < std::numeric_limits<std::uint64_t>::max();
-        const auto disk_replay_pending_window =
-            has_disk_replay_commit_blob_metadata &&
-            can_advance_superblock_xid &&
-            disk_loaded_replay_priority.value_or(0) >= 2 &&
-            disk_loaded_replay_target_xid.value() == (loaded_superblock_checkpoint_xid_ + 1);
-        last_replay_checkpoint_candidate_present_ = has_disk_replay_commit_blob_metadata;
-        last_replay_checkpoint_pending_window_ = disk_replay_pending_window;
-
-        if (persistent_state_corrupt && !persistent_state_path_.empty())
-        {
-            std::error_code fs_ec;
-            auto corrupt_path = persistent_state_path_;
-            corrupt_path += L".corrupt";
-            std::filesystem::remove(corrupt_path, fs_ec);
-            fs_ec.clear();
-            std::filesystem::rename(persistent_state_path_, corrupt_path, fs_ec);
-            if (fs_ec)
-            {
-                fs_ec.clear();
-                std::filesystem::remove(persistent_state_path_, fs_ec);
-            }
-        }
-
-        checkpoint_xid_ = disk_loaded_checkpoint_xid;
-        recovery_required_ = false;
-        recovery_reason_.clear();
-        committed_object_map_ = disk_loaded_object_map;
-        InvalidateCommittedObjectMapOrderCache();
-        committed_spaceman_allocations_ = disk_loaded_allocations;
-        committed_spaceman_free_extents_ = disk_loaded_free_extents;
-        committed_btree_records_ = disk_loaded_btree_checkpoint_records.empty()
-            ? disk_loaded_btree_records
-            : disk_loaded_btree_checkpoint_records;
-        if (!RebuildCommittedBtreeIndex())
-        {
-            return false;
-        }
-        last_committed_xid_ = disk_loaded_last_committed_xid;
-        if (disk_loaded_btree_last_committed_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_btree_last_committed_xid.value());
-        }
-        if (disk_loaded_inode_last_committed_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_inode_last_committed_xid.value());
-        }
-        if (disk_loaded_replay_target_xid.has_value() &&
-            (!require_canonical_non_fixture_commit_path || disk_replay_pending_window))
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_replay_target_xid.value());
-        }
-        else if (disk_loaded_native_pending_xid.has_value() &&
-                 !IsLikelyRawDevicePath(context_.device_path))
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_native_pending_xid.value());
-        }
-        committed_inodes_ = disk_loaded_inodes;
-        InvalidateCommittedInodeOrderCache();
-        committed_path_index_ = disk_loaded_path_index;
-        committed_directory_links_ = disk_loaded_directory_links;
-        RebuildCommittedDirectoryLinkIndex();
-        if (disk_loaded_native_read_extents)
-        {
-            // The selected native graph owns the complete validated map; its
-            // legacy B-tree projection omits sparse and fragmented streams.
-            committed_read_extents_ = *disk_loaded_native_read_extents;
-            InvalidateCommittedReadExtentSnapshotCache();
-        }
-        else if (!committed_btree_records_.empty())
-        {
-            std::unordered_map<std::uint64_t, std::vector<FileExtent>> btree_read_extents;
-            if (RebuildReadExtentsFromBtreeRecords(
-                    committed_btree_records_,
-                    committed_inodes_,
-                    btree_read_extents))
-            {
-                committed_read_extents_ = std::move(btree_read_extents);
-                InvalidateCommittedReadExtentSnapshotCache();
-            }
-        }
-        next_ephemeral_extent_ = std::max(next_ephemeral_extent_, disk_loaded_next_extent);
-        last_commit_blob_address_.reset();
-        last_commit_blob_bytes_.reset();
-        if (disk_loaded_replay_commit_blob_address.has_value() &&
-            disk_loaded_replay_commit_blob_bytes.has_value() &&
-            disk_loaded_replay_commit_blob_address.value() > 0 &&
-            disk_loaded_replay_commit_blob_bytes.value() > 0 &&
-            (!require_canonical_non_fixture_commit_path || disk_replay_pending_window))
-        {
-            last_commit_blob_address_ = disk_loaded_replay_commit_blob_address.value();
-            last_commit_blob_bytes_ = disk_loaded_replay_commit_blob_bytes.value();
-            if (disk_loaded_replay_commit_blob_address.value() <=
-                (std::numeric_limits<std::uint64_t>::max() - disk_loaded_replay_commit_blob_bytes.value()))
-            {
-                const auto commit_end = disk_loaded_replay_commit_blob_address.value() +
-                                        disk_loaded_replay_commit_blob_bytes.value();
-                if (commit_end > next_ephemeral_extent_)
-                {
-                    next_ephemeral_extent_ = commit_end;
-                }
-            }
-        }
-        working_inodes_ = committed_inodes_;
-        working_path_index_ = committed_path_index_;
-        working_directory_links_ = committed_directory_links_;
-        working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-        working_read_extents_ = committed_read_extents_;
-        pending_read_extent_updates_.clear();
-        prepared_payload_ranges_.clear();
-        pending_written_ranges_.clear();
-        pending_payload_dirty_bytes_ = 0;
-        working_next_ephemeral_extent_ = next_ephemeral_extent_;
-        RebuildWorkingDirectoryIndexes();
-        bool persistent_state_file_present = false;
-        if (!persistent_state_path_.empty())
-        {
-            std::error_code exists_ec;
-            persistent_state_file_present = std::filesystem::exists(persistent_state_path_, exists_ec) && !exists_ec;
-        }
-        if (!require_canonical_non_fixture_commit_path)
-        {
-            if (last_committed_xid_.has_value() && last_committed_xid_.value() > loaded_superblock_checkpoint_xid_)
-            {
-                recovery_required_ = true;
-                recovery_reason_ = L"PersistentStateAheadOfSuperblock";
-            }
-            else if (!context_.shared_container_session &&
-                     last_committed_xid_.has_value() &&
-                     last_committed_xid_.value() > 0 &&
-                     last_committed_xid_.value() < loaded_superblock_checkpoint_xid_)
-            {
-                recovery_required_ = true;
-                recovery_reason_ = L"PersistentStateBehindSuperblock";
-            }
-        }
-        if (require_canonical_non_fixture_commit_path &&
-            disk_replay_pending_window)
-        {
-            recovery_required_ = true;
-            recovery_reason_ = L"ReplayCheckpointPendingWindow";
-        }
-        else if (require_canonical_non_fixture_commit_path &&
-                 !persistent_state_file_present &&
-                 last_committed_xid_.has_value() &&
-                 last_committed_xid_.value() > loaded_superblock_checkpoint_xid_)
-        {
-            recovery_required_ = true;
-            recovery_reason_ = L"PersistentStateAheadOfSuperblock";
-        }
-        if (!EnsureRootState())
-        {
-            return false;
-        }
-        if (IsLikelyRawDevicePath(context_.device_path))
-        {
-            const auto read_extents_snapshot = committed_read_extents_;
-            if (!RefreshNativeReadExtentProjection())
-            {
-                committed_read_extents_ = read_extents_snapshot;
-                InvalidateCommittedReadExtentSnapshotCache();
-            }
-        }
-        return true;
-    };
-
-    if (RequiresCanonicalNonFixtureCommitPath())
-    {
-        // Production non-fixture mounts are disk/replay-checkpoint authoritative.
-        // Sidecar payload parsing is fixture/test-only and bypassed.
-        return apply_disk_fallback(false);
-    }
-
-    if (persistent_state_path_.empty() || !std::filesystem::exists(persistent_state_path_))
-    {
-        return apply_disk_fallback(false);
-    }
-
-    const auto load_persistent_state_file = [&]() -> bool
-    {
-        constexpr std::uint32_t kMaxPersistentRecordCount = 1u << 20; // 1,048,576
-        constexpr std::uint32_t kMaxPersistentNameChars = 1024;
-        constexpr std::uint32_t kMaxPersistentPathChars = 32u * 1024u;
-        constexpr std::uint32_t kMaxPersistentBlobBytes = 4u * 1024u * 1024u;
-        std::ifstream input(persistent_state_path_, std::ios::binary);
-        if (!input.good())
-        {
-            return false;
-        }
-
-        std::uint32_t persistent_state_checksum = 0;
-        std::uint32_t computed_state_checksum = kCheckpointChecksumSeed;
-        const auto update_state_checksum_raw = [&computed_state_checksum](const unsigned char* bytes, std::size_t length)
-        {
-            if (bytes == nullptr || length == 0)
-            {
-                return;
-            }
-            computed_state_checksum = UpdateFnv1a(
-                computed_state_checksum,
-                reinterpret_cast<const std::byte*>(bytes),
-                length);
-        };
-        const auto update_state_checksum_bytes = [&computed_state_checksum](const std::byte* bytes, std::size_t length)
-        {
-            if (bytes == nullptr || length == 0)
-            {
-                return;
-            }
-            computed_state_checksum = UpdateFnv1a(computed_state_checksum, bytes, length);
-        };
-
-        auto read_u32 = [&](std::uint32_t& value, bool include_checksum = true) -> bool
-        {
-            std::array<unsigned char, 4> bytes{};
-            input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!input.good())
-            {
-                return false;
-            }
-            if (include_checksum)
-            {
-                update_state_checksum_raw(bytes.data(), bytes.size());
-            }
-
-            value = static_cast<std::uint32_t>(bytes[0]) |
-                    (static_cast<std::uint32_t>(bytes[1]) << 8) |
-                    (static_cast<std::uint32_t>(bytes[2]) << 16) |
-                    (static_cast<std::uint32_t>(bytes[3]) << 24);
-            return true;
-        };
-
-        auto read_u64 = [&](std::uint64_t& value, bool include_checksum = true) -> bool
-        {
-            std::array<unsigned char, 8> bytes{};
-            input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!input.good())
-            {
-                return false;
-            }
-            if (include_checksum)
-            {
-                update_state_checksum_raw(bytes.data(), bytes.size());
-            }
-
-            value = static_cast<std::uint64_t>(bytes[0]) |
-                    (static_cast<std::uint64_t>(bytes[1]) << 8) |
-                    (static_cast<std::uint64_t>(bytes[2]) << 16) |
-                    (static_cast<std::uint64_t>(bytes[3]) << 24) |
-                    (static_cast<std::uint64_t>(bytes[4]) << 32) |
-                    (static_cast<std::uint64_t>(bytes[5]) << 40) |
-                    (static_cast<std::uint64_t>(bytes[6]) << 48) |
-                    (static_cast<std::uint64_t>(bytes[7]) << 56);
-            return true;
-        };
-
-        auto read_wstring = [&](std::uint32_t length, std::wstring& value, bool include_checksum = true) -> bool
-        {
-            value.clear();
-            if (length == 0)
-            {
-                return true;
-            }
-            if (length > kMaxPersistentPathChars)
-            {
-                return false;
-            }
-
-            std::vector<wchar_t> buffer(length);
-            input.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(sizeof(wchar_t) * length));
-            if (!input.good())
-            {
-                return false;
-            }
-            if (include_checksum)
-            {
-                update_state_checksum_raw(
-                    reinterpret_cast<const unsigned char*>(buffer.data()),
-                    static_cast<std::size_t>(sizeof(wchar_t) * length));
-            }
-
-            value.assign(buffer.begin(), buffer.end());
-            return true;
-        };
-        auto read_bytes = [&](std::uint32_t length, std::vector<std::byte>& value, bool include_checksum = true) -> bool
-        {
-            value.clear();
-            if (length == 0)
-            {
-                return true;
-            }
-            if (length > kMaxPersistentBlobBytes)
-            {
-                return false;
-            }
-
-            value.resize(length);
-            input.read(reinterpret_cast<char*>(value.data()), static_cast<std::streamsize>(length));
-            if (!input.good())
-            {
-                return false;
-            }
-            if (include_checksum)
-            {
-                update_state_checksum_bytes(value.data(), value.size());
-            }
-            return true;
-        };
-        auto is_block_aligned_extent = [this](std::uint64_t physical_address, std::uint64_t bytes) -> bool
-        {
-            const auto block_bytes = static_cast<std::uint64_t>(std::max<std::uint32_t>(1u, block_size_));
-            return (physical_address % block_bytes) == 0 &&
-                   (bytes % block_bytes) == 0;
-        };
-
-        std::array<char, 16> magic{};
-        input.read(magic.data(), static_cast<std::streamsize>(magic.size()));
-        if (!input.good())
-        {
-            return false;
-        }
-
-        constexpr std::array<char, 16> kExpectedMagic =
-        {
-            'A', 'P', 'F', 'S', 'R', 'W', 'S', 'T', 'A', 'T', 'E', '2', '\0', '\0', '\0', '\0'
-        };
-        if (magic != kExpectedMagic)
-        {
-            return false;
-        }
-        update_state_checksum_raw(
-            reinterpret_cast<const unsigned char*>(magic.data()),
-            magic.size());
-
-        std::uint32_t version = 0;
-        std::uint32_t object_count = 0;
-        std::uint32_t allocation_count = 0;
-        std::uint32_t inode_count = 0;
-        std::uint32_t btree_record_count = 0;
-        std::uint32_t free_extent_count = 0;
-        std::uint64_t persisted_checkpoint_xid = 0;
-        std::uint64_t persisted_last_commit_xid = 0;
-        std::uint64_t persisted_next_extent = 0;
-        std::uint64_t persisted_next_object_id = 0;
-        std::uint64_t persisted_last_commit_blob_address = 0;
-        std::uint64_t persisted_last_commit_blob_bytes = 0;
-
-        if (!read_u32(version))
-        {
-            return false;
-        }
-        if (version >= 6 && !read_u32(persistent_state_checksum, false))
-        {
-            return false;
-        }
-        if (!read_u64(persisted_checkpoint_xid) ||
-            !read_u64(persisted_last_commit_xid) ||
-            !read_u64(persisted_next_extent) ||
-            !read_u64(persisted_last_commit_blob_address) ||
-            !read_u64(persisted_last_commit_blob_bytes) ||
-            !read_u32(object_count) ||
-            !read_u32(allocation_count))
-        {
-            return false;
-        }
-        if (version != 1 &&
-            version != 2 &&
-            version != 3 &&
-            version != 4 &&
-            version != 5 &&
-            version != 6 &&
-            version != 7)
-        {
-            return false;
-        }
-        if (version >= 2 && !read_u32(inode_count))
-        {
-            return false;
-        }
-        if (version >= 3 && !read_u32(btree_record_count))
-        {
-            return false;
-        }
-        if (version >= 4 && !read_u32(free_extent_count))
-        {
-            return false;
-        }
-        if (version >= 5 && !read_u64(persisted_next_object_id))
-        {
-            return false;
-        }
-    if (object_count > kMaxPersistentRecordCount ||
-        allocation_count > kMaxPersistentRecordCount ||
-        inode_count > kMaxPersistentRecordCount ||
-        btree_record_count > kMaxPersistentRecordCount ||
-        free_extent_count > kMaxPersistentRecordCount)
-    {
-        return false;
-    }
-    if (total_blocks_ != 0)
-    {
-        const auto bounded_block_records = std::min<std::uint64_t>(
-            total_blocks_,
-            static_cast<std::uint64_t>(kMaxPersistentRecordCount));
-        if (static_cast<std::uint64_t>(object_count) > bounded_block_records ||
-            static_cast<std::uint64_t>(allocation_count) > bounded_block_records ||
-            static_cast<std::uint64_t>(free_extent_count) > bounded_block_records)
-        {
-            return false;
-        }
-    }
-
-    for (std::uint32_t index = 0; index < object_count; ++index)
-    {
-        ObjectMapUpdate entry{};
-        if (!read_u64(entry.object_id) ||
-            !read_u64(entry.physical_address) ||
-            !read_u64(entry.logical_size) ||
-            !read_u64(entry.xid))
-        {
-            return false;
-        }
-        if (entry.object_id == 0)
-        {
-            return false;
-        }
-        if (HasPhysicalObjectMapping(entry))
-        {
-            auto [_, inserted] = committed_object_map_.emplace(entry.object_id, entry);
-            if (!inserted)
-            {
-                return false;
-            }
-        }
-    }
-    InvalidateCommittedObjectMapOrderCache();
-
-    committed_spaceman_allocations_.reserve(allocation_count);
-    for (std::uint32_t index = 0; index < allocation_count; ++index)
-    {
-        SpacemanAllocation allocation{};
-        if (!read_u64(allocation.physical_address) ||
-            !read_u64(allocation.bytes))
-        {
-            return false;
-        }
-        if (allocation.physical_address == 0 || allocation.bytes == 0)
-        {
-            return false;
-        }
-        const auto aligned_bytes = AlignExtentBytes(allocation.bytes);
-        if (aligned_bytes == 0 || aligned_bytes != allocation.bytes)
-        {
-            return false;
-        }
-        allocation.bytes = aligned_bytes;
-        if (!is_block_aligned_extent(allocation.physical_address, allocation.bytes))
-        {
-            return false;
-        }
-        if (total_blocks_ != 0)
-        {
-            if (block_size_ == 0 ||
-                total_blocks_ > (std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(block_size_)))
-            {
-                return false;
-            }
-
-            const auto container_bytes = total_blocks_ * static_cast<std::uint64_t>(block_size_);
-            if (allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes) ||
-                (allocation.physical_address + allocation.bytes) > container_bytes)
-            {
-                return false;
-            }
-        }
-        if (allocation.physical_address > (std::numeric_limits<std::uint64_t>::max() - allocation.bytes))
-        {
-            return false;
-        }
-        committed_spaceman_allocations_.push_back(allocation);
-    }
-    for (std::size_t i = 0; i < committed_spaceman_allocations_.size(); ++i)
-    {
-        const auto& lhs = committed_spaceman_allocations_[i];
-        if (lhs.physical_address > (std::numeric_limits<std::uint64_t>::max() - lhs.bytes))
-        {
-            return false;
-        }
-        const auto lhs_end = lhs.physical_address + lhs.bytes;
-        for (std::size_t j = i + 1; j < committed_spaceman_allocations_.size(); ++j)
-        {
-            const auto& rhs = committed_spaceman_allocations_[j];
-            if (rhs.physical_address > (std::numeric_limits<std::uint64_t>::max() - rhs.bytes))
-            {
-                return false;
-            }
-            const auto rhs_end = rhs.physical_address + rhs.bytes;
-            if (lhs.physical_address < rhs_end && rhs.physical_address < lhs_end)
-            {
-                return false;
-            }
-        }
-    }
-
-    if (version >= 2)
-    {
-        for (std::uint32_t index = 0; index < inode_count; ++index)
-        {
-            InodeRecord inode{};
-            std::uint32_t flags = 0;
-            std::uint32_t name_length = 0;
-            std::uint32_t path_length = 0;
-            if (!read_u64(inode.object_id) ||
-                !read_u64(inode.parent_object_id) ||
-                !read_u64(inode.logical_size) ||
-                !read_u64(inode.data_physical_address) ||
-                !read_u64(inode.xid) ||
-                (version >= 7 && !read_u64(inode.timestamp_utc)) ||
-                !read_u32(flags) ||
-                !read_u32(name_length) ||
-                !read_u32(path_length) ||
-                !read_wstring(name_length, inode.name) ||
-                !read_wstring(path_length, inode.full_path))
-            {
-                return false;
-            }
-            if (name_length > kMaxPersistentNameChars ||
-                path_length == 0 ||
-                path_length > kMaxPersistentPathChars)
-            {
-                return false;
-            }
-
-            if (inode.object_id == 0 || inode.full_path.empty())
-            {
-                return false;
-            }
-            const auto normalized_path = NormalizePath(inode.full_path);
-            if (normalized_path != inode.full_path)
-            {
-                return false;
-            }
-            if (committed_inodes_.contains(inode.object_id))
-            {
-                return false;
-            }
-
-            inode.is_directory = (flags & 0x1u) != 0;
-            inode.node_type = inode.is_directory ? NodeType::Directory : NodeType::RegularFile;
-            if (!inode.name.empty())
-            {
-                const auto encoded_name =
-                    ApfsNameCodec::EncodeWindowsName(inode.name);
-                if (!encoded_name.ok())
-                {
-                    return false;
-                }
-                inode.name_utf8 = *encoded_name.value;
-            }
-            committed_inodes_.emplace(inode.object_id, inode);
-            const auto path_key = CanonicalPathKeyFromNormalizedPath(inode.full_path);
-            if (!path_key.empty())
-            {
-                auto [path_it, inserted] = committed_path_index_.emplace(path_key, inode.object_id);
-                if (!inserted && path_it->second != inode.object_id)
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    if (version >= 3)
-    {
-        committed_btree_records_.reserve(btree_record_count);
-        for (std::uint32_t index = 0; index < btree_record_count; ++index)
-        {
-            std::uint32_t kind_value = 0;
-            std::uint32_t tombstone_flag = 0;
-            std::uint32_t key_length = 0;
-            std::uint32_t value_length = 0;
-            BtreeRecord record{};
-            if (!read_u32(kind_value) ||
-                !read_u32(tombstone_flag) ||
-                !read_u32(key_length) ||
-                !read_u32(value_length) ||
-                !read_bytes(key_length, record.key) ||
-                !read_bytes(value_length, record.value))
-            {
-                return false;
-            }
-            if (key_length == 0 ||
-                key_length > kMaxPersistentBlobBytes ||
-                value_length > kMaxPersistentBlobBytes)
-            {
-                return false;
-            }
-
-            if (kind_value < static_cast<std::uint32_t>(BtreeRecordKind::Inode) ||
-                kind_value > static_cast<std::uint32_t>(BtreeRecordKind::FileExtent))
-            {
-                return false;
-            }
-
-            record.kind = static_cast<BtreeRecordKind>(kind_value);
-            record.tombstone = tombstone_flag != 0;
-            committed_btree_records_.push_back(std::move(record));
-        }
-        committed_btree_records_ = CanonicalizeBtreeRecords(committed_btree_records_);
-        if (!RebuildCommittedBtreeIndex())
-        {
-            return false;
-        }
-        if (!committed_btree_records_.empty())
-        {
-            std::unordered_map<std::uint64_t, std::vector<FileExtent>> btree_read_extents;
-            if (RebuildReadExtentsFromBtreeRecords(
-                    committed_btree_records_,
-                    committed_inodes_,
-                    btree_read_extents))
-            {
-                committed_read_extents_ = std::move(btree_read_extents);
-                InvalidateCommittedReadExtentSnapshotCache();
-            }
-        }
-    }
-        if (version >= 4)
-        {
-            committed_spaceman_free_extents_.reserve(free_extent_count);
-            working_spaceman_free_extents_.clear();
-            tracking_spaceman_free_extent_delta_ = true;
-            ScopeExit clear_tracking_spaceman_free_extent_delta{
-                [&]()
-                {
-                    tracking_spaceman_free_extent_delta_ = false;
-                }};
-            for (std::uint32_t index = 0; index < free_extent_count; ++index)
-            {
-                SpacemanAllocation free_extent{};
-                if (!read_u64(free_extent.physical_address) ||
-                    !read_u64(free_extent.bytes) ||
-                    free_extent.physical_address == 0 ||
-                    free_extent.bytes == 0)
-                {
-                    return false;
-                }
-                const auto aligned_bytes = AlignExtentBytes(free_extent.bytes);
-                if (aligned_bytes == 0 ||
-                    aligned_bytes != free_extent.bytes ||
-                    !is_block_aligned_extent(free_extent.physical_address, free_extent.bytes))
-                {
-                    return false;
-                }
-                if (!FreeExtent(free_extent.physical_address, free_extent.bytes))
-                {
-                    return false;
-                }
-            }
-            committed_spaceman_free_extents_ = working_spaceman_free_extents_;
-        }
-
-        if (version >= 6 && persistent_state_checksum != computed_state_checksum)
-        {
-            return false;
-        }
-        if (input.peek() != std::char_traits<char>::eof())
-        {
-            return false;
-        }
-
-    const auto require_canonical_non_fixture_commit_path = RequiresCanonicalNonFixtureCommitPath();
-
-    checkpoint_xid_ = std::max(checkpoint_xid_, persisted_checkpoint_xid);
-    if (!require_canonical_non_fixture_commit_path &&
-        persisted_checkpoint_xid > 0)
-    {
-        if (persisted_checkpoint_xid > loaded_superblock_checkpoint_xid_)
-        {
-            recovery_required_ = true;
-            recovery_reason_ = L"PersistentStateAheadOfSuperblock";
-        }
-        else if (!context_.shared_container_session &&
-                 persisted_checkpoint_xid < loaded_superblock_checkpoint_xid_)
-        {
-            recovery_required_ = true;
-            recovery_reason_ = L"PersistentStateBehindSuperblock";
-        }
-    }
-    if (!require_canonical_non_fixture_commit_path &&
-        persisted_next_extent > next_ephemeral_extent_)
-    {
-        next_ephemeral_extent_ = persisted_next_extent;
-    }
-    RefreshObjectIdAllocator();
-    if (!require_canonical_non_fixture_commit_path &&
-        version >= 5 &&
-        persisted_next_object_id > next_generated_object_id_)
-    {
-        next_generated_object_id_ = persisted_next_object_id;
-        if (next_generated_object_id_ == 0)
-        {
-            next_generated_object_id_ = 1;
-        }
-    }
-    const auto persisted_commit_blob_valid =
-        !require_canonical_non_fixture_commit_path &&
-        persisted_last_commit_blob_address > 0 &&
-        persisted_last_commit_blob_bytes > 0 &&
-        persisted_last_commit_xid > 0 &&
-        ValidateReplayCommitBlobCandidate(
-            persisted_last_commit_blob_address,
-            persisted_last_commit_blob_bytes,
-            loaded_superblock_checkpoint_xid_,
-            persisted_last_commit_xid);
-    const auto has_disk_replay_commit_blob_metadata =
-        disk_loaded_replay_target_xid.has_value() &&
-        disk_loaded_replay_commit_blob_address.has_value() &&
-        disk_loaded_replay_commit_blob_bytes.has_value() &&
-        disk_loaded_replay_commit_blob_address.value() > 0 &&
-        disk_loaded_replay_commit_blob_bytes.value() > 0;
-    const auto can_advance_superblock_xid =
-        loaded_superblock_checkpoint_xid_ < std::numeric_limits<std::uint64_t>::max();
-    const auto disk_replay_pending_window =
-        has_disk_replay_commit_blob_metadata &&
-        can_advance_superblock_xid &&
-        disk_loaded_replay_priority.value_or(0) >= 2 &&
-        disk_loaded_replay_target_xid.value() == (loaded_superblock_checkpoint_xid_ + 1);
-    last_replay_checkpoint_candidate_present_ = has_disk_replay_commit_blob_metadata;
-    last_replay_checkpoint_pending_window_ = disk_replay_pending_window;
-    if (require_canonical_non_fixture_commit_path &&
-        disk_replay_pending_window)
-    {
-        // Canonical non-fixture recovery reason should prioritize pending
-        // replay-checkpoint metadata over sidecar checkpoint drift markers.
-        recovery_required_ = true;
-        recovery_reason_ = L"ReplayCheckpointPendingWindow";
-    }
-
-    const auto apply_commit_blob_metadata = [this](std::uint64_t address, std::uint64_t bytes)
-    {
-        last_commit_blob_address_ = address;
-        last_commit_blob_bytes_ = bytes;
-        if (address <= (std::numeric_limits<std::uint64_t>::max() - bytes))
-        {
-            const auto commit_end = address + bytes;
-            if (commit_end > next_ephemeral_extent_)
-            {
-                next_ephemeral_extent_ = commit_end;
-            }
-        }
-    };
-
-    last_committed_xid_.reset();
-    last_commit_blob_address_.reset();
-    last_commit_blob_bytes_.reset();
-
-    if (require_canonical_non_fixture_commit_path)
-    {
-        // Canonical non-fixture replay prefers on-disk replay-checkpoint metadata.
-        if (disk_replay_pending_window)
-        {
-            last_committed_xid_ = disk_loaded_replay_target_xid.value();
-            apply_commit_blob_metadata(
-                disk_loaded_replay_commit_blob_address.value(),
-                disk_loaded_replay_commit_blob_bytes.value());
-        }
-    }
-    else
-    {
-        if (persisted_commit_blob_valid)
-        {
-            apply_commit_blob_metadata(
-                persisted_last_commit_blob_address,
-                persisted_last_commit_blob_bytes);
-        }
-
-        if (persisted_last_commit_xid > 0 &&
-            (persisted_commit_blob_valid || !disk_loaded_replay_target_xid.has_value()))
-        {
-            last_committed_xid_ = persisted_last_commit_xid;
-        }
-        if (disk_loaded_replay_target_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_replay_target_xid.value());
-        }
-
-        const auto prefer_replay_commit_blob =
-            !persisted_commit_blob_valid ||
-            (disk_loaded_replay_target_xid.has_value() &&
-             disk_loaded_replay_target_xid.value() >= persisted_last_commit_xid);
-        if ((prefer_replay_commit_blob ||
-             !last_commit_blob_address_.has_value() ||
-             !last_commit_blob_bytes_.has_value()) &&
-            has_disk_replay_commit_blob_metadata)
-        {
-            apply_commit_blob_metadata(
-                disk_loaded_replay_commit_blob_address.value(),
-                disk_loaded_replay_commit_blob_bytes.value());
-        }
-    }
-
-    if (require_canonical_non_fixture_commit_path)
-    {
-        // Canonical non-fixture mounts keep committed metadata state sourced from
-        // on-disk checkpoints/superblock state, not sidecar payload fields.
-        committed_object_map_ = disk_loaded_object_map;
-        InvalidateCommittedObjectMapOrderCache();
-        committed_spaceman_allocations_ = disk_loaded_allocations;
-        committed_spaceman_free_extents_ = disk_loaded_free_extents;
-        committed_btree_records_ = disk_loaded_btree_checkpoint_records.empty()
-            ? disk_loaded_btree_records
-            : disk_loaded_btree_checkpoint_records;
-        if (!RebuildCommittedBtreeIndex())
-        {
-            return false;
-        }
-        committed_inodes_ = disk_loaded_inodes;
-        InvalidateCommittedInodeOrderCache();
-        committed_path_index_ = disk_loaded_path_index;
-        committed_directory_links_ = disk_loaded_directory_links;
-        RebuildCommittedDirectoryLinkIndex();
-        checkpoint_xid_ = disk_loaded_checkpoint_xid;
-        next_ephemeral_extent_ = std::max(next_ephemeral_extent_, disk_loaded_next_extent);
-        RefreshObjectIdAllocator();
-        // Canonical non-fixture mounts derive runtime xid progression strictly from
-        // on-disk canonical sources (container/btree/inode/replay checkpoints).
-        if (disk_loaded_last_committed_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_last_committed_xid.value());
-        }
-        if (disk_loaded_btree_last_committed_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_btree_last_committed_xid.value());
-        }
-        if (disk_loaded_inode_last_committed_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_inode_last_committed_xid.value());
-        }
-        if (disk_replay_pending_window && disk_loaded_replay_target_xid.has_value())
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), disk_loaded_replay_target_xid.value());
-        }
-        if (checkpoint_xid_ > 0)
-        {
-            last_committed_xid_ = std::max(last_committed_xid_.value_or(0), checkpoint_xid_);
-        }
-    }
-
-    working_spaceman_free_extents_ = committed_spaceman_free_extents_;
-    working_next_ephemeral_extent_ = next_ephemeral_extent_;
-
-        if (!EnsureRootState())
-        {
-            return false;
-        }
-        if (IsLikelyRawDevicePath(context_.device_path))
-        {
-            const auto read_extents_snapshot = committed_read_extents_;
-            if (!RefreshNativeReadExtentProjection())
-            {
-                committed_read_extents_ = read_extents_snapshot;
-                InvalidateCommittedReadExtentSnapshotCache();
-            }
-        }
-
-        return ValidateInodeGraphState(
-            committed_inodes_,
-            committed_path_index_,
-            committed_directory_links_,
-            /*require_root_object=*/true);
-    };
-
-    if (!load_persistent_state_file())
-    {
-        // Non-fixture canonical mounts keep sidecar payload parse failures
-        // non-fatal and avoid sidecar corruption marker churn. Disk/replay
-        // checkpoint reconciliation remains authoritative.
-        const auto parse_failure_corrupts_sidecar = !RequiresCanonicalNonFixtureCommitPath();
-        return apply_disk_fallback(parse_failure_corrupts_sidecar);
-    }
-
-    return true;
-}
-
-bool MetadataStore::PersistPersistentState(std::uint64_t commit_blob_address, std::uint64_t commit_blob_bytes)
-{
-    if (!ValidateCommitBlobLocation(commit_blob_address, commit_blob_bytes))
-    {
-        return false;
-    }
-
-    if (RequiresCanonicalNonFixtureCommitPath())
-    {
-        // Production non-fixture commit/replay state is disk-authoritative.
-        // Sidecar persistence is fixture/test-only and intentionally skipped.
-        return true;
-    }
-
-    if (persistent_state_path_.empty())
-    {
-        persistent_state_path_ = BuildPersistentStatePath(context_);
-    }
-    if (persistent_state_path_.empty())
-    {
-        return false;
-    }
-
-    std::error_code ec;
-    std::filesystem::create_directories(persistent_state_path_.parent_path(), ec);
-    if (ec)
-    {
-        return false;
-    }
-
-    auto tmp_path = persistent_state_path_;
-    tmp_path += L".tmp";
-    std::ofstream output(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!output.good())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 16> kMagic =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'T', 'A', 'T', 'E', '2', '\0', '\0', '\0', '\0'
-    };
-    constexpr std::streamoff kPersistentStateChecksumOffset =
-        static_cast<std::streamoff>(kMagic.size() + sizeof(std::uint32_t));
-
-    std::uint32_t persistent_state_checksum = kCheckpointChecksumSeed;
-    const auto update_state_checksum = [&persistent_state_checksum](const void* data, std::size_t bytes)
-    {
-        if (data == nullptr || bytes == 0)
-        {
-            return;
-        }
-        persistent_state_checksum = UpdateFnv1a(
-            persistent_state_checksum,
-            reinterpret_cast<const std::byte*>(data),
-            bytes);
-    };
-    const auto write_raw = [&](const void* data, std::size_t bytes, bool include_checksum = true) -> bool
-    {
-        if (bytes == 0)
-        {
-            return true;
-        }
-
-        output.write(
-            reinterpret_cast<const char*>(data),
-            static_cast<std::streamsize>(bytes));
-        if (!output.good())
-        {
-            return false;
-        }
-        if (include_checksum)
-        {
-            update_state_checksum(data, bytes);
-        }
-        return true;
-    };
-
-    const auto write_u32 = [&](std::uint32_t value, bool include_checksum = true) -> bool
-    {
-        std::array<unsigned char, 4> bytes
-        {
-            static_cast<unsigned char>(value & 0xffu),
-            static_cast<unsigned char>((value >> 8) & 0xffu),
-            static_cast<unsigned char>((value >> 16) & 0xffu),
-            static_cast<unsigned char>((value >> 24) & 0xffu),
-        };
-        return write_raw(bytes.data(), bytes.size(), include_checksum);
-    };
-
-    const auto write_u64 = [&](std::uint64_t value, bool include_checksum = true) -> bool
-    {
-        std::array<unsigned char, 8> bytes
-        {
-            static_cast<unsigned char>(value & 0xffu),
-            static_cast<unsigned char>((value >> 8) & 0xffu),
-            static_cast<unsigned char>((value >> 16) & 0xffu),
-            static_cast<unsigned char>((value >> 24) & 0xffu),
-            static_cast<unsigned char>((value >> 32) & 0xffu),
-            static_cast<unsigned char>((value >> 40) & 0xffu),
-            static_cast<unsigned char>((value >> 48) & 0xffu),
-            static_cast<unsigned char>((value >> 56) & 0xffu),
-        };
-        return write_raw(bytes.data(), bytes.size(), include_checksum);
-    };
-
-    const auto write_wstring = [&](const std::wstring& value, bool include_checksum = true) -> bool
-    {
-        if (value.empty())
-        {
-            return true;
-        }
-
-        return write_raw(
-            value.data(),
-            value.size() * sizeof(wchar_t),
-            include_checksum);
-    };
-
-    const auto* persisted_object_entries = OrderedCommittedObjectMapEntries();
-    if (!persisted_object_entries)
-    {
-        output.close();
-        std::filesystem::remove(tmp_path, ec);
-        return false;
-    }
-
-    if (!write_raw(kMagic.data(), kMagic.size()) ||
-        !write_u32(7) ||
-        !write_u32(0, false) ||
-        !write_u64(checkpoint_xid_) ||
-        !write_u64(last_committed_xid_.value_or(0)) ||
-        !write_u64(next_ephemeral_extent_) ||
-        !write_u64(commit_blob_address) ||
-        !write_u64(commit_blob_bytes) ||
-        !write_u32(static_cast<std::uint32_t>(persisted_object_entries->size())) ||
-        !write_u32(static_cast<std::uint32_t>(committed_spaceman_allocations_.size())) ||
-        !write_u32(static_cast<std::uint32_t>(committed_inodes_.size())) ||
-        !write_u32(static_cast<std::uint32_t>(committed_btree_records_.size())) ||
-        !write_u32(static_cast<std::uint32_t>(committed_spaceman_free_extents_.size())) ||
-        !write_u64(next_generated_object_id_))
-    {
-        output.close();
-        std::filesystem::remove(tmp_path, ec);
-        return false;
-    }
-
-    for (const auto& entry : *persisted_object_entries)
-    {
-        if (entry.update == nullptr)
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-        if (!write_u64(entry.update->object_id) ||
-            !write_u64(entry.update->physical_address) ||
-            !write_u64(entry.update->logical_size) ||
-            !write_u64(entry.update->xid))
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-    }
-
-    for (const auto& allocation : committed_spaceman_allocations_)
-    {
-        if (!write_u64(allocation.physical_address) ||
-            !write_u64(allocation.bytes))
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-    }
-
-    for (const auto& [object_id, inode] : committed_inodes_)
-    {
-        const std::uint32_t flags = inode.is_directory ? 0x1u : 0u;
-        if (!write_u64(object_id) ||
-            !write_u64(inode.parent_object_id) ||
-            !write_u64(inode.logical_size) ||
-            !write_u64(inode.data_physical_address) ||
-            !write_u64(inode.xid) ||
-            !write_u64(inode.timestamp_utc) ||
-            !write_u32(flags) ||
-            !write_u32(static_cast<std::uint32_t>(inode.name.size())) ||
-            !write_u32(static_cast<std::uint32_t>(inode.full_path.size())) ||
-            !write_wstring(inode.name) ||
-            !write_wstring(inode.full_path))
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-    }
-    for (const auto& record : committed_btree_records_)
-    {
-        if (!write_u32(static_cast<std::uint32_t>(record.kind)) ||
-            !write_u32(record.tombstone ? 1u : 0u) ||
-            !write_u32(static_cast<std::uint32_t>(record.key.size())) ||
-            !write_u32(static_cast<std::uint32_t>(record.value.size())))
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-
-        if (!record.key.empty())
-        {
-            if (!write_raw(record.key.data(), record.key.size()))
-            {
-                output.close();
-                std::filesystem::remove(tmp_path, ec);
-                return false;
-            }
-        }
-        if (!record.value.empty())
-        {
-            if (!write_raw(record.value.data(), record.value.size()))
-            {
-                output.close();
-                std::filesystem::remove(tmp_path, ec);
-                return false;
-            }
-        }
-    }
-    for (const auto& free_extent : committed_spaceman_free_extents_)
-    {
-        if (!write_u64(free_extent.physical_address) ||
-            !write_u64(free_extent.bytes))
-        {
-            output.close();
-            std::filesystem::remove(tmp_path, ec);
-            return false;
-        }
-    }
-
-    if (!output.seekp(kPersistentStateChecksumOffset, std::ios::beg) ||
-        !write_u32(persistent_state_checksum, false) ||
-        !output.seekp(0, std::ios::end))
-    {
-        output.close();
-        std::filesystem::remove(tmp_path, ec);
-        return false;
-    }
-
-    output.flush();
-    if (!output.good())
-    {
-        output.close();
-        std::filesystem::remove(tmp_path, ec);
-        return false;
-    }
-    output.close();
-
-    std::filesystem::rename(tmp_path, persistent_state_path_, ec);
-    if (ec)
-    {
-        std::filesystem::remove(persistent_state_path_, ec);
-        ec.clear();
-        std::filesystem::rename(tmp_path, persistent_state_path_, ec);
-    }
-    if (ec)
-    {
-        std::filesystem::remove(tmp_path, ec);
-        return false;
-    }
-
-    return true;
-}
-
-std::filesystem::path MetadataStore::BuildPersistentStatePath(const VolumeContext& context)
-{
-    std::error_code ec;
-    auto root = std::filesystem::temp_directory_path(ec);
-    if (ec)
-    {
-        return {};
-    }
-
-    root /= "ApfsAccess";
-    root /= "rw-state";
-
-    std::wstring key;
-    if (context.shared_container_session &&
-        context.volume_object_id != 0 &&
-        IsLowerHexIdentity(context.container_uuid_hex) &&
-        IsLowerHexIdentity(context.volume_uuid_hex))
-    {
-        key = context.device_path;
-        key.append(L"|container:");
-        key.append(context.container_uuid_hex.begin(), context.container_uuid_hex.end());
-        key.append(L"|volume:");
-        key.append(context.volume_uuid_hex.begin(), context.volume_uuid_hex.end());
-        key.append(L"|oid:");
-        key.append(std::to_wstring(context.volume_object_id));
-    }
-    else
-    {
-        key = context.device_path + L"|" + context.volume_name;
-        if (context.volume_object_id != 0)
-        {
-            key.append(L"|oid:");
-            key.append(std::to_wstring(context.volume_object_id));
-        }
-    }
-    const auto stable_id = StableObjectIdFromPath(key);
-    return root / (std::to_wstring(stable_id) + L".bin");
-}
-
-bool MetadataStore::BuildCommitBlob(std::uint64_t target_xid)
-{
-    ScopedPerfTimer perf_scope(build_commit_blob_perf_);
-
-    if (!IsNativeWriteReady())
-    {
-        return false;
-    }
-
-    constexpr std::array<char, 13> kScaffoldMagicV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '3', '\0'
-    };
-    constexpr std::array<char, 13> kCanonicalMagicV3 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '3', '\0'
-    };
-    constexpr std::array<char, 13> kScaffoldMagicV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '4', '\0'
-    };
-    constexpr std::array<char, 13> kCanonicalMagicV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'C', 'A', 'N', 'O', 'N', '4', '\0'
-    };
-    const bool identity_bound = context_.shared_container_session;
-    if (identity_bound &&
-        (context_.volume_object_id == 0 ||
-         !IsLowerHexIdentity(context_.container_uuid_hex) ||
-         !IsLowerHexIdentity(context_.volume_uuid_hex)))
-    {
-        return false;
-    }
-    const auto commit_blob_payload_offset = identity_bound
-        ? kCommitBlobPayloadOffsetV4
-        : kCommitBlobPayloadOffsetV3;
-
-    const auto checked_add_size = [](std::size_t lhs, std::size_t rhs, std::size_t& out_sum) -> bool
-    {
-        if (lhs > (std::numeric_limits<std::size_t>::max() - rhs))
-        {
-            return false;
-        }
-        out_sum = lhs + rhs;
-        return true;
-    };
-    const auto checked_multiply_size = [](std::size_t lhs, std::size_t rhs, std::size_t& out_product) -> bool
-    {
-        if (lhs != 0 && rhs > (std::numeric_limits<std::size_t>::max() / lhs))
-        {
-            return false;
-        }
-        out_product = lhs * rhs;
-        return true;
-    };
-    const auto align_blob_reserve = [this](std::size_t bytes) -> std::optional<std::size_t>
-    {
-        if (block_size_ == 0)
-        {
-            return std::nullopt;
-        }
-        const auto block_size = static_cast<std::size_t>(block_size_);
-        const auto remainder = bytes % block_size;
-        if (remainder == 0)
-        {
-            return bytes;
-        }
-        const auto padding = block_size - remainder;
-        if (bytes > (std::numeric_limits<std::size_t>::max() - padding))
-        {
-            return std::nullopt;
-        }
-        return bytes + padding;
-    };
-
-    std::size_t reserve_bytes = commit_blob_payload_offset;
-    std::size_t object_map_bytes = 0;
-    std::size_t spaceman_allocation_bytes = 0;
-    std::size_t spaceman_deallocation_bytes = 0;
-    std::size_t unpadded_blob_bytes = 0;
-    bool precise_reserve = checked_multiply_size(pending_object_map_updates_.size(), 32u, object_map_bytes) &&
-        checked_add_size(reserve_bytes, object_map_bytes, reserve_bytes) &&
-        checked_multiply_size(pending_spaceman_allocations_.size(), 16u, spaceman_allocation_bytes) &&
-        checked_add_size(reserve_bytes, spaceman_allocation_bytes, reserve_bytes) &&
-        checked_multiply_size(pending_spaceman_deallocations_.size(), 16u, spaceman_deallocation_bytes) &&
-        checked_add_size(reserve_bytes, spaceman_deallocation_bytes, reserve_bytes);
-    if (precise_reserve)
-    {
-        for (const auto& record : pending_btree_records_)
-        {
-            std::size_t record_bytes = 16;
-            precise_reserve =
-                checked_add_size(record_bytes, record.key.size(), record_bytes) &&
-                checked_add_size(record_bytes, record.value.size(), record_bytes) &&
-                checked_add_size(reserve_bytes, record_bytes, reserve_bytes);
-            if (!precise_reserve)
-            {
-                break;
-            }
-        }
-    }
-    if (precise_reserve)
-    {
-        unpadded_blob_bytes = reserve_bytes;
-        if (auto aligned_reserve = align_blob_reserve(reserve_bytes); aligned_reserve.has_value())
-        {
-            reserve_bytes = aligned_reserve.value();
-        }
-        else
-        {
-            precise_reserve = false;
-        }
-    }
-    if (!precise_reserve)
-    {
-        reserve_bytes = static_cast<std::size_t>(block_size_);
-        commit_blob_reserve_fallback_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-    else
-    {
-        reserve_bytes = std::max<std::size_t>(reserve_bytes, static_cast<std::size_t>(block_size_));
-        commit_blob_precise_reserve_count_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    const bool reusing_commit_blob_storage =
-        commit_blob_serialization_buffer_.capacity() >= reserve_bytes;
-    if (reusing_commit_blob_storage)
-    {
-        commit_blob_serialization_buffer_.clear();
-    }
-    else
-    {
-        commit_blob_serialization_buffer_.clear();
-        commit_blob_serialization_buffer_.reserve(reserve_bytes);
-    }
-
-    const auto use_scaffold_blob = ShouldUseScaffoldCommitBlobForCurrentContext();
-    uses_scaffold_commit_blob_ = use_scaffold_blob;
-    const auto& selected_magic = identity_bound
-        ? (use_scaffold_blob ? kScaffoldMagicV4 : kCanonicalMagicV4)
-        : (use_scaffold_blob ? kScaffoldMagicV3 : kCanonicalMagicV3);
-    last_commit_blob_magic_ = identity_bound
-        ? (use_scaffold_blob ? "APFSRWSCAFF4" : "APFSRWCANON4")
-        : (use_scaffold_blob ? "APFSRWSCAFF3" : "APFSRWCANON3");
-
-    if (precise_reserve)
-    {
-        auto& direct_blob = commit_blob_serialization_buffer_;
-        direct_blob.resize(reserve_bytes, std::byte{0});
-        std::fill(direct_blob.begin(), direct_blob.end(), std::byte{0});
-        if (reserve_bytes < commit_blob_payload_offset)
-        {
-            return false;
-        }
-
-        for (std::size_t index = 0; index < selected_magic.size(); ++index)
-        {
-            direct_blob[index] = static_cast<std::byte>(selected_magic[index]);
-        }
-        WriteLe64(direct_blob, 13, checkpoint_xid_);
-        WriteLe64(direct_blob, 21, target_xid);
-        WriteLe32(direct_blob, 29, static_cast<std::uint32_t>(pending_mutations_.size()));
-        WriteLe32(direct_blob, 33, static_cast<std::uint32_t>(pending_object_map_updates_.size()));
-        WriteLe32(direct_blob, 37, static_cast<std::uint32_t>(pending_spaceman_allocations_.size()));
-        WriteLe32(direct_blob, 41, static_cast<std::uint32_t>(pending_spaceman_deallocations_.size()));
-        WriteLe32(direct_blob, 45, static_cast<std::uint32_t>(pending_btree_records_.size()));
-
-        if (identity_bound)
-        {
-            WriteLe64(direct_blob, kCommitBlobIdentityOffset, context_.volume_object_id);
-            std::memcpy(
-                direct_blob.data() + kCommitBlobIdentityOffset + sizeof(std::uint64_t),
-                context_.container_uuid_hex.data(),
-                kCommitBlobIdentityHexBytes);
-            std::memcpy(
-                direct_blob.data() + kCommitBlobIdentityOffset + sizeof(std::uint64_t) +
-                    kCommitBlobIdentityHexBytes,
-                context_.volume_uuid_hex.data(),
-                kCommitBlobIdentityHexBytes);
-        }
-
-        std::size_t cursor = commit_blob_payload_offset;
-        const auto write_u32 = [&](std::uint32_t value) -> bool
-        {
-            if (cursor > (direct_blob.size() - sizeof(std::uint32_t)))
-            {
-                return false;
-            }
-            WriteLe32(direct_blob, cursor, value);
-            cursor += sizeof(std::uint32_t);
-            return true;
-        };
-        const auto write_u64 = [&](std::uint64_t value) -> bool
-        {
-            if (cursor > (direct_blob.size() - sizeof(std::uint64_t)))
-            {
-                return false;
-            }
-            WriteLe64(direct_blob, cursor, value);
-            cursor += sizeof(std::uint64_t);
-            return true;
-        };
-        const auto write_bytes = [&](const std::vector<std::byte>& bytes) -> bool
-        {
-            if (bytes.empty())
-            {
-                return true;
-            }
-            if (cursor > (direct_blob.size() - bytes.size()))
-            {
-                return false;
-            }
-            std::memcpy(direct_blob.data() + cursor, bytes.data(), bytes.size());
-            cursor += bytes.size();
-            return true;
-        };
-
-        for (const auto& update : pending_object_map_updates_)
-        {
-            if (!write_u64(update.object_id) ||
-                !write_u64(update.physical_address) ||
-                !write_u64(update.logical_size) ||
-                !write_u64(update.xid))
-            {
-                return false;
-            }
-        }
-
-        for (const auto& allocation : pending_spaceman_allocations_)
-        {
-            if (!write_u64(allocation.physical_address) ||
-                !write_u64(allocation.bytes))
-            {
-                return false;
-            }
-        }
-        for (const auto& deallocation : pending_spaceman_deallocations_)
-        {
-            if (!write_u64(deallocation.physical_address) ||
-                !write_u64(deallocation.bytes))
-            {
-                return false;
-            }
-        }
-        for (const auto& record : pending_btree_records_)
-        {
-            if (record.key.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
-                record.value.size() > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) ||
-                !write_u32(static_cast<std::uint32_t>(record.kind)) ||
-                !write_u32(record.tombstone ? 1u : 0u) ||
-                !write_u32(static_cast<std::uint32_t>(record.key.size())) ||
-                !write_u32(static_cast<std::uint32_t>(record.value.size())) ||
-                !write_bytes(record.key) ||
-                !write_bytes(record.value))
-            {
-                return false;
-            }
-        }
-
-        if (cursor != unpadded_blob_bytes || cursor < commit_blob_payload_offset)
-        {
-            return false;
-        }
-        const auto payload_bytes = cursor - kCommitBlobIdentityOffset;
-        const auto payload_checksum = UpdateFnv1a(
-            kCheckpointChecksumSeed,
-            direct_blob.data() + static_cast<std::vector<std::byte>::difference_type>(kCommitBlobIdentityOffset),
-            payload_bytes);
-        WriteLe32(direct_blob, kCommitBlobChecksumOffset, payload_checksum);
-        commit_blob_direct_fill_count_.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-
-    auto& blob = commit_blob_serialization_buffer_;
-
-    for (const auto c : selected_magic)
-    {
-        blob.push_back(static_cast<std::byte>(c));
-    }
-
-    AppendLe64(blob, checkpoint_xid_);
-    AppendLe64(blob, target_xid);
-    AppendLe32(blob, static_cast<std::uint32_t>(pending_mutations_.size()));
-    AppendLe32(blob, static_cast<std::uint32_t>(pending_object_map_updates_.size()));
-    AppendLe32(blob, static_cast<std::uint32_t>(pending_spaceman_allocations_.size()));
-    AppendLe32(blob, static_cast<std::uint32_t>(pending_spaceman_deallocations_.size()));
-    AppendLe32(blob, static_cast<std::uint32_t>(pending_btree_records_.size()));
-    AppendLe32(blob, 0); // placeholder for payload checksum (v3 format)
-
-    if (identity_bound)
-    {
-        AppendLe64(blob, context_.volume_object_id);
-        blob.insert(
-            blob.end(),
-            reinterpret_cast<const std::byte*>(context_.container_uuid_hex.data()),
-            reinterpret_cast<const std::byte*>(context_.container_uuid_hex.data()) +
-                kCommitBlobIdentityHexBytes);
-        blob.insert(
-            blob.end(),
-            reinterpret_cast<const std::byte*>(context_.volume_uuid_hex.data()),
-            reinterpret_cast<const std::byte*>(context_.volume_uuid_hex.data()) +
-                kCommitBlobIdentityHexBytes);
-    }
-
-    for (const auto& update : pending_object_map_updates_)
-    {
-        AppendLe64(blob, update.object_id);
-        AppendLe64(blob, update.physical_address);
-        AppendLe64(blob, update.logical_size);
-        AppendLe64(blob, update.xid);
-    }
-
-    for (const auto& allocation : pending_spaceman_allocations_)
-    {
-        AppendLe64(blob, allocation.physical_address);
-        AppendLe64(blob, allocation.bytes);
-    }
-    for (const auto& deallocation : pending_spaceman_deallocations_)
-    {
-        AppendLe64(blob, deallocation.physical_address);
-        AppendLe64(blob, deallocation.bytes);
-    }
-    for (const auto& record : pending_btree_records_)
-    {
-        AppendLe32(blob, static_cast<std::uint32_t>(record.kind));
-        AppendLe32(blob, record.tombstone ? 1u : 0u);
-        AppendLe32(blob, static_cast<std::uint32_t>(record.key.size()));
-        AppendLe32(blob, static_cast<std::uint32_t>(record.value.size()));
-        blob.insert(blob.end(), record.key.begin(), record.key.end());
-        blob.insert(blob.end(), record.value.begin(), record.value.end());
-    }
-
-    if (blob.size() < commit_blob_payload_offset)
-    {
-        return false;
-    }
-    const auto payload_bytes = blob.size() - kCommitBlobIdentityOffset;
-    const auto payload_checksum = UpdateFnv1a(
-        kCheckpointChecksumSeed,
-        blob.data() + static_cast<std::vector<std::byte>::difference_type>(kCommitBlobIdentityOffset),
-        payload_bytes);
-    WriteLe32(blob, kCommitBlobChecksumOffset, payload_checksum);
-
-    auto remainder = blob.size() % block_size_;
-    if (remainder != 0)
-    {
-        blob.resize(blob.size() + (block_size_ - remainder), std::byte{});
-    }
-
-    return true;
 }
 
 void MetadataStore::AppendLe32(std::vector<std::byte>& blob, std::uint32_t value)
@@ -32676,5 +14977,68 @@ std::uint64_t MetadataStore::ReadLe64(const std::vector<std::byte>& buffer, std:
            (static_cast<std::uint64_t>(p[5]) << 40) |
            (static_cast<std::uint64_t>(p[6]) << 48) |
            (static_cast<std::uint64_t>(p[7]) << 56);
+}
+} // namespace apfsaccess::rw
+
+namespace apfsaccess::rw
+{
+bool MetadataStore::IsOrdinaryCapacityOperation(MutationOperation operation) noexcept
+{
+    switch (operation)
+    {
+    case MutationOperation::CreateFile:
+    // A new empty directory: one inode, one entry and its parent's stats.
+    case MutationOperation::CreateDirectory:
+    case MutationOperation::Write:
+    case MutationOperation::SetFileSize:
+    case MutationOperation::SetAllocationSize:
+    case MutationOperation::SetInodeMetadata:
+    case MutationOperation::SetExtendedAttribute:
+    case MutationOperation::SetBasicInfo:
+    case MutationOperation::Delete:
+    // No content; one directory-entry move plus an inode update, within
+    // the same per-mutation worst case (a replaced target is a Delete).
+    case MutationOperation::Rename:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool MetadataStore::PendingMutationsAreOrdinarySince(std::size_t first) const noexcept
+{
+    if (first > pending_mutations_.size()) return false;
+    if (pending_mutations_.AllOrdinary()) return true;
+    return std::all_of(pending_mutations_.begin() + static_cast<std::ptrdiff_t>(first), pending_mutations_.end(),
+        [](const auto& mutation) { return IsOrdinaryCapacityOperation(mutation.operation); });
+}
+
+std::uint64_t MetadataStore::PendingContentBytesUpperBound() const
+{
+    const auto content = pending_mutations_.ContentBytes();
+    return pending_payload_total_bytes_ > UINT64_MAX - content ? UINT64_MAX : content + pending_payload_total_bytes_;
+}
+}
+
+namespace apfsaccess::rw
+{
+bool MetadataStore::PendingMutationsTouchContent(const std::wstring& path, std::uint64_t object_id) const
+{
+    if (object_id != 0 && pending_payload_object_ids_.contains(object_id)) return true;
+    // Case-insensitive on purpose: a case-variant spelling may only over-refuse.
+    const auto same = [&](const std::wstring& candidate)
+    {
+        return !candidate.empty() && candidate.size() == path.size() &&
+            std::equal(candidate.begin(), candidate.end(), path.begin(),
+                [](wchar_t a, wchar_t b) { return std::towlower(a) == std::towlower(b); });
+    };
+    for (const auto& mutation : pending_mutations_)
+    {
+        // Timestamps never change what a committed read of the bytes returns.
+        if (mutation.operation == MutationOperation::SetInodeMetadata ||
+            mutation.operation == MutationOperation::SetBasicInfo) continue;
+        if (same(mutation.path) || same(mutation.secondary_path)) return true;
+    }
+    return false;
 }
 } // namespace apfsaccess::rw

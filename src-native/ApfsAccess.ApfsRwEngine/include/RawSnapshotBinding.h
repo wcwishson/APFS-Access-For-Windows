@@ -180,6 +180,15 @@ inline bool KnownBus(std::uint32_t bus)
         bus != BusTypeVirtual && bus != BusTypeFileBackedVirtual && bus != BusTypeSpaces;
 }
 
+// Local disks whose serial number belongs to the medium. Network disks,
+// virtual disks and storage pools have no identity that could be pinned.
+inline bool LocalDiskBus(std::uint32_t bus)
+{
+    constexpr std::array<std::uint32_t, 11> buses = {BusTypeScsi, BusTypeAta, BusType1394, BusTypeUsb, BusTypeRAID,
+        BusTypeSas, BusTypeSata, BusTypeSd, BusTypeMmc, BusTypeNvme, BusTypeUfs};
+    return std::find(buses.begin(), buses.end(), bus) != buses.end();
+}
+
 inline bool QualifiedVpd(const RawDeviceVpdIdentifier& id)
 {
     if (id.association != StorageIdAssocDevice || id.code_set != StorageIdCodeSetBinary ||
@@ -390,7 +399,6 @@ inline bool QualifyRawSnapshotBinding(const RawSnapshotDescriptors& descriptors,
     if (!raw_snapshot_detail::KnownBus(device.bus_type) || device.bus_type != qualification.bus_type ||
         !raw_snapshot_detail::CanonicalText(device.vendor) || !raw_snapshot_detail::CanonicalText(device.product) ||
         !raw_snapshot_detail::CanonicalText(device.revision) || !raw_snapshot_detail::CanonicalText(device.serial) ||
-        !raw_snapshot_detail::NonGenericText(device.vendor) ||
         !raw_snapshot_detail::NonGenericText(device.product) ||
         device.vendor != qualification.vendor || device.product != qualification.product)
         return raw_snapshot_detail::Refuse(error, "RawHardwareProfileUnqualified");

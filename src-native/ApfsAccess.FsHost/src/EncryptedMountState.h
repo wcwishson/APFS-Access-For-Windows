@@ -1,7 +1,6 @@
 #pragma once
 #include "../../ApfsAccess.ApfsRwEngine/tools/EncryptedReadTransport.h"
 #include "EncryptedImageRuntime.h"
-#include "EncryptedCallbackProgress.h"
 
 // Owned by MountContext until the dispatcher has stopped. No plaintext spool.
 namespace encrypted_mount
@@ -50,11 +49,10 @@ struct State
     enum class Failure : std::uint8_t
     {
         None, IoDeadlineExceeded, EncCallException, ReadSessionFailure, ReadSourceChanged,
-        ReadViewOpenFailure, RootMetadataFailure, RuntimeApplyDebt, RuntimeWriteDebt,
+        ReadViewOpenFailure, RootMetadataFailure, ChangeFailed,
         StreamActiveCounterUnderflow, StreamContextCounterUnderflow, OpenContextCounterUnderflow,
         CleanupRemoveFailure, CloseRemoveFailure, CloseUnlinkFailure, CloseOperationException,
-        PendingDeleteAtClose, UncleanRuntimeAtClose, CachedRootMutationRequested,
-        CallbackDeadlineExceeded, InvalidCompletedProgress, CallbackAbsoluteCeilingExceeded
+        PendingDeleteAtClose, CachedRootMutationRequested, CallbackDeadlineExceeded
     };
     std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<apfsaccess::transport::OwnedEncryptedImageSource> source;
@@ -65,7 +63,6 @@ struct State
     std::wstring label;
     std::atomic<bool> failed{false};
     std::atomic<std::uint64_t> pending_deletes{0};
-    std::atomic<std::uint64_t> completed_barriers{0},publication_barriers{0};
     std::atomic<UINT32> root_attributes{0};
     std::mutex root_cache_mutex;
     FSP_FSCTL_FILE_INFO root_info{};
@@ -74,7 +71,6 @@ struct State
     std::map<std::uint64_t, std::shared_ptr<OpenEntry>> open_entries;
     std::mutex operations;
     std::map<HANDLE, ULONGLONG> threads;
-    std::map<HANDLE, ULONGLONG> absolute_deadlines;
     std::jthread monitor;
     void SetDeletePending(OpenEntry& entry,bool pending) noexcept
     {
@@ -86,10 +82,9 @@ struct State
     bool Writable() const noexcept
     {
         if(!writer || failed.load() || cancelled->load()) return false;
-        const auto status=writer->CachedStatus();
-        using Phase=apfsaccess::catalog::EncryptedImageWritePhase;
-        return !status.closed && !status.image.recovery_required &&
-            (status.image.phase==Phase::Ready || status.image.phase==Phase::Preparing || status.image.phase==Phase::Publishing);
+        using Phase=apfsaccess::catalog::EncryptedImagePhase;
+        const auto phase=writer->CachedStatus().phase;
+        return phase==Phase::Ready || phase==Phase::Writing;
     }
     void Cancel() noexcept { cancelled->store(true); if(writer) writer->Cancel(); }
     void Fail(Failure reason) noexcept
@@ -110,8 +105,7 @@ struct State
         case Failure::ReadSourceChanged:return "ReadSourceChanged";
         case Failure::ReadViewOpenFailure:return "ReadViewOpenFailure";
         case Failure::RootMetadataFailure:return "RootMetadataFailure";
-        case Failure::RuntimeApplyDebt:return "RuntimeApplyDebt";
-        case Failure::RuntimeWriteDebt:return "RuntimeWriteDebt";
+        case Failure::ChangeFailed:return "ChangeFailed";
         case Failure::StreamActiveCounterUnderflow:return "StreamActiveCounterUnderflow";
         case Failure::StreamContextCounterUnderflow:return "StreamContextCounterUnderflow";
         case Failure::OpenContextCounterUnderflow:return "OpenContextCounterUnderflow";
@@ -120,11 +114,8 @@ struct State
         case Failure::CloseUnlinkFailure:return "CloseUnlinkFailure";
         case Failure::CloseOperationException:return "CloseOperationException";
         case Failure::PendingDeleteAtClose:return "PendingDeleteAtClose";
-        case Failure::UncleanRuntimeAtClose:return "UncleanRuntimeAtClose";
         case Failure::CachedRootMutationRequested:return "CachedRootMutationRequested";
         case Failure::CallbackDeadlineExceeded:return "CallbackDeadlineExceeded";
-        case Failure::InvalidCompletedProgress:return "InvalidCompletedProgress";
-        case Failure::CallbackAbsoluteCeilingExceeded:return "CallbackAbsoluteCeilingExceeded";
         }
         return "InvalidFailure";
     }
@@ -141,8 +132,6 @@ struct State
         Cancel();
         if(session) session->Close();
         if(writer) {
-            const auto status=writer->CachedStatus();
-            if(status.recovery_required || status.accepted!=status.durable || status.durable!=status.cleaned)Fail(Failure::UncleanRuntimeAtClose);
             for(const auto& [inode,entry]:open_entries) {
                 (void)inode;
                 if(entry->delete_pending && !entry->unlinked)Fail(Failure::PendingDeleteAtClose);
@@ -158,17 +147,13 @@ struct State
     // cancels synchronous I/O, then the existing host drain retains ownership.
     struct Operation
     {
+        static constexpr ULONGLONG interval_ms=30000;
         State& state; HANDLE thread=nullptr;
-        explicit Operation(State& s,bool callback=false) : state(s),
-            deadline_(GetTickCount64(),s.writer.get(),GetCurrentThreadId(),callback),previous_(current_)
+        explicit Operation(State& s) : state(s)
         {
             if(!DuplicateHandle(GetCurrentProcess(),GetCurrentThread(),GetCurrentProcess(),
                 &thread,THREAD_TERMINATE,FALSE,0)) throw std::runtime_error("EncryptedIoRegistration");
-            try {
-                std::lock_guard lock(s.operations);s.threads.emplace(thread,deadline_.Deadline());
-                try {s.absolute_deadlines.emplace(thread,deadline_.AbsoluteDeadline());}
-                catch(...){s.threads.erase(thread);throw;}
-            }
+            try {std::lock_guard lock(s.operations);s.threads.emplace(thread,GetTickCount64()+interval_ms);}
             catch(...) { CloseHandle(thread); throw; }
             current_=this;
         }
@@ -176,37 +161,18 @@ struct State
         Operation& operator=(const Operation&)=delete;
         ~Operation()
         {
-            current_=previous_;
-            std::lock_guard lock(state.operations);state.threads.erase(thread);state.absolute_deadlines.erase(thread);CloseHandle(thread);
+            current_=nullptr;
+            std::lock_guard lock(state.operations);state.threads.erase(thread);CloseHandle(thread);
+        }
+        // Every step of a change gives the disk its time again.
+        static bool Renew(std::string_view)
+        {
+            if(!current_)return true;
+            std::lock_guard lock(current_->state.operations);
+            current_->state.threads.at(current_->thread)=GetTickCount64()+interval_ms;return true;
         }
     private:
-        friend struct RuntimeProgressObserver;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        friend struct DeadlineStateTestAccess;
-#endif
-        OperationDeadline deadline_;
-        Operation* previous_;
         inline static thread_local Operation* current_=nullptr;
-        bool CompleteAt(const apfsaccess::catalog::EncryptedImageRuntime& owner,
-            std::uint64_t invocation,std::uint64_t ordinal,OperationDeadline::Boundary boundary,ULONGLONG now)
-        {
-            if(current_!=this)return false;
-            std::lock_guard lock(state.operations);
-            const auto registered=state.threads.find(thread);
-            if(registered==state.threads.end() || state.failed.load() || state.cancelled->load() ||
-                state.writer.get()!=&owner)return false;
-            // A flush completing after expiry cannot beat a delayed monitor poll.
-            if(now>=registered->second){state.Fail(now>=deadline_.AbsoluteDeadline() ?
-                Failure::CallbackAbsoluteCeilingExceeded : Failure::CallbackDeadlineExceeded);return false;}
-            const auto result=deadline_.Complete(now,&owner,GetCurrentThreadId(),invocation,ordinal,boundary);
-            if(result==OperationDeadline::Result::Expired){state.Fail(Failure::CallbackDeadlineExceeded);return false;}
-            if(result==OperationDeadline::Result::AbsoluteExpired){state.Fail(Failure::CallbackAbsoluteCeilingExceeded);return false;}
-            if(result!=OperationDeadline::Result::Renewed)return false;
-            registered->second=deadline_.Deadline();
-            ++state.completed_barriers;
-            if(boundary==OperationDeadline::Boundary::Publication)++state.publication_barriers;
-            return true;
-        }
     };
     void Watch(const std::function<bool()>& alive,const std::function<bool()>& callback_active={})
     {
@@ -216,10 +182,7 @@ struct State
                 {
                     std::lock_guard lock(operations);
                     for(const auto& [thread,deadline]:threads) {
-                        const auto now=GetTickCount64();
-                        const auto absolute=absolute_deadlines.find(thread);
-                        if(absolute!=absolute_deadlines.end() && now>=absolute->second)Fail(Failure::CallbackAbsoluteCeilingExceeded);
-                        else if(now>=deadline)Fail(callback_active && callback_active() ?
+                        if(GetTickCount64()>=deadline)Fail(callback_active && callback_active() ?
                             Failure::CallbackDeadlineExceeded : Failure::IoDeadlineExceeded);
                         if(cancelled->load()) CancelSynchronousIo(thread);
                     }
@@ -237,6 +200,7 @@ struct Handle
     std::string entry_name;
     std::shared_ptr<OpenEntry> open_entry;
     std::shared_ptr<OpenStream> open_stream;
+    std::shared_ptr<void> program; // counts the program that opened it, see EncOpened
     bool writable = false;
     bool cached_root_observation = false;
     std::string xattr;

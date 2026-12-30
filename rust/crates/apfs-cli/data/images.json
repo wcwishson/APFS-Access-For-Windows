@@ -1,0 +1,10 @@
+{
+  "snapshots": {
+    "usage": "snapshots list --image ABSOLUTE_FILE --container-id APFS_CONTAINER_ID --volume-oid OID [--json] | snapshots browse (--image ABSOLUTE_FILE | --drive NUMBER) --container-id APFS_CONTAINER_ID --volume-oid OID (--snapshot-xid XID | --snapshot-name NAME) [--copy-out NEW_DIRECTORY] [--session-dir NEW_DIRECTORY] [--close-on-stdin] [--json]",
+    "description": "Read-only snapshot inventory for a regular local image. Use the canonical apfs-container:lowercase32hex identity and a nonzero decimal volume OID."
+  },
+  "snapshots-browse": {
+    "usage": "snapshots browse (--image ABSOLUTE_FILE | --drive NUMBER) --container-id APFS_CONTAINER_ID --volume-oid OID (--snapshot-xid XID | --snapshot-name NAME) [--copy-out NEW_DIRECTORY] [--session-dir NEW_DIRECTORY] [--close-on-stdin] [--json]",
+    "description": "Browse a snapshot of an image or a drive. It never changes. Copy files from the printed mount path, then press Ctrl+C. --copy-out copies file contents to a new folder and closes automatically. --close-on-stdin closes gracefully on the close command or end of input."
+  }
+}

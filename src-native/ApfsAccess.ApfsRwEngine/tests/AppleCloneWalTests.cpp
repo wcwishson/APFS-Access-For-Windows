@@ -20,7 +20,7 @@ void AcceptedCloneReplay(bool unlink){
     std::copy(accepted_bytes.begin(),accepted_bytes.end(),expected.begin()+offset);
     {std::ofstream file(image_path,std::ios::binary);file.write(reinterpret_cast<const char*>(fixture.image.data()),fixture.image.size());Check(!!file,"WAL source fixture saved on D");}
     const std::wstring volume_id=unlink?L"clone-unlink-445":L"clone-write-445";
-    Store::VolumeContext context;context.device_path=image_path.wstring();context.volume_object_id=101;context.allow_legacy_scaffold_for_fixtures=false;
+    Store::VolumeContext context;context.device_path=image_path.wstring();context.volume_object_id=101;
     std::uint64_t source_xid=0,sequence=0;
     {Store source(context);Check(source.PrepareNativeWritePath(),"foreground shared source opens");source_xid=*source.CheckpointXid();
         Tx tx(L"Strict");tx.SetJournalPath(wal_path.wstring());tx.SetVolumeIdentity(volume_id);Check(tx.Begin(),"begin actual journal transaction");

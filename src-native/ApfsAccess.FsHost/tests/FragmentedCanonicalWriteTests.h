@@ -96,8 +96,7 @@ struct Fixture
         if (!SortAppleBtreeRecords(records, AppleBtreeKeyOrder::FileSystemCaseSensitive, error) ||
             !SortAppleBtreeRecords(volume.extentref_records, AppleBtreeKeyOrder::PhysicalExtent, error) ||
             !WriteFileBytes(host.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) ||
-            !host.Initialize(false)) return false;
-        host.context->args.write_require_canonical_commit = true;
+            !host.Initialize(true)) return false;
         return Require(host.context->metadata_store->VerifyIntegrity(), "W10 fixture passes genuine canonical integrity");
     }
 };
@@ -148,7 +147,7 @@ bool CheckFile(Store& store, const std::vector<std::byte>& expected, bool fragme
     return Require(logical == (expected.size() + Block - 1) / Block * Block && (!fragmented || gaps > 0) &&
         store.AuthoritativeAppleCheckpointView() &&
         store.ActiveCommitModel() == Store::NativeWriteCommitModel::CanonicalApfsCheckpoint &&
-        store.IsProductionCanonicalPathActive() && !store.IsFixtureLegacyFallbackActive() && !store.UsesScaffoldCommitBlob(),
+        store.IsProductionCanonicalPathActive(),
         "W10 mapping actually spans distinct physical runs under Apple checkpoint authority");
 }
 
@@ -188,21 +187,29 @@ bool CheckRaw(const std::filesystem::path& image, const std::vector<std::byte>& 
         }
         if ((key >> 60) != 8) continue;
         AppleFileExtentRecord extent;
+        // Publication coalesces physically adjacent blocks into one extent
+        // record (PlainExtentCoalescing, since 1.0.6), so a record may span
+        // several blocks; every block is still checked on its own below.
         if (!Require(DecodeAppleFileExtentRecord(record, Block, extent, error) && extent.logical_address == cursor &&
-                extent.physical_block != 0 && extent.length_bytes == Block && extent.crypto_id == 0,
+                extent.physical_block != 0 && extent.length_bytes != 0 && extent.length_bytes % Block == 0 &&
+                extent.crypto_id == 0,
                 "W10 raw logical extent sequence and crypto identity match ordinary file")) return false;
-        const auto owned = std::count_if(physical.begin(), physical.end(), [&](const auto& p) {
-            return p.physical_block <= extent.physical_block && extent.physical_block - p.physical_block < p.block_count &&
-                p.owning_object_id == 17 && p.reference_count == 1;
-        });
-        std::vector<std::byte> payload;
-        if (!Require(owned == 1 && raw.Read(extent.physical_block * Block, Block, payload),
-                "W10 raw extent has exactly one valid physical owner")) return false;
-        bool matches = true;
-        for (std::size_t i = 0; i < payload.size(); ++i)
-            matches = matches && payload[i] == (cursor + i < expected.size() ? expected[cursor + i] : std::byte{0});
-        if (!Require(matches, "W10 independently addressed physical payload and EOF padding match expected bytes")) return false;
-        cursor += Block;
+        for (std::uint64_t at = 0; at < extent.length_bytes / Block; ++at)
+        {
+            const auto block = extent.physical_block + at;
+            const auto owned = std::count_if(physical.begin(), physical.end(), [&](const auto& p) {
+                return p.physical_block <= block && block - p.physical_block < p.block_count &&
+                    p.owning_object_id == 17 && p.reference_count == 1;
+            });
+            std::vector<std::byte> payload;
+            if (!Require(owned == 1 && raw.Read(block * Block, Block, payload),
+                    "W10 raw extent has exactly one valid physical owner")) return false;
+            bool matches = true;
+            for (std::size_t i = 0; i < payload.size(); ++i)
+                matches = matches && payload[i] == (cursor + i < expected.size() ? expected[cursor + i] : std::byte{0});
+            if (!Require(matches, "W10 independently addressed physical payload and EOF padding match expected bytes")) return false;
+            cursor += Block;
+        }
     }
     std::fprintf(stderr, "[W10] raw-owned-blocks=%llu stream-refcounts=%u checkpoint=%llu\n", cursor / Block, references, xid);
     return Require(references == 1 && cursor == (expected.size() + Block - 1) / Block * Block,
@@ -308,7 +315,7 @@ bool Run(bool fragmented = true, unsigned interrupt = 0)
                 return ReadHydratedPayloadRangeForPath(&r, path, identity, offset, destination);
             });
             if (!Require(r.metadata_store->PrepareNativeWritePath() &&
-                    ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(r),
+                    RecoverForTest(r),
                     "W10 fresh mounted bootstrap replays accepted fragmented callback")) return false;
             if (!CheckFile(*r.metadata_store, after, fragmented, fixture.blockers)) return false;
             const auto recovered_inode = r.metadata_store->LookupCommittedInodeByPath(L"\\target");
@@ -329,7 +336,7 @@ bool Run(bool fragmented = true, unsigned interrupt = 0)
             if (!WriteFileBytes(evidence / "recovered.img", stable) ||
                 !WriteFileBytes(evidence / "recovered.wal", ReadFileBytes(journal))) return false;
             if (!Require(r.tx_manager->Watermarks().apfs_durable_sequence == marks.accepted_sequence &&
-                    ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(r) &&
+                    RecoverForTest(r) &&
                     stable == ReadFileBytes(fixture.host.image.path), "W10 second replay is byte-idempotent and debt free")) return false;
             Store fresh(fixture.host.volume);
             return Require(fresh.PrepareNativeWritePath(), "W10 independent post-replay reopen") &&

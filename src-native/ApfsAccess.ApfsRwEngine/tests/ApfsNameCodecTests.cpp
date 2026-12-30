@@ -518,6 +518,36 @@ bool TestCanonicalWindowsComponentKeys()
     }
     return ok;
 }
+
+// ASCII names take a short way. One accented letter sends a name the long way through
+// the Unicode tables, so the part in front of it must come out the same both ways.
+bool TestAsciiShortWay()
+{
+    bool ok = true;
+    for (const std::uint64_t features : {std::uint64_t{0}, kCaseInsensitive, kNormalizationInsensitive})
+    {
+        const auto policy = ApfsNamePolicy::FromIncompatibleFeatures(features);
+        for (int ch = 1; ch < 0x80; ++ch)
+        {
+            const std::string name{'x', static_cast<char>(ch), 'Y'};
+            const auto label = "ASCII " + std::to_string(ch) + ", features " + std::to_string(features);
+            const auto quick = ApfsNameCodec::Decode(Bytes(name), policy);
+            const auto full = ApfsNameCodec::Decode(Bytes(name + "\xC3\xA9"), policy);
+            ok &= Require(quick.ok() == full.ok() && quick.error == full.error, label + ": accepted alike");
+            if (!quick.ok() || !full.ok()) continue;
+            const auto& key = quick.value->lookup_key;
+            const auto& long_key = full.value->lookup_key;
+            ok &= Require(key.size() == 3 && long_key.size() > 3 && std::equal(key.begin(), key.end(), long_key.begin()),
+                label + ": same lookup key");
+            const std::wstring wide(name.begin(), name.end());
+            const auto quick_key = ApfsNameCodec::CanonicalWindowsComponentKey(wide, policy);
+            const auto full_key = ApfsNameCodec::CanonicalWindowsComponentKey(wide + L"\u00e9", policy);
+            ok &= Require(quick_key.ok() == full_key.ok() &&
+                (!quick_key.ok() || full_key.value->starts_with(*quick_key.value)), label + ": same Windows key");
+        }
+    }
+    return ok;
+}
 } // namespace
 
 int main()
@@ -531,6 +561,7 @@ int main()
     ok &= TestProjectedNameInjectivity();
     ok &= TestCanonicalPathKeys();
     ok &= TestCanonicalWindowsComponentKeys();
+    ok &= TestAsciiShortWay();
     if (ok)
     {
         std::cout << "APFS NAME CODEC PASS" << std::endl;

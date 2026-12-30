@@ -149,7 +149,7 @@ bool TestNativeCompressionRestart256(bool tamper)
 
         // Mirror the production bootstrap caller: replay first, update pending
         // flags only on success, then reconcile spool followed by WAL.
-        const bool replayed = c.native_write_enabled && ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(c);
+        const bool replayed = c.native_write_enabled && RecoverForTest(c);
         if (tamper && !Require(!replayed &&
                 c.runtime_recovery_reason == L"AcceptedReplayPreimageCheckpointMismatch",
                 "production bootstrap reaches real publication-proof refusal, not a spool/structure error")) return false;
@@ -242,6 +242,11 @@ bool TestNativeCompressionRestart256(bool tamper)
             if (!Require(c.fs == nullptr, "success control has no mounted filesystem")) return false;
             passed &= Require(RunFsHostShutdownDrain(fixture.owned.fixture.context) == 0,
                 "genuine fresh recovery completes normal shutdown successfully");
+            // The clean-eject mark is the only change: block zero now repeats the newest checkpoint.
+            const auto ejected = ReadFileBytes(fixture.owned.fixture.image.path);
+            passed &= Require(ejected.size() == image.size() && std::equal(ejected.begin() + 4096, ejected.end(), image.begin() + 4096),
+                "a clean shutdown changes nothing but block zero");
+            image = ejected;
             passed &= clean();
         }
     }

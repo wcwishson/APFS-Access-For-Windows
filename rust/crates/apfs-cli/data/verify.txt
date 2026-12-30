@@ -1,0 +1,10 @@
+verify: looks for damage in an APFS image file and repairs nothing. It is the same check as
+drives check, but APFS Access does not have to be running.
+
+  verify --image FILE [--files]
+
+--files also reads every byte of every file.
+The image must not be in use: eject its volumes first.
+Files in encrypted volumes are not checked, because that needs the password.
+Answers are JSON; add --human for plain text. Exit codes: 0 no damage, 1 damage found, 2 wrong command line,
+3 the check could not be finished, 12 stopped with Ctrl+C.

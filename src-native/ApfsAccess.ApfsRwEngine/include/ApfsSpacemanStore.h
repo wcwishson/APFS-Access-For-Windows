@@ -15,11 +15,6 @@ struct ApfsExtent
 class ApfsSpacemanStore
 {
 public:
-    [[nodiscard]] bool TryParseCheckpointV3(
-        const std::vector<std::byte>& checkpoint_block,
-        std::vector<ApfsExtent>& out_allocations,
-        std::vector<ApfsExtent>& out_free_extents,
-        std::uint64_t& out_checkpoint_xid) const;
 
     [[nodiscard]] bool ValidateState(
         const std::vector<ApfsExtent>& allocations,

@@ -51,6 +51,15 @@ struct AppleSpacemanAllocationRequest
     bool search_from_end = false;
     std::uint64_t first_ephemeral_object_id = 0;
     std::vector<AppleSpacemanReleaseRequest> released_blocks;
+    // One bitmap a chunk (empty: nothing) of blocks that become free with this
+    // checkpoint, past the free queue and its size limit. Applied after this
+    // transaction's own allocations, so only later ones can overwrite them.
+    // No checkpoint before this one may be needed again.
+    std::vector<std::vector<std::byte>> freed_chunk_bitmaps;
+    // Free blocks that already hold this transaction's file data.
+    std::vector<AppleSpacemanReleaseRequest> taken_blocks;
+    // Ranges in which nothing new is allocated.
+    std::vector<AppleSpacemanReleaseRequest> avoided_blocks;
     // Explicit private-image profile: mature internal-pool entries may be
     // reclaimed, while every main-pool queue entry remains allocated/queued.
     // The caller still proves all required recovered owners before allocation.
@@ -77,6 +86,19 @@ bool PlanAppleSpacemanAllocation(
     const catalog::AppleSpacemanView& view,
     const AppleSpacemanAllocationRequest& request,
     AppleSpacemanAllocationPlan& out_plan,
+    std::string& out_error);
+
+// Rebuilds one free queue's tree from its entries plus this transaction's
+// deferred frees, and stores it in the view. Tree nodes are ephemeral: the
+// planned writes carry them without a physical block. New nodes take their
+// identities from next_ephemeral_object_id.
+bool RebuildAppleSpacemanFreeQueue(
+    catalog::AppleSpacemanView& view,
+    std::size_t queue_index,
+    const std::vector<AppleSpacemanDeferredFree>& deferred_frees,
+    std::uint64_t transaction_xid,
+    std::uint64_t& next_ephemeral_object_id,
+    std::vector<AppleSpacemanPlannedWrite>& writes,
     std::string& out_error);
 
 // Reselects the current container checkpoint and compares every allocator-owned

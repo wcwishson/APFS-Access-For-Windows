@@ -1,8 +1,10 @@
 #include "VolumePhysicalMediaInternal.h"
 #include "VolumePhysicalGeometryInternal.h"
 #include "BlockDevice.h"
-#include "VolumeFormatEvidence.h"
-#include "VolumePhysicalInstanceInternal.h"
+#include "Digest.h"
+#include "VolumePhysicalHeldDisk.h"
+#include "VolumePhysicalHostDisks.h"
+#include "DriveErase.h"
 #include <setupapi.h>
 #include <ntddstor.h>
 #include <wincrypt.h>
@@ -101,6 +103,8 @@ bool FindInterface(std::wstring_view expected,std::wstring_view selected,std::ws
 }
 bool DeviceInterface(std::wstring_view expected,std::wstring& out)
 {std::wstring instance;return !expected.empty() && FindInterface(expected,{},instance,out);}
+constexpr const char* UnsupportedConnection = "VolumePhysicalConnectionUnsupported: only drives connected directly to this PC can be changed (no network, virtual or pooled disks).";
+constexpr const char* NoSerialNumber = "VolumePhysicalSerialNumberMissing: this drive reports no usable serial number, so APFS Access cannot be sure it stays the same drive.";
 bool Instance(const std::wstring& path, std::wstring& out,std::wstring_view expected={})
 {
     out.clear();std::wstring interface_path;
@@ -108,103 +112,89 @@ bool Instance(const std::wstring& path, std::wstring& out,std::wstring_view expe
     return FindInterface(expected,path,out,interface_path);
 }
 }
+static bool ValidateDrivePolicy(const RawHardwareIdentity& hardware, std::wstring_view instance, std::string& error, bool needs_serial = true)
+{
+    error.clear(); const auto& serial = hardware.serial;
+    if (!raw_snapshot_detail::LocalDiskBus(hardware.bus_type)) { error = UnsupportedConnection; return false; }
+    // The serial number is the hardware identity. Many SATA and NVMe drives report no maker.
+    if (needs_serial && (serial.size() < 4 || !raw_snapshot_detail::CanonicalText(serial) || !raw_snapshot_detail::NonGenericText(serial))) {
+        error = NoSerialNumber; return false;
+    }
+    if (!CanonicalInstance(instance) || hardware.kind != RawHardwareIdentityKind::QualifiedSerialTuple ||
+        hardware.vpd_code_set || hardware.vpd_type || !hardware.vpd_identifier.empty() ||
+        !raw_snapshot_detail::CanonicalText(hardware.vendor) || !raw_snapshot_detail::CanonicalText(hardware.product) ||
+        !raw_snapshot_detail::CanonicalText(hardware.revision) || !raw_snapshot_detail::NonGenericText(hardware.product)) {
+        error = "VolumePhysicalOperatorProfileMismatch"; return false;
+    }
+    return true;
+}
 bool ValidateVolumePhysicalPolicy(const RawSnapshotBinding& binding, std::wstring_view instance, std::string& error)
 {
-    error.clear();
-    if (binding.version != 1 || !CanonicalInstance(instance) || binding.hardware.kind != RawHardwareIdentityKind::QualifiedSerialTuple ||
-        binding.hardware.bus_type != BusTypeUsb || !raw_snapshot_detail::CanonicalText(binding.hardware.serial) ||
-        !raw_snapshot_detail::NonGenericText(binding.hardware.serial) ||
-        binding.hardware.vpd_code_set || binding.hardware.vpd_type || !binding.hardware.vpd_identifier.empty() ||
-        !raw_snapshot_detail::CanonicalText(binding.hardware.vendor) || !raw_snapshot_detail::CanonicalText(binding.hardware.product) ||
-        !raw_snapshot_detail::CanonicalText(binding.hardware.revision) || !raw_snapshot_detail::NonGenericText(binding.hardware.vendor) ||
-        !raw_snapshot_detail::NonGenericText(binding.hardware.product) ||
+    if (!ValidateDrivePolicy(binding.hardware, instance, error)) return false;
+    if (binding.version != 1 ||
         !binding.media.disk_size_bytes || binding.media.disk_size_bytes>INT64_MAX || binding.media.base_offset_bytes != binding.media.partition_offset_bytes ||
         binding.media.logical_sector_bytes > 4096 || binding.media.base_offset_bytes % 4096 ||
-        binding.media.limit_bytes < 1048576 || binding.media.limit_bytes > (1ull << 40)) {
+        binding.media.limit_bytes < 1048576) {
         error = "VolumePhysicalOperatorProfileMismatch"; return false;
     }
     return ValidateRawSnapshotMediaBinding(binding.media, error);
 }
 std::string VolumePhysicalIdentity(const RawSnapshotBinding& binding, std::wstring_view instance)
 {
-    using format_evidence::Number; std::vector<std::byte> bytes;
+    using digest::Number; std::vector<std::byte> bytes;
     const auto text = [&](std::string_view value) { Number(bytes, value.size()); for (const auto c : value) bytes.push_back(std::byte(c)); };
     text("volume-physical-source-v1"); Number(bytes, instance.size()); for (const auto c : instance) Number(bytes, c);
     // Mutable media/descriptor fields belong to the full frame binding. They
     // must not move outstanding intent out of this device's journal namespace.
     text(binding.hardware.serial);
-    const auto hash = format_evidence::Hash(bytes); std::ostringstream identity; identity << std::hex << std::setfill('0');
+    const auto hash = digest::Sha256(bytes); std::ostringstream identity; identity << std::hex << std::setfill('0');
     for (std::size_t i = 0; i < 24; ++i) identity << std::setw(2) << std::to_integer<unsigned>(hash[i]);
     identity << std::setw(16) << binding.media.base_offset_bytes << std::setw(16) << binding.media.base_offset_bytes + binding.media.limit_bytes;
     return identity.str();
 }
-std::string DeriveVolumePhysicalRecoveryIdentity(const RawSnapshotBinding& binding, std::string_view uuid, std::uint64_t oid)
+std::string VolumeRecoveryIdentity(const RawSnapshotBinding* binding, std::string_view uuid, std::uint64_t oid)
 {
     std::string error;
-    format_evidence::Need(ValidateRawSnapshotMediaBinding(binding.media, error) && uuid.size() == 32 && oid &&
+    digest::Need((!binding || ValidateRawSnapshotMediaBinding(binding->media, error)) && uuid.size() == 32 && oid &&
         uuid != std::string(32, '0') && uuid.find_first_not_of("0123456789abcdef") == std::string_view::npos,
         "VolumePhysicalRecoveryIdentityInvalid");
-    std::array<std::byte, 42> material{}; material[0] = std::byte{1};
+    std::array<std::byte, 42> material{}; material[0] = std::byte{binding != nullptr};
     constexpr std::array<unsigned, 16> native_order{3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
-    for (std::size_t i = 0; i < native_order.size(); ++i) material[1 + i] = binding.media.partition_guid[native_order[i]];
+    for (std::size_t i = 0; binding && i < native_order.size(); ++i) material[1 + i] = binding->media.partition_guid[native_order[i]];
     for (std::size_t i = 0; i < 16; ++i) {
         unsigned value = 0; const auto [end, ec] = std::from_chars(uuid.data() + 2 * i, uuid.data() + 2 * i + 2, value, 16);
-        format_evidence::Need(ec == std::errc{} && end == uuid.data() + 2 * i + 2, "VolumePhysicalRecoveryIdentityInvalid");
+        digest::Need(ec == std::errc{} && end == uuid.data() + 2 * i + 2, "VolumePhysicalRecoveryIdentityInvalid");
         material[17 + i] = std::byte(value);
     }
     material[33] = std::byte{1}; for (unsigned i = 0; i < 8; ++i) material[34 + i] = std::byte((oid >> (i * 8)) & 255);
-    const auto digest = format_evidence::Hash(material); DWORD length{};
+    const auto digest = digest::Sha256(material); DWORD length{};
     constexpr DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
-    format_evidence::Need(CryptBinaryToStringA(reinterpret_cast<const BYTE*>(digest.data()), static_cast<DWORD>(digest.size()), flags, nullptr, &length),
+    digest::Need(CryptBinaryToStringA(reinterpret_cast<const BYTE*>(digest.data()), static_cast<DWORD>(digest.size()), flags, nullptr, &length),
         "VolumePhysicalRecoveryIdentityEncodingFailed");
     std::string encoded(length, '\0');
-    format_evidence::Need(CryptBinaryToStringA(reinterpret_cast<const BYTE*>(digest.data()), static_cast<DWORD>(digest.size()), flags, encoded.data(), &length),
+    digest::Need(CryptBinaryToStringA(reinterpret_cast<const BYTE*>(digest.data()), static_cast<DWORD>(digest.size()), flags, encoded.data(), &length),
         "VolumePhysicalRecoveryIdentityEncodingFailed"); encoded.resize(length);
     if (!encoded.empty() && encoded.back() == '\0') encoded.pop_back(); while (!encoded.empty() && encoded.back() == '=') encoded.pop_back();
     std::replace(encoded.begin(), encoded.end(), '+', '-'); std::replace(encoded.begin(), encoded.end(), '/', '_');
-    format_evidence::Need(encoded.size() == 43, "VolumePhysicalRecoveryIdentityEncodingFailed"); return "apfs-recovery-v1-" + encoded;
+    digest::Need(encoded.size() == 43, "VolumePhysicalRecoveryIdentityEncodingFailed"); return "apfs-recovery-v1-" + encoded;
 }
 VolumePhysicalSource::VolumePhysicalSource(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 VolumePhysicalSource::~VolumePhysicalSource() = default;
-std::shared_ptr<VolumePhysicalSource> VolumePhysicalSource::OpenExclusiveRaw(const RawSnapshotBinding& expected,
-    std::wstring_view expected_instance, std::string& error, std::wstring_view selected_device)
-{
-    error.clear();
-    if (!ValidateVolumePhysicalPolicy(expected, expected_instance, error)) return {};
-    if (!selected_device.empty()) {
-        std::wstring instance;
-        if (!PhysicalDriveNumber(selected_device) || !Instance(std::wstring(selected_device), instance,expected_instance) || instance != expected_instance) {
-            error = "VolumePhysicalSelectedDeviceMismatch";return {};
-        }
-    }
-    std::wstring path;
-    if (!DeviceInterface(expected_instance,path)) { error = "VolumePhysicalInstanceUnavailable";return {}; }
-    auto device = std::make_shared<BlockDevice>(std::move(path), expected.media.base_offset_bytes);
-    if (!device->AdmitExclusiveRawWriterImpl(expected.media.limit_bytes, error, true) || !device->ProbeUnderlyingDevice(true)) {
-        if (error.empty()) error = "VolumePhysicalHeldDeviceUnavailable";return {};
-    }
-    if(!selected_device.empty()) {
-        STORAGE_DEVICE_NUMBER number{};DWORD bytes=0,io_error=0;std::lock_guard handle(device->handle_mutex_);
-        if(!device->RawSnapshotIoctl(device->read_handle_.load(std::memory_order_acquire),IOCTL_STORAGE_GET_DEVICE_NUMBER,
-            nullptr,0,&number,sizeof(number),bytes,io_error) || !physical_instance::WholeDisk(number,bytes,*PhysicalDriveNumber(selected_device))) {
-            error="VolumePhysicalSelectedDiskNumberMismatch";return {};
-        }
-    }
-    return BindHeldRaw(std::move(device), expected, expected_instance, error);
-}
 std::shared_ptr<VolumePhysicalSource> VolumePhysicalSource::ObserveExclusiveRaw(std::wstring_view selected_physical_path,
     std::wstring_view expected_instance, std::uint64_t base_offset_bytes, std::uint64_t limit_bytes,
     const RawHardwareQualification& qualification, std::string& error)
 {
     error.clear();
+    if (!raw_snapshot_detail::LocalDiskBus(qualification.bus_type)) { error = UnsupportedConnection;return {}; }
+    if (!raw_snapshot_detail::CanonicalText(qualification.qualified_serial) || !raw_snapshot_detail::NonGenericText(qualification.qualified_serial)) {
+        error = NoSerialNumber;return {};
+    }
     if (!PhysicalDriveNumber(selected_physical_path) || (!expected_instance.empty() && !CanonicalInstance(expected_instance)) ||
         qualification.kind != RawHardwareIdentityKind::QualifiedSerialTuple ||
-        qualification.bus_type != BusTypeUsb || !raw_snapshot_detail::CanonicalText(qualification.qualified_serial) ||
-        !raw_snapshot_detail::NonGenericText(qualification.qualified_serial) || qualification.qualified_vpd_type ||
-        !raw_snapshot_detail::CanonicalText(qualification.vendor) || !raw_snapshot_detail::NonGenericText(qualification.vendor) ||
+        qualification.qualified_vpd_type || !raw_snapshot_detail::CanonicalText(qualification.vendor) ||
         !raw_snapshot_detail::CanonicalText(qualification.product) || !raw_snapshot_detail::NonGenericText(qualification.product) ||
         base_offset_bytes % 4096 || limit_bytes % 4096 || limit_bytes < 1048576 ||
-        limit_bytes>(1ull<<40) || base_offset_bytes>INT64_MAX-limit_bytes) {
+        limit_bytes>INT64_MAX || base_offset_bytes>INT64_MAX-limit_bytes) {
         error = "VolumePhysicalOperatorProfileMismatch";return {};
     }
     std::wstring instance, path;
@@ -245,10 +235,14 @@ std::shared_ptr<VolumePhysicalSource> VolumePhysicalSource::BindHeldRaw(std::sha
     };
     STORAGE_DEVICE_NUMBER admitted_number{};
     if(!device_number(admitted_number))return fail();
+    {
+        std::lock_guard handle(device->handle_mutex_);
+        if(!physical_host::Admit(device->read_handle_.load(std::memory_order_acquire),admitted_number.DeviceNumber,error))return {};
+    }
     RawSnapshotDescriptors descriptors;
     if (!device->QueryHeldRawSnapshotDescriptors(*lease, descriptors, error)) return fail();
     RawHardwareQualification qualification; qualification.kind = RawHardwareIdentityKind::QualifiedSerialTuple;
-    qualification.bus_type = BusTypeUsb; qualification.vendor = expected.hardware.vendor; qualification.product = expected.hardware.product;
+    qualification.bus_type = expected.hardware.bus_type; qualification.vendor = expected.hardware.vendor; qualification.product = expected.hardware.product;
     qualification.qualified_serial = expected.hardware.serial; RawSnapshotBinding actual;
     if (!device->QueryHeldRawSnapshotBinding(*lease, qualification, actual, error) || actual != expected) return fail();
     std::wstring instance, interface_path;
@@ -316,25 +310,6 @@ const RawSnapshotBinding& VolumePhysicalSource::Binding() const { return impl_->
 const std::wstring& VolumePhysicalSource::InstanceId() const { return impl_->instance; }
 const std::string& VolumePhysicalSource::Identity() const { return impl_->identity; }
 bool VolumePhysicalSource::Revalidate() const { std::lock_guard lock(impl_->gate); return impl_->Current(); }
-bool VolumePhysicalSource::VerifyCompletedGeometry(std::span<const std::byte> bytes, std::string& error) const
-{
-    error.clear();
-    try {
-        const auto plan=volume_geometry::Decode(bytes);
-        std::lock_guard lock(impl_->gate);
-        format_evidence::Need(plan.after==impl_->binding && plan.snapshot.original.instance==impl_->instance &&
-            impl_->read_metadata && impl_->Current(),"VolumeGeometryCompletedBindingMismatch");
-        class Metadata final:public catalog::RandomAccessSource {
-        public:
-            std::uint64_t size;std::function<bool(std::uint64_t,std::size_t,std::vector<std::byte>&)> read;
-            std::uint64_t SizeBytes()const override{return size;}
-            bool Read(std::uint64_t at,std::size_t n,std::vector<std::byte>& out)const override{return read(at,n,out);}
-        } source;
-        source.size=impl_->binding.media.disk_size_bytes;
-        source.read=[&](auto at,auto n,auto& out){return impl_->Current() && impl_->Result(impl_->read_metadata(at,n,out)) && impl_->Current();};
-        volume_geometry::Verify(source,plan,3);return impl_->Current();
-    }catch(const std::exception& ex){error=ex.what();return false;}
-}
 bool VolumePhysicalSource::Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const
 {
     out.clear(); std::lock_guard lock(impl_->gate);
@@ -352,9 +327,24 @@ bool VolumePhysicalSource::ReadBlock(std::uint64_t block, std::uint32_t size, st
 bool VolumePhysicalSource::ReadBlockRangeForVerification(std::uint64_t block, std::uint32_t size, std::size_t maximum, std::vector<std::byte>& out)
 {
     out.clear(); std::lock_guard lock(impl_->gate);
-    const auto ok = size == 4096 && maximum && block < SizeBytes() / size && impl_->Current() &&
-        impl_->Result(impl_->read(block * size, size, out, true) && out.size() == size) && impl_->Current();
+    const auto count = size == 4096 && block < SizeBytes() / 4096 ? (std::min<std::uint64_t>)({maximum, 256, SizeBytes() / 4096 - block}) : 0;
+    const auto ok = count && impl_->Current() &&
+        impl_->Result(impl_->read(block * size, static_cast<std::size_t>(count * size), out, true) && out.size() == count * size) && impl_->Current();
     if (!ok) out.clear(); return ok;
+}
+// Each write proves again which drive it is, so neighbours go out together.
+bool VolumePhysicalSource::WriteBlocks(std::span<const AppleCheckpointPlannedWrite> writes)
+{
+    std::lock_guard lock(impl_->gate); std::vector<std::byte> joined;
+    for (std::size_t at = 0; at < writes.size();) {
+        const auto first = writes[at].physical_block; joined.clear();
+        for (; at < writes.size() && writes[at].physical_block == first + joined.size() / 4096 && joined.size() < (1u << 20); ++at) {
+            if (writes[at].bytes.size() != 4096 || writes[at].physical_block >= SizeBytes() / 4096) return false;
+            joined.insert(joined.end(), writes[at].bytes.begin(), writes[at].bytes.end());
+        }
+        if (!impl_->Current() || !impl_->Result(impl_->write(first * 4096, joined)) || !impl_->Current()) return false;
+    }
+    return true;
 }
 bool VolumePhysicalSource::WriteBlock(std::uint64_t block, std::span<const std::byte> bytes)
 {
@@ -362,12 +352,8 @@ bool VolumePhysicalSource::WriteBlock(std::uint64_t block, std::span<const std::
     return bytes.size() == 4096 && block < SizeBytes() / 4096 && impl_->Current() &&
         impl_->Result(impl_->write(block * 4096, bytes)) && impl_->Current();
 }
-bool VolumePhysicalSource::ZeroRange(std::uint64_t offset, std::size_t size)
-{
-    std::lock_guard lock(impl_->gate);
-    return offset % 4096 == 0 && size % 4096 == 0 && Span(SizeBytes(), offset, size) && size <= (4u << 20) &&
-        impl_->Current() && impl_->Result(impl_->zero(offset, size)) && impl_->Current();
-}
+bool VolumePhysicalSource::ReadDisk(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const
+{ std::lock_guard lock(impl_->gate); return impl_->read_metadata && impl_->Current() && impl_->read_metadata(offset, size, out) && impl_->Current(); }
 bool VolumePhysicalSource::Flush()
 { std::lock_guard lock(impl_->gate); return impl_->Current() && impl_->Result(impl_->flush()) && impl_->Current(); }
 
@@ -384,83 +370,83 @@ std::shared_ptr<VolumePhysicalGeometrySource> VolumePhysicalGeometrySource::Open
     }
     std::wstring path;
     if (!DeviceInterface(expected_instance,path)) {error="VolumeGeometryInstanceUnavailable";return {};}
-    struct Owner
-    {
-        HANDLE handle=INVALID_HANDLE_VALUE;
-        STORAGE_DEVICE_NUMBER admitted_number{};
-        ~Owner(){if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);}
-        bool Number(STORAGE_DEVICE_NUMBER& number) const
-        {
-            DWORD got{};
-            return handle!=INVALID_HANDLE_VALUE && DeviceIoControl(handle,IOCTL_STORAGE_GET_DEVICE_NUMBER,nullptr,0,
-                &number,sizeof(number),&got,nullptr) && physical_instance::WholeDisk(number,got,number.DeviceNumber);
-        }
-        bool Hardware(const RawSnapshotBinding& expected) const
-        {
-            STORAGE_DEVICE_NUMBER number{};
-            if(!Number(number) || number.DeviceNumber!=admitted_number.DeviceNumber ||
-                number.PartitionNumber!=admitted_number.PartitionNumber)return false;
-            STORAGE_PROPERTY_QUERY query{};query.PropertyId=StorageDeviceProperty;query.QueryType=PropertyStandardQuery;
-            STORAGE_DESCRIPTOR_HEADER header{};DWORD got{};
-            if(!DeviceIoControl(handle,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),&header,sizeof(header),&got,nullptr) ||
-                got!=sizeof(header) || header.Size<sizeof(STORAGE_DEVICE_DESCRIPTOR) || header.Size>65536 || header.Version>header.Size)return false;
-            std::vector<std::byte> bytes(header.Size);
-            if(!DeviceIoControl(handle,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),bytes.data(),static_cast<DWORD>(bytes.size()),&got,nullptr) ||
-                got>bytes.size())return false;
-            RawDeviceDescriptor descriptor;std::string error;
-            if(!ParseRawDeviceDescriptor(std::span(bytes).first(got),descriptor,error))return false;
-            const auto& h=expected.hardware;
-            if(descriptor.bus_type!=h.bus_type || descriptor.vendor!=h.vendor || descriptor.product!=h.product ||
-                descriptor.revision!=h.revision || descriptor.serial!=h.serial)return false;
-            GET_LENGTH_INFORMATION length{};
-            if(!DeviceIoControl(handle,IOCTL_DISK_GET_LENGTH_INFO,nullptr,0,&length,sizeof(length),&got,nullptr) ||
-                got!=sizeof(length) || length.Length.QuadPart<=0 || static_cast<std::uint64_t>(length.Length.QuadPart)!=expected.media.disk_size_bytes)return false;
-            query.PropertyId=StorageAccessAlignmentProperty;STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment{};
-            if(DeviceIoControl(handle,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),&alignment,sizeof(alignment),&got,nullptr))
-                return got==sizeof(alignment) && alignment.Size==sizeof(alignment) && alignment.Version==sizeof(alignment) &&
-                    alignment.BytesPerLogicalSector==expected.media.logical_sector_bytes && alignment.BytesPerPhysicalSector==expected.media.physical_sector_bytes;
-            const auto failure=GetLastError();if(failure!=ERROR_NOT_SUPPORTED && failure!=ERROR_INVALID_FUNCTION && failure!=ERROR_INVALID_PARAMETER)return false;
-            DISK_GEOMETRY geometry{};
-            return expected.media.physical_sector_bytes==0 && DeviceIoControl(handle,IOCTL_DISK_GET_DRIVE_GEOMETRY,nullptr,0,&geometry,sizeof(geometry),&got,nullptr) &&
-                got==sizeof(geometry) && geometry.BytesPerSector==expected.media.logical_sector_bytes;
-        }
-    };
-    auto owner=std::make_shared<Owner>();
-    owner->handle=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_WRITE_THROUGH,nullptr);
-    if(owner->handle==INVALID_HANDLE_VALUE || GetFileType(owner->handle)!=FILE_TYPE_DISK || !owner->Number(owner->admitted_number) ||
-        (!selected_device.empty() && owner->admitted_number.DeviceNumber!=*PhysicalDriveNumber(selected_device)) || !owner->Hardware(expected)) {
+    const auto owner=std::make_shared<physical_host::HeldDisk>();
+    if(!owner->Open(path,true) || !owner->Identify() ||
+        (!selected_device.empty() && owner->admitted.DeviceNumber!=*PhysicalDriveNumber(selected_device)) || !owner->Matches(expected)) {
         error="VolumeGeometryExclusiveHardwareMismatch";return {};
     }
+    if(!physical_host::Admit(owner->handle,owner->admitted.DeviceNumber,error))return {};
     auto impl=std::make_unique<Impl>();impl->original=expected;impl->instance=expected_instance;
-    impl->current=[owner,expected,path,instance=std::wstring(expected_instance)]{std::wstring current;return DeviceInterface(instance,current) && current==path && owner->Hardware(expected);};
-    impl->read=[owner](std::uint64_t offset,std::size_t size,std::vector<std::byte>& out){
-        LARGE_INTEGER at{};at.QuadPart=offset;DWORD got{};out.resize(size);
-        const auto ok=size<=MAXDWORD && SetFilePointerEx(owner->handle,at,nullptr,FILE_BEGIN) &&
-            ReadFile(owner->handle,out.data(),static_cast<DWORD>(size),&got,nullptr) && got==size;
-        if(!ok)out.clear();return !!ok;
-    };
-    impl->write=[owner](std::uint64_t offset,std::span<const std::byte> bytes){
-        LARGE_INTEGER at{};at.QuadPart=offset;DWORD got{};
-        return bytes.size()<=MAXDWORD && SetFilePointerEx(owner->handle,at,nullptr,FILE_BEGIN) &&
-            WriteFile(owner->handle,bytes.data(),static_cast<DWORD>(bytes.size()),&got,nullptr) && got==bytes.size();
-    };
-    impl->flush=[owner]{return FlushFileBuffers(owner->handle)!=FALSE;};
-    impl->zero=[owner](std::uint64_t offset,std::size_t size){
-        const std::vector<std::byte> zero(65536);LARGE_INTEGER at{};at.QuadPart=offset;DWORD got{};
-        if(!SetFilePointerEx(owner->handle,at,nullptr,FILE_BEGIN))return false;
-        for(std::size_t pos=0;pos<size;pos+=zero.size()) {
-            const auto count=static_cast<DWORD>((std::min)(zero.size(),size-pos));
-            if(!WriteFile(owner->handle,zero.data(),count,&got,nullptr) || got!=count)return false;
-        }
-        return true;
-    };
-    impl->refresh=[owner]{DWORD got{};return DeviceIoControl(owner->handle,IOCTL_DISK_UPDATE_PROPERTIES,nullptr,0,nullptr,0,&got,nullptr)!=FALSE;};
-    impl->retire=[owner]{if(owner->handle==INVALID_HANDLE_VALUE)return false;const auto ok=CloseHandle(owner->handle);owner->handle=INVALID_HANDLE_VALUE;return !!ok;};
-    impl->rebind=[instance=std::wstring(expected_instance)](const RawSnapshotBinding& binding,std::string& detail){
-        return VolumePhysicalSource::OpenExclusiveRaw(binding,instance,detail);
-    };
+    impl->current=[owner,expected,path,instance=std::wstring(expected_instance)]{std::wstring current;return DeviceInterface(instance,current) && current==path && owner->Matches(expected);};
+    impl->read=[owner](std::uint64_t offset,std::size_t size,std::vector<std::byte>& out){return owner->Read(offset,size,out);};
+    impl->write=[owner](std::uint64_t offset,std::span<const std::byte> bytes){return owner->Write(offset,bytes);};
+    impl->flush=[owner]{return owner->Flush();};
+    impl->refresh=[owner]{return owner->Refresh();};
     auto source=std::shared_ptr<VolumePhysicalGeometrySource>(new VolumePhysicalGeometrySource(std::move(impl)));
     if(!source->Revalidate()){error="VolumeGeometryHeldHardwareChanged";return {};}
     return source;
+}
+namespace
+{
+class PhysicalEraseTarget final : public DriveEraseTarget
+{
+public:
+    // The disk closes first, then the volumes: Windows may look at the drive again only when all is done.
+    std::vector<physical_host::HeldVolume> volumes;
+    physical_host::HeldDisk disk;
+    RawSnapshotBinding binding;
+    std::wstring instance, path;
+    std::uint64_t SizeBytes() const override { return binding.media.disk_size_bytes; }
+    std::uint32_t SectorBytes() const override { return binding.media.logical_sector_bytes; }
+    std::string Identity() const override
+    {
+        std::vector<std::byte> bytes; for (const auto c : instance) digest::Number(bytes, c);
+        for (const auto* text : {&binding.hardware.vendor, &binding.hardware.product, &binding.hardware.revision, &binding.hardware.serial}) {
+            digest::Number(bytes, text->size()); for (const auto c : *text) bytes.push_back(std::byte(static_cast<unsigned char>(c))); }
+        digest::Number(bytes, binding.hardware.bus_type);
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+    bool Current() const override { std::wstring now; return DeviceInterface(instance, now) && now == path && disk.Matches(binding); }
+    bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override
+    { return Span(SizeBytes(), offset, size) && disk.Read(offset, size, out); }
+    bool Write(std::uint64_t offset, std::span<const std::byte> bytes) override
+    { return Span(SizeBytes(), offset, bytes.size()) && disk.Write(offset, bytes); }
+    bool Flush() override { return disk.Flush(); }
+    bool AnnounceNewTable() override { return disk.Refresh(); }
+};
+}
+std::unique_ptr<DriveEraseTarget> OpenDriveForErase(const DriveEraseSelection& wanted, bool take_volumes, std::string& error)
+{
+    error.clear(); const auto number = PhysicalDriveNumber(wanted.device); auto target = std::make_unique<PhysicalEraseTarget>();
+    if (!number || !Instance(wanted.device, target->instance, wanted.instance) || !DeviceInterface(target->instance, target->path)) {
+        error = "DriveEraseDriveMissing: the drive is no longer connected."; return {};
+    }
+    const auto open = [&](physical_host::HeldDisk& disk, bool write) {
+        if (!disk.Open(target->path, write)) {
+            const auto code = GetLastError();
+            error = code == ERROR_SHARING_VIOLATION ? "DriveEraseDriveInUse: a program is using this drive. Close it, or eject the drive's volumes, and try again." :
+                code == ERROR_ACCESS_DENIED ? "DriveEraseAccessDenied: erasing a drive needs administrator rights." : "DriveEraseOpenFailed: the drive could not be opened.";
+            return false;
+        }
+        if (!disk.Identify() || disk.admitted.DeviceNumber != *number || !disk.Observe(target->binding)) {
+            error = "DriveEraseDriveChanged: the drive was unplugged or changed."; return false;
+        }
+        const auto& hardware = target->binding.hardware;
+        // The drive stays open from here to the end and nothing about it is remembered. So the entry that
+        // Windows has for this very device is enough when a cheap drive or card reader has no serial number.
+        if (!ValidateDrivePolicy(hardware, target->instance, error, wanted.instance.empty())) return false;
+        if (hardware.bus_type != wanted.bus_type || hardware.vendor != wanted.vendor || hardware.product != wanted.product ||
+            hardware.serial != wanted.serial || target->binding.media.disk_size_bytes != wanted.size_bytes) {
+            error = "DriveEraseDriveChanged: this is not the drive that was selected."; return false;
+        }
+        return physical_host::Admit(disk.handle, *number, error);
+    };
+    if (take_volumes) {
+        // Refuse a wrong or protected disk before touching any of its volumes.
+        { physical_host::HeldDisk look; if (!open(look, false)) return {}; }
+        if (!physical_host::TakeVolumes(*number, target->volumes, error)) return {};
+    }
+    if (!open(target->disk, take_volumes)) return {};
+    return target;
 }
 }

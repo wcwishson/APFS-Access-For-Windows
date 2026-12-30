@@ -1,4 +1,5 @@
 #pragma once
+#include "ApfsReadOnlyMetadataAdmission.h"
 #include "ApfsSnapshotStore.h"
 #include "TestFixtureBuilder.h"
 #include <functional>
@@ -6,6 +7,31 @@
 namespace apfsaccess::testfixture {
 using namespace apfsaccess::catalog;
 using Bytes = std::vector<std::byte>;
+// Every snapshot read completely, as an operation that changes snapshots reads them.
+inline bool EnumerateFully(const RandomAccessSource& source, const ApfsSnapshotScope& scope,
+    std::vector<ApfsSnapshotInfo>& out, std::string& error) {
+    out.clear();
+    if (scope.store_offset_bytes > source.SizeBytes() || scope.store_size_bytes > source.SizeBytes() - scope.store_offset_bytes) {
+        error = "SnapshotScopeInvalid"; return false; }
+    OffsetRandomAccessSource store(&source, scope.store_offset_bytes, scope.store_size_bytes);
+    const auto cp = LoadAppleCheckpointView(store, 0, store.SizeBytes(), error, scope.checkpoint_xid);
+    if (!cp) return false;
+    const auto volume = std::find_if(cp->volumes.begin(), cp->volumes.end(),
+        [&](const auto& v) { return v.superblock.object_id == scope.volume_oid && v.superblock.uuid_hex == scope.volume_uuid_hex; });
+    if (volume == cp->volumes.end() || cp->container.superblock.uuid_hex != scope.container_uuid_hex) {
+        error = "SnapshotIdentityMismatch"; return false; }
+    AppleSnapshotCatalogRecords catalog;
+    const bool physical = volume->superblock.snap_meta_tree_type == (kObjectPhysical | kObjectTypeBtree);
+    if (!(physical ? LoadAppleReadOnlySnapshotCatalog(store, *cp, scope.volume_oid, catalog, error) :
+            LoadAppleSnapshotCatalog(store, *cp, scope.volume_oid, catalog, error))) return false;
+    for (auto& s : catalog.inventory) {
+        ApfsSnapshotIdentity id{scope, s.xid, s.name_utf8, s.volume.superblock_object.physical_block,
+            s.volume.object_map.object.physical_block, s.volume.object_map.tree.physical_block,
+            s.volume.root_tree.object_id, s.volume.root_tree.physical_block, s.volume.extentref_tree->physical_block};
+        out.push_back({id, {}, std::move(s)});
+    }
+    return true;
+}
 struct SnapshotFixture {
     std::size_t bs;
     Bytes image;
@@ -88,7 +114,7 @@ struct SnapshotFixture {
         SetMappings({{root_oid,188,0,11}});
     }
     bool Enumerate(std::vector<ApfsSnapshotInfo>& output,std::string& error) const {
-        VectorRandomAccessSource source(image);return ApfsSnapshotStore::Enumerate(source,scope,output,error);
+        VectorRandomAccessSource source(image);return EnumerateFully(source,scope,output,error);
     }
 };
 }

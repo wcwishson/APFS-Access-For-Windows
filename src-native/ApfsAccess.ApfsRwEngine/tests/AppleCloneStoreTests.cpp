@@ -7,7 +7,7 @@ void SaveImage(const std::filesystem::path& path,const std::vector<std::byte>& i
 std::vector<std::byte> DiskBytes(const std::filesystem::path& path){std::ifstream f(path,std::ios::binary);std::vector<char> c((std::istreambuf_iterator<char>(f)),{});std::vector<std::byte> b(c.size());std::transform(c.begin(),c.end(),b.begin(),[](char c){return std::byte(static_cast<unsigned char>(c));});return b;}
 void StoreCase(bool faults){
     auto path=std::filesystem::current_path()/(faults?"store-clone-fault.apfs":"store-clone.apfs");Fixture fixture(CloneSpec(3));SaveImage(path,fixture.image);auto old=Payload(fixture,17);auto expected=old;
-    MetadataStore::VolumeContext context;context.device_path=path.wstring();context.volume_object_id=101;context.allow_legacy_scaffold_for_fixtures=false;
+    MetadataStore::VolumeContext context;context.device_path=path.wstring();context.volume_object_id=101;
     MetadataStore store(context);const bool ready=store.PrepareNativeWritePath();if(!ready)std::wcerr<<L"gate "<<store.LastCanonicalGateFailure()<<L" replay "<<store.RecoveryReason()<<L"\n";Check(ready,"clone store prepares");
     const auto initial_xid=store.CheckpointXid().value();
     auto check_read=[&](MetadataStore& reader,std::wstring name,const std::vector<std::byte>& bytes){std::vector<std::byte> actual;Check(reader.ReadCommittedFileRange(name,0,bytes.size(),actual)&&actual==bytes,"fresh store clone payload");};

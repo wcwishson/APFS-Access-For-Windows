@@ -1,0 +1,33 @@
+[package]
+name = "apfs-launcher"
+description = "APFS Access launcher: unpacks the program it contains, starts it, and replaces itself on an update"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "apfs-launcher"
+path = "src/main.rs"
+
+# Plays the old and the new launcher; needs its own `main`.
+[[test]]
+name = "update"
+harness = false
+
+[dependencies]
+apfs-model = { path = "../apfs-model" }
+apfs-win = { path = "../apfs-win" }
+serde_json.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_Compression",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_Compression"] }

@@ -40,7 +40,7 @@ bool TestNativeXattrRetention204(bool manifest, bool replace, bool case_only = f
         const auto allocation = blocks * 4096;
         if (!add(EncodeAppleDataStreamIdRecord({id, 1}, encoded, error)) ||
             !add(EncodeAppleFileExtentRecord({id, 0, allocation, physical, 0, 4096}, encoded, error)) ||
-            !EncodeApplePhysicalExtentRecord({physical, blocks, kApplePhysicalExtentKindNew, id, 1}, encoded, error))
+            !EncodeApplePhysicalExtentRecord({physical, blocks, kApplePhysicalExtentKindNew, id == 777 ? 17 : id, 1}, encoded, error))
             return false;
         volume.extentref_records.push_back(encoded);
         volume.additional_file_system_allocated_blocks += blocks;
@@ -229,6 +229,8 @@ bool TestNativeXattrRetention204(bool manifest, bool replace, bool case_only = f
     CB_Close(&fs, small_handle); small_handle = nullptr;
     if (base) { CB_Close(&fs, base); base = nullptr; }
     if (source) { CB_Close(&fs, source); source = nullptr; }
+    // The app leaves a delete in its journal for the next grouped save.
+    if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "retention 204: the grouped save succeeds")) return false;
     const auto final_marks = c.tx_manager->Watermarks();
     std::cerr << "[INFO] retention completion: accepted=" << final_marks.accepted_sequence
         << " durable=" << final_marks.apfs_durable_sequence << " cleanup=" << final_marks.cleanup_sequence

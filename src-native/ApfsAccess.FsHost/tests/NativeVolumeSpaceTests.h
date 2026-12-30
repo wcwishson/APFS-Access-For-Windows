@@ -14,8 +14,6 @@ bool TestManifestVolumeInfoUsesNonblockingSharedCapacity()
         const auto oid = context == alpha.get() ? 101 : 102;
         context->args = ManifestSessionArgs(fixture.path, oid, Utf8ToWide(coordinator->ContainerUuidHex()),
             oid == 101 ? L"A:\\Alpha" : L"A:\\Beta", true);
-        context->args.write_require_canonical_commit = true;
-        context->args.allow_legacy_scaffold_for_fixtures = false;
         if (!Require(MountManifestSession(*coordinator, context->args, *context, mount_error),
                 "shared capacity binds a manifest volume")) return false;
         // Deliberately stale values must never override the shared observation.
@@ -35,6 +33,11 @@ bool TestManifestVolumeInfoUsesNonblockingSharedCapacity()
     apfsaccess::rw::MetadataStore::MutationRequest create;
     create.operation = apfsaccess::rw::MetadataStore::MutationOperation::CreateFile;
     create.path = L"\\sibling-space.bin";
+    auto write = create;
+    write.operation = apfsaccess::rw::MetadataStore::MutationOperation::Write;
+    write.length = 65536;
+    beta->metadata_store->SetFilePayloadProvider([](const std::wstring&, std::uint64_t size)
+        -> std::optional<std::vector<std::byte>> { return std::vector<std::byte>(size, std::byte{0x4a}); });
     beta->metadata_store->SetCommitStageHook([&](std::string_view stage) {
         if (stage == "before-apple-publish")
         {
@@ -44,7 +47,7 @@ bool TestManifestVolumeInfoUsesNonblockingSharedCapacity()
         return true;
     });
     auto writer = std::async(std::launch::async, [&] {
-        return coordinator->Commit(102, {create});
+        return coordinator->Commit(102, {create, write});
     });
     const auto hook_reached = entered_signal.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     bool responsive = false;

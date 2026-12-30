@@ -1,4 +1,6 @@
 #include "ApfsTransactionWriter.h"
+#include "ApfsExtendedRecordCodec.h"
+#include "AppleBtreeNode.h"
 
 #include <algorithm>
 #include <iterator>
@@ -230,7 +232,9 @@ int CompareFsKeys(const std::vector<std::byte>& left,
     return CompareBytes(left, 8, left.size() - 8, right, 8, right.size() - 8);
 }
 
-int CompareKeys(const std::vector<std::byte>& left,
+} // namespace
+
+int btree_node::CompareKeys(const std::vector<std::byte>& left,
     const std::vector<std::byte>& right, AppleBtreeKeyOrder order)
 {
     if (order == AppleBtreeKeyOrder::ObjectMap ||
@@ -263,6 +267,14 @@ int CompareKeys(const std::vector<std::byte>& left,
     }
     return CompareBytes(left, 0, left.size(), right, 0, right.size());
 }
+
+namespace
+{
+
+using btree_node::CompareKeys;
+using btree_node::PendingTreeNode;
+
+thread_local bool legacy_record_layout = false;
 
 bool EncodeExtendedFields(const std::vector<AppleExtendedField>& fields,
     std::vector<std::byte>& out_blob, std::string& out_error)
@@ -297,8 +309,9 @@ bool EncodeExtendedFields(const std::vector<AppleExtendedField>& fields,
         }
         value_bytes += padded;
     }
-    const auto descriptor_bytes = ordered.size() * 4;
-    const auto used_data = descriptor_bytes + value_bytes;
+    // xf_used_data as Apple writes it (and apfsck checks): the padded values only, without the
+    // descriptor table. Every reader here also accepts the older descriptors-plus-values count.
+    const auto used_data = legacy_record_layout ? ordered.size() * 4 + value_bytes : value_bytes;
     if (used_data > std::numeric_limits<std::uint16_t>::max())
     {
         return Fail(out_error, "AppleExtendedFieldSizeInvalid");
@@ -329,13 +342,29 @@ std::size_t StoredLength(std::size_t length, bool aligned)
     return aligned ? AlignUp(length, 8) : length;
 }
 
+// Table of contents as Apple (and newfs_apfs/mkapfs) lay it out: nodes with
+// fixed-size keys and values preallocate one kvoff for every record a node of
+// this block size could hold; variable-size nodes keep one kvloc per record
+// but an empty node still reserves BTREE_TOC_ENTRY_MAX_UNUSED (16) entries.
+std::size_t NodeTableBytes(std::size_t records, bool leaf, const AppleBtreeOptions& options)
+{
+    if (NodeUsesFixedKv(options, leaf))
+    {
+        const std::size_t value_size = leaf ? options.fixed_value_size : sizeof(std::uint64_t);
+        const auto capacity = options.block_size > kBtreeNodeHeaderBytes
+            ? (options.block_size - kBtreeNodeHeaderBytes) / (options.fixed_key_size + value_size + 4u)
+            : 0;
+        return (std::max)(records, capacity) * 4u;
+    }
+    const auto raw_table_bytes = (records == 0 ? 16u : records) * 8u;
+    return (options.tree_flags & kAppleBtreeKvNonAligned) == 0 ? AlignUp(raw_table_bytes, 8) : raw_table_bytes;
+}
+
 bool NodeFits(const std::vector<catalog::BtreeRecord>& records,
     bool root, bool leaf, const AppleBtreeOptions& options)
 {
-    const bool fixed = NodeUsesFixedKv(options, leaf);
     const bool aligned = (options.tree_flags & kAppleBtreeKvNonAligned) == 0;
-    const auto raw_table_bytes = records.size() * (fixed ? 4u : 8u);
-    const auto table_bytes = aligned ? AlignUp(raw_table_bytes, 8) : raw_table_bytes;
+    const auto table_bytes = NodeTableBytes(records.size(), leaf, options);
     std::size_t used = kBtreeNodeHeaderBytes + table_bytes + (root ? kBtreeInfoBytes : 0);
     for (const auto& record : records)
     {
@@ -371,15 +400,61 @@ bool NodeFits(const std::vector<catalog::BtreeRecord>& records,
     return used <= options.block_size;
 }
 
-struct PendingTreeNode
+// Incremental equivalent of NodeFits(node.records + {record}) for a non-root
+// node that already fits. NodeFits is monotone (every term only grows), so
+// "the extended node fits" is exactly "the new record is valid on its own and
+// the total stays within the block". This replaces copying the whole node per
+// candidate record, which made tree serialization quadratic per node.
+// BuildNode still validates every finished node with the full NodeFits.
+bool RecordValidForNode(const catalog::BtreeRecord& record, bool leaf, const AppleBtreeOptions& options)
 {
-    std::uint64_t object_id = 0;
-    std::uint64_t physical_block = 0;
-    std::uint16_t level = 0;
-    std::vector<catalog::BtreeRecord> records;
-};
+    const auto expected_value_size = leaf ? options.fixed_value_size : sizeof(std::uint64_t);
+    const bool ghost = leaf && record.value.empty();
+    if (ghost && (options.tree_flags & kAppleBtreeAllowGhosts) == 0)
+    {
+        return false;
+    }
+    if ((options.fixed_key_size != 0 && record.key.size() != options.fixed_key_size) ||
+        (!ghost && expected_value_size != 0 && record.value.size() != expected_value_size))
+    {
+        return false;
+    }
+    return record.key.size() <= std::numeric_limits<std::uint16_t>::max() &&
+        record.value.size() <= std::numeric_limits<std::uint16_t>::max();
+}
 
-bool BuildNode(const PendingTreeNode& node, bool root,
+std::size_t RecordStoredBytes(const catalog::BtreeRecord& record, const AppleBtreeOptions& options)
+{
+    return btree_node::StoredBytes(record.key.size(), record.value.size(), options);
+}
+
+bool NodeFitsWithRecord(std::size_t existing_records, std::size_t existing_stored_bytes,
+    const catalog::BtreeRecord& record, bool leaf, const AppleBtreeOptions& options)
+{
+    if (!RecordValidForNode(record, leaf, options))
+    {
+        return false;
+    }
+    const auto table_bytes = NodeTableBytes(existing_records + 1, leaf, options);
+    const auto used = kBtreeNodeHeaderBytes + table_bytes + existing_stored_bytes +
+        RecordStoredBytes(record, options);
+    return used <= options.block_size;
+}
+
+} // namespace
+
+std::size_t btree_node::StoredBytes(std::size_t key_bytes, std::size_t value_bytes, const AppleBtreeOptions& options)
+{
+    const bool aligned = (options.tree_flags & kAppleBtreeKvNonAligned) == 0;
+    return StoredLength(key_bytes, aligned) + StoredLength(value_bytes, aligned);
+}
+
+std::size_t btree_node::OverheadBytes(std::size_t records, bool root, bool leaf, const AppleBtreeOptions& options)
+{
+    return kBtreeNodeHeaderBytes + NodeTableBytes(records, leaf, options) + (root ? kBtreeInfoBytes : 0);
+}
+
+bool btree_node::BuildNode(const PendingTreeNode& node, bool root,
     const AppleBtreeOptions& options, std::uint32_t longest_key,
     std::uint32_t longest_value, std::uint64_t leaf_key_count,
     std::uint64_t node_count, AppleSerializedObject& out_object,
@@ -393,8 +468,7 @@ bool BuildNode(const PendingTreeNode& node, bool root,
     const bool fixed = NodeUsesFixedKv(options, leaf);
     const bool aligned = (options.tree_flags & kAppleBtreeKvNonAligned) == 0;
     const auto entry_size = fixed ? 4u : 8u;
-    const auto raw_table_bytes = node.records.size() * entry_size;
-    const auto table_bytes = aligned ? AlignUp(raw_table_bytes, 8) : raw_table_bytes;
+    const auto table_bytes = NodeTableBytes(node.records.size(), leaf, options);
     if (table_bytes > std::numeric_limits<std::uint16_t>::max())
     {
         return Fail(out_error, "AppleBtreeTableOverflow");
@@ -506,6 +580,11 @@ bool BuildNode(const PendingTreeNode& node, bool root,
     out_object.bytes = std::move(bytes);
     return true;
 }
+
+namespace
+{
+
+using btree_node::BuildNode;
 
 bool NextChildIdentity(const AppleBtreeOptions& options, std::size_t child_index,
     std::uint64_t& out_oid, std::uint64_t& out_block, std::string& out_error)
@@ -675,7 +754,7 @@ bool SerializeAppleBtree(const std::vector<catalog::BtreeRecord>& records,
     {
         return Fail(out_error, "AppleBtreeRootIdentityInvalid");
     }
-    if (options.max_nodes == 0 || options.max_nodes > 4096)
+    if (options.max_nodes == 0 || options.max_nodes > kAppleBtreeMostNodes)
     {
         return Fail(out_error, "AppleBtreeNodeLimitInvalid");
     }
@@ -746,15 +825,18 @@ bool SerializeAppleBtree(const std::vector<catalog::BtreeRecord>& records,
             {
                 PendingTreeNode node;
                 node.level = level;
+                std::size_t node_stored_bytes = 0;
                 while (cursor < level_records.size())
                 {
-                    auto candidate = node.records;
-                    candidate.push_back(level_records[cursor]);
-                    if (!NodeFits(candidate, false, level == 0, options))
+                    auto& next = level_records[cursor];
+                    if (!NodeFitsWithRecord(node.records.size(), node_stored_bytes, next, level == 0, options))
                     {
                         break;
                     }
-                    node.records.push_back(level_records[cursor]);
+                    node_stored_bytes += RecordStoredBytes(next, options);
+                    // level_records is a private working copy; each record is
+                    // consumed exactly once.
+                    node.records.push_back(std::move(next));
                     ++cursor;
                 }
                 if (node.records.empty())
@@ -1139,6 +1221,13 @@ bool DecodeAppleDataStreamIdRecord(const catalog::BtreeRecord& record,
     return true;
 }
 
+// Versions before 2.0 wrote an owner into changes too.
+static bool ValidPhysicalExtentOwner(const ApplePhysicalExtentRecord& value)
+{
+    return (value.owning_object_id != 0 && value.owning_object_id <= kFsObjectIdMask) ||
+        (value.kind == kApplePhysicalExtentKindUpdate && value.owning_object_id == kAppleNoPhysicalExtentOwner);
+}
+
 bool EncodeApplePhysicalExtentRecord(const ApplePhysicalExtentRecord& value,
     catalog::BtreeRecord& out_record, std::string& out_error)
 {
@@ -1149,8 +1238,7 @@ bool EncodeApplePhysicalExtentRecord(const ApplePhysicalExtentRecord& value,
         value.physical_block > kFsObjectIdMask - (value.block_count - 1) ||
         (value.kind != kApplePhysicalExtentKindNew &&
          value.kind != kApplePhysicalExtentKindUpdate) ||
-        value.owning_object_id == 0 ||
-        value.owning_object_id > kFsObjectIdMask ||
+        !ValidPhysicalExtentOwner(value) ||
         (value.kind == kApplePhysicalExtentKindNew && value.reference_count <= 0))
     {
         return Fail(out_error, "ApplePhysicalExtentRecordInvalid");
@@ -1161,7 +1249,9 @@ bool EncodeApplePhysicalExtentRecord(const ApplePhysicalExtentRecord& value,
     AppendU64(out_record.value,
         (static_cast<std::uint64_t>(value.kind) << 60) |
             value.block_count);
-    AppendU64(out_record.value, value.owning_object_id);
+    // A change of a shared extent names no owner; who that is follows from the files.
+    AppendU64(out_record.value, value.kind == kApplePhysicalExtentKindUpdate
+        ? kAppleNoPhysicalExtentOwner : value.owning_object_id);
     AppendU32(out_record.value,
         static_cast<std::uint32_t>(value.reference_count));
     return true;
@@ -1193,8 +1283,7 @@ bool DecodeApplePhysicalExtentRecord(const catalog::BtreeRecord& record,
             (decoded.block_count - 1) ||
         (decoded.kind != kApplePhysicalExtentKindNew &&
          decoded.kind != kApplePhysicalExtentKindUpdate) ||
-        decoded.owning_object_id == 0 ||
-        decoded.owning_object_id > kFsObjectIdMask ||
+        !ValidPhysicalExtentOwner(decoded) ||
         (decoded.kind == kApplePhysicalExtentKindNew && decoded.reference_count <= 0))
     {
         return Fail(out_error, "ApplePhysicalExtentRecordInvalid");
@@ -1282,7 +1371,8 @@ bool EncodeAppleXattrRecord(const AppleXattrRecord& value,
     }
     out_record.key.push_back(std::byte{0});
     AppendU16(out_record.value, value.flags);
-    AppendU16(out_record.value, storage_flags == kAppleXattrDataEmbedded ?
+    // Before 2.0 the length of a stream's description was left at 0.
+    AppendU16(out_record.value, storage_flags == kAppleXattrDataEmbedded || !LegacyRecordLayoutScope::Active() ?
         static_cast<std::uint16_t>(value.data.size()) : 0);
     out_record.value.insert(out_record.value.end(), value.data.begin(), value.data.end());
     return true;
@@ -1384,6 +1474,36 @@ bool PatchAppleVolumeSuperblock(const std::vector<std::byte>& original,
         return Fail(out_error, "AppleVolumeAccountingSelfCheckFailed");
     }
     return true;
+}
+
+LegacyRecordLayoutScope::LegacyRecordLayoutScope() noexcept : previous_(legacy_record_layout)
+{
+    legacy_record_layout = true;
+}
+
+LegacyRecordLayoutScope::~LegacyRecordLayoutScope()
+{
+    legacy_record_layout = previous_;
+}
+
+bool LegacyRecordLayoutScope::Active() noexcept
+{
+    return legacy_record_layout;
+}
+
+void ApplyAppleInodeAttributeFlags(AppleInodeRecord& inode, bool has_resource_fork, bool has_security) noexcept
+{
+    if (legacy_record_layout) return;
+    inode.internal_flags &= ~kAppleInodeAttributeFlags;
+    inode.internal_flags |= has_resource_fork ? kAppleInodeHasResourceFork : kAppleInodeNoResourceFork;
+    if (has_security) inode.internal_flags |= kAppleInodeHasSecurityEa;
+}
+
+void ApplyAppleXfieldFlags(AppleExtendedField& field) noexcept
+{
+    if (legacy_record_layout) return;
+    if (field.type == 4) field.flags = kAppleXfieldDoNotCopy;       // primary name
+    else if (field.type == 8) field.flags = kAppleXfieldSystemField; // data stream
 }
 
 } // namespace apfsaccess::rw

@@ -1,0 +1,41 @@
+[package]
+name = "apfs-ui"
+description = "APFS Access: service, tray icon and dashboard (WebView2) in one program"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "apfs-tray"
+path = "src/main.rs"
+
+[features]
+# Lets a test press the buttons of the window (shell.rs). Never on in the released app.
+test-window = []
+
+[dependencies]
+apfs-backend = { path = "../apfs-backend" }
+apfs-ipc = { path = "../apfs-ipc" }
+apfs-json = { path = "../apfs-json" }
+apfs-launcher = { path = "../apfs-launcher" }
+apfs-model = { path = "../apfs-model" }
+apfs-service = { path = "../apfs-service" }
+apfs-win = { path = "../apfs-win" }
+serde_json.workspace = true
+wry = "0.58.2"
+tao = "0.38.0"
+tray-icon = "0.28.0"
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"

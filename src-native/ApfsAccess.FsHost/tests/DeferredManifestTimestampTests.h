@@ -5,12 +5,6 @@ bool TestDeferredManifestTimestamps(const std::string& boundary)
     using Store = apfsaccess::rw::MetadataStore;
     using Tx = apfsaccess::rw::TransactionManager;
     using Wal = apfsaccess::rw::WriteAheadLog;
-    std::array<wchar_t, 32> previous{};
-    const auto previous_size = GetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS",
-        previous.data(), static_cast<DWORD>(previous.size()));
-    SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS", L"1");
-    ScopeExit restore{[&] { SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS",
-        previous_size ? previous.data() : nullptr); }};
     DirectorySymlinkFixture fixture(true);
     if (!fixture.Initialize(true, boundary == "replay")) return false;
     auto& c = *fixture.context;
@@ -18,6 +12,8 @@ bool TestDeferredManifestTimestamps(const std::string& boundary)
     auto fs = BuildFileSystem(&c);
     PVOID handle = nullptr, reader = nullptr;
     FSP_FSCTL_FILE_INFO info{};
+    // Every change waits for the journal, as it does once an older one is due.
+    c.journal_write_behind_limit = {};
     const auto path = L"\\timestamps.bin";
     if (!Require(CB_Create(&fs, const_cast<PWSTR>(path), FILE_NON_DIRECTORY_FILE,
             FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES, FILE_ATTRIBUTE_ARCHIVE,
@@ -156,6 +152,7 @@ bool TestDeferredManifestTimestamps(const std::string& boundary)
     {
         CB_Close(&fs, handle);
         handle = nullptr;
+        (void)CB_Flush(&fs, nullptr, nullptr);
     }
     else if (boundary == "shutdown")
     {
@@ -172,12 +169,12 @@ bool TestDeferredManifestTimestamps(const std::string& boundary)
                 "timestamps: replay bootstrap discards volatile staging")) return false;
         c.tx_manager.reset();
         c.tx_manager = std::make_unique<Tx>(L"Conservative");
-        if (!Require(c.tx_manager->OpenStartupJournal((c.session_root / "accepted.wal").wstring(),
+        if (!Require(OpenTestJournal(*c.tx_manager, (c.session_root / "accepted.wal").wstring(),
                 L"directory-symlink-volume", error), "timestamps: reopen accepted fixture WAL")) return false;
         c.payload_spool.reset();
         c.payload_spool = std::make_unique<apfsaccess::rw::PayloadSpool>(apfsaccess::rw::PayloadSpool::Options{
             c.session_root / "payload-spool", c.payload_spool_volume_identity, 1024 * 1024});
-        if (!ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(c))
+        if (!RecoverForTest(c))
         {
             std::wcerr << L"[timestamps replay] reason=" << c.runtime_recovery_reason
                 << L" action=" << c.runtime_last_recovery_action << '\n';
@@ -202,7 +199,7 @@ bool TestDeferredManifestTimestamps(const std::string& boundary)
     if (boundary == "replay")
     {
         const auto image = ReadFileBytes(fixture.image.path);
-        return Require(ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(c) && publications == 1 &&
+        return Require(RecoverForTest(c) && publications == 1 &&
                 image == ReadFileBytes(fixture.image.path),
                 "timestamps: repeated startup replay is idempotent");
     }
@@ -213,8 +210,6 @@ bool TestDeferredManifestTimestampFallback(const std::string& kind)
 {
     using Store = apfsaccess::rw::MetadataStore;
     using Operation = Store::MutationOperation;
-    SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS", L"1");
-    ScopeExit restore{[] { SetEnvironmentVariableW(L"APFSACCESS_DEFER_CLOSE_COMMITS", nullptr); }};
     DirectorySymlinkFixture fixture(true);
     if (!fixture.Initialize(true)) return false;
     auto& c = *fixture.context;
@@ -265,15 +260,14 @@ bool TestDeferredManifestTimestampFallback(const std::string& kind)
                 "timestamp fallback: pending create/resize/security/xattr cannot continue")) return false;
     }
     const auto before = c.metadata_store->CheckpointXid();
-    const auto count = fixture.coordinator->DiagnosticsSnapshot(101).commit_deferred_acceptances;
     const auto requested = ToFileTimeValue(UtcNow()) + 10000000;
     if (!Require(CB_SetBasicInfo(&fs, handle, attributes ? FILE_ATTRIBUTE_HIDDEN : INVALID_FILE_ATTRIBUTES,
             0, 0, requested, 0, &info) == STATUS_SUCCESS,
-            "timestamp fallback: original synchronous callback succeeds")) return false;
+            "timestamp fallback: the callback succeeds") ||
+        !Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "timestamp fallback: saved")) return false;
     const auto inode = c.metadata_store->LookupCommittedInodeByPath(path);
     const auto marks = c.tx_manager->Watermarks();
     return Require(c.metadata_store->CheckpointXid() > before && inode && inode->modification_time_utc == requested &&
-            fixture.coordinator->DiagnosticsSnapshot(101).commit_deferred_acceptances == count &&
             marks.accepted_sequence == marks.cleanup_sequence && c.metadata_store->PendingMutationCount() == 0,
-            "timestamp fallback: publishes completely instead of widening eligibility");
+            "timestamp fallback: the whole batch is saved with the new time");
 }

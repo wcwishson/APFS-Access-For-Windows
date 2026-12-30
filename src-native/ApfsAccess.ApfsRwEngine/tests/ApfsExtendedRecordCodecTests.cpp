@@ -134,11 +134,13 @@ bool TestInodePayloadOnlyExtendedFieldLength()
         ok &= Require(ApfsExtendedRecordCodec::DecodeDataStream(decoded.extended_fields[0], stream, error) &&
             stream.size == 123 && stream.allocated_size == 4096,
             "payload-only dstream preserves logical and allocated length");
-    auto inclusive = input; inclusive.value[0x5e] = std::byte{44};
     BtreeRecord encoded;
     ok &= Require(EncodeAppleInodeRecord(decoded, encoded, error) &&
-        encoded.key == inclusive.key && encoded.value == inclusive.value,
-        "mutation encoder keeps its descriptor-inclusive bytes for replay compatibility");
+        encoded.key == input.key && encoded.value == input.value,
+        "mutation encoder writes Apple's values-only xf_used_data, byte for byte");
+    auto inclusive = input; inclusive.value[0x5e] = std::byte{44};
+    ok &= Require(ApfsExtendedRecordCodec::DecodeInode(inclusive, decoded, error) && decoded.extended_fields.size() == 1,
+        "records from older builds (descriptor-inclusive count) still decode: " + error);
     for (const auto used : {0u, 39u, 41u, 43u, 45u, 65535u}) {
         auto malformed = input;
         malformed.value[0x5e] = std::byte(used & 255);
@@ -357,164 +359,6 @@ bool TestSecurityRecordCodec()
     return ok;
 }
 
-bool TestSecurityPrincipalVectors()
-{
-    using Codec = ApfsExtendedRecordCodec;
-    // External compatibility GUID vectors, not produced by the encoder under test.
-    const unsigned char user[] = {0xff, 0xff, 0xee, 0xee, 0xdd, 0xdd, 0xcc, 0xcc,
-        0xbb, 0xbb, 0xaa, 0xaa, 0x12, 0x34, 0x56, 0x78};
-    const unsigned char group[] = {0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef, 0xab, 0xcd,
-        0xef, 0xab, 0xcd, 0xef, 0, 0, 0, 20};
-    std::array<std::byte, 16> guid{};
-    std::string error;
-    bool ok = true;
-    for (bool is_user : {false, true})
-    {
-        for (unsigned i = 0; i < 16; ++i) guid[i] = static_cast<std::byte>((is_user ? user : group)[i]);
-        AppleSecurityPrincipal principal;
-        std::array<std::byte, 16> encoded{};
-        ok &= Require(Codec::DecodeSecurityPrincipal(guid, principal, error) &&
-            principal.kind == (is_user ? ApplePrincipalKind::Uid : ApplePrincipalKind::Gid) &&
-            principal.id == (is_user ? 0x12345678u : 20u) &&
-            Codec::EncodeSecurityPrincipal(principal, encoded, error) && encoded == guid,
-            "external numeric GUID vector has exact identity and big-endian suffix");
-    }
-    for (unsigned i = 0; i < 16; ++i) guid[i] = static_cast<std::byte>(group[i]);
-    const ApplePrincipalKind kinds[] = {ApplePrincipalKind::Owner, ApplePrincipalKind::Group,
-        ApplePrincipalKind::Everybody, ApplePrincipalKind::Nobody};
-    const std::uint32_t codes[] = {0x0a, 0x10, 0x0c, 0xfffffffe};
-    for (unsigned n = 0; n < 4; ++n)
-    {
-        for (unsigned i = 0; i < 4; ++i) guid[12 + i] = static_cast<std::byte>((codes[n] >> (24 - 8 * i)) & 0xff);
-        AppleSecurityPrincipal principal;
-        auto encoded = guid;
-        ok &= Require(Codec::DecodeSecurityPrincipal(guid, principal, error) &&
-            principal.kind == kinds[n] && principal.id == 0 &&
-            Codec::EncodeSecurityPrincipal(principal, encoded, error) && encoded == guid,
-            "reserved group suffix decodes as symbolic principal and round-trips");
-        ok &= Require(!Codec::EncodeSecurityPrincipal({ApplePrincipalKind::Gid, codes[n]}, encoded, error) &&
-            encoded == guid && !error.empty(), "numeric GID cannot alias symbolic principal");
-    }
-    const auto unchanged_guid = guid;
-    for (auto kind : {ApplePrincipalKind::Uid, ApplePrincipalKind::Gid})
-    {
-        for (auto id : {0u, 501u, 0xffffff9au})
-        {
-            AppleSecurityPrincipal decoded;
-            ok &= Require(Codec::EncodeSecurityPrincipal({kind, id}, guid, error) &&
-                Codec::DecodeSecurityPrincipal(guid, decoded, error) && decoded.kind == kind && decoded.id == id,
-                "root, ordinary and high numeric identities round-trip");
-        }
-        for (auto id : {UINT32_MAX, UINT32_MAX - 100})
-        {
-            auto encoded = unchanged_guid;
-            ok &= Require(!Codec::EncodeSecurityPrincipal({kind, id}, encoded, error) && encoded == unchanged_guid,
-                "numeric sentinel encoding is atomic");
-            for (unsigned i = 0; i < 12; ++i)
-                encoded[i] = static_cast<std::byte>((kind == ApplePrincipalKind::Uid ? user : group)[i]);
-            for (unsigned i = 0; i < 4; ++i) encoded[12 + i] = static_cast<std::byte>((id >> (24 - 8 * i)) & 0xff);
-            AppleSecurityPrincipal decoded{ApplePrincipalKind::Uid, 42};
-            ok &= Require(!Codec::DecodeSecurityPrincipal(encoded, decoded, error) &&
-                decoded.kind == ApplePrincipalKind::Uid && decoded.id == 42, "numeric sentinel decoding is atomic");
-        }
-    }
-    for (auto principal : {AppleSecurityPrincipal{static_cast<ApplePrincipalKind>(99), 0},
-             AppleSecurityPrincipal{ApplePrincipalKind::Owner, 10}})
-    {
-        guid = unchanged_guid;
-        ok &= Require(!Codec::EncodeSecurityPrincipal(principal, guid, error) && guid == unchanged_guid,
-            "unknown kind and noncanonical symbolic identity rejected");
-    }
-    for (unsigned i = 0; i < 12; ++i)
-    {
-        auto unknown = unchanged_guid;
-        unknown[i] ^= std::byte{1};
-        AppleSecurityPrincipal decoded{ApplePrincipalKind::Uid, 42};
-        ok &= Require(!Codec::DecodeSecurityPrincipal(unknown, decoded, error) &&
-            decoded.kind == ApplePrincipalKind::Uid && decoded.id == 42, "all prefix bytes checked without output mutation");
-    }
-    return ok;
-}
-
-bool TestSecurityAceProjection()
-{
-    using Codec = ApfsExtendedRecordCodec;
-    std::string error;
-    AppleSecurityAce ace;
-    bool ok = Require(Codec::EncodeSecurityPrincipal({ApplePrincipalKind::Gid, 20}, ace.applicable, error), "seed GID 20 ACE");
-    // kauth.h right order: read, write, execute, delete, append, delete child,
-    // attributes, extended attributes, security, ownership, synchronize.
-    const std::uint32_t apple_rights[] = {2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 0x100000};
-    const std::uint32_t windows_rights[] = {1, 2, 0x20, 0x10000, 4, 0x40, 0x80, 0x100, 8, 16, 0x20000, 0x40000, 0x80000, 0x100000};
-    const std::uint32_t apple_flags[] = {0x10, 0x20, 0x40, 0x80, 0x100};
-    const std::uint8_t windows_flags[] = {0x10, 1, 2, 4, 8};
-    for (std::uint32_t kind : {1u, 2u})
-    {
-        for (unsigned flags = 0; flags < 32; ++flags)
-        {
-            ace.flags = kind;
-            std::uint8_t expected_flags = 0;
-            for (unsigned bit = 0; bit < 5; ++bit)
-                if ((flags & (1u << bit)) != 0) { ace.flags |= apple_flags[bit]; expected_flags |= windows_flags[bit]; }
-            for (unsigned right = 0; right < 16; ++right)
-            {
-                ace.rights = right < 14 ? apple_rights[right] : (right == 14 ? 0u : 0x103ffeu);
-                const auto expected_mask = right < 14 ? windows_rights[right] : (right == 14 ? 0u : 0x1f01ffu);
-                ProjectedSecurityAce projected;
-                AppleSecurityAce restored;
-                error = "stale";
-                ok &= Require(Codec::ProjectSecurityAce(ace, projected, error) && error.empty() &&
-                    projected.kind == (kind == 1 ? ProjectedAceKind::Allow : ProjectedAceKind::Deny) &&
-                    projected.principal.kind == ApplePrincipalKind::Gid && projected.principal.id == 20 &&
-                    projected.ace_flags == expected_flags && projected.access_mask == expected_mask &&
-                    Codec::UnprojectSecurityAce(projected, restored, error) && restored.applicable == ace.applicable &&
-                    restored.flags == ace.flags && restored.rights == ace.rights,
-                    "exact right mapping and every inheritance combination round-trip for allow/deny");
-            }
-        }
-    }
-    ace.flags = 1;
-    ace.rights = 2;
-    const auto original = ace;
-    const auto rejects_native = [&](const AppleSecurityAce& bad) {
-        ProjectedSecurityAce output{{ApplePrincipalKind::Uid, 42}, ProjectedAceKind::Deny, 0x12345678, 0xa5};
-        return !Codec::ProjectSecurityAce(bad, output, error) && !error.empty() &&
-            output.principal.kind == ApplePrincipalKind::Uid && output.principal.id == 42 &&
-            output.kind == ProjectedAceKind::Deny && output.access_mask == 0x12345678 && output.ace_flags == 0xa5;
-    };
-    for (unsigned kind = 0; kind < 16; ++kind)
-        if (kind != 1 && kind != 2) { auto bad = original; bad.flags = kind; ok &= Require(rejects_native(bad), "unsupported native ACE kinds atomic"); }
-    for (unsigned bit = 0; bit < 32; ++bit)
-    {
-        auto bad = original;
-        if (bit >= 9) { bad.flags |= 1u << bit; ok &= Require(rejects_native(bad), "unknown native flags atomic"); }
-        bad = original;
-        if (((1u << bit) & 0x103ffeu) == 0)
-        { bad.rights |= 1u << bit; ok &= Require(rejects_native(bad), "unknown native rights including generic bits atomic"); }
-    }
-    auto bad_identity = original;
-    bad_identity.applicable = {};
-    ok &= Require(rejects_native(bad_identity), "unresolved native principal atomic");
-    const auto rejects_projected = [&](const ProjectedSecurityAce& bad) {
-        auto output = original;
-        return !Codec::UnprojectSecurityAce(bad, output, error) && !error.empty() &&
-            output.applicable == original.applicable && output.flags == original.flags && output.rights == original.rights;
-    };
-    ProjectedSecurityAce projected{{ApplePrincipalKind::Gid, 20}, ProjectedAceKind::Allow, 1, 0};
-    for (unsigned bit = 0; bit < 32; ++bit)
-        if (((1u << bit) & 0x1f01ffu) == 0)
-        { auto bad = projected; bad.access_mask |= 1u << bit; ok &= Require(rejects_projected(bad), "unknown Windows rights including generic bits atomic"); }
-    for (unsigned bit = 5; bit < 8; ++bit)
-    { auto bad = projected; bad.ace_flags = static_cast<std::uint8_t>(1u << bit); ok &= Require(rejects_projected(bad), "unknown Windows flags atomic"); }
-    auto bad = projected;
-    bad.kind = static_cast<ProjectedAceKind>(99);
-    ok &= Require(rejects_projected(bad), "unknown projected kind atomic");
-    bad = projected;
-    bad.principal = {ApplePrincipalKind::Gid, 10};
-    ok &= Require(rejects_projected(bad), "ambiguous projected principal leaves original ACE intact");
-    return ok;
-}
-
 bool TestRawXattrNames()
 {
     bool ok = true;
@@ -577,8 +421,6 @@ int main()
     ok &= TestMalformedRecordsFailClosed();
     ok &= TestRawXattrNames();
     ok &= TestSecurityRecordCodec();
-    ok &= TestSecurityPrincipalVectors();
-    ok &= TestSecurityAceProjection();
     if (ok && g_failures == 0)
     {
         std::cout << "APFS EXTENDED RECORD CODEC PASS" << std::endl;

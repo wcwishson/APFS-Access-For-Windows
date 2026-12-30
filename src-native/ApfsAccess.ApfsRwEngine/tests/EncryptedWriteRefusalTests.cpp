@@ -4,6 +4,7 @@
 // refusal contract (exact code, empty plans, byte-identical images) so a
 // future writer cannot silently admit plaintext publication.
 #include "AppleVolumeTransaction.h"
+#include "SnapshotTools.h"
 #include "SnapshotTestFixture.h"
 #include "NativeApfsReader.h"
 #include <algorithm>
@@ -29,7 +30,7 @@ struct EncryptedFixture : SnapshotFixture {
             VectorRandomAccessSource plain(image); std::string error;
             ApfsSnapshotScope scope{0, image.size(), std::string(32, 'a'), std::string(32, 'b'), 101, 20};
             std::vector<ApfsSnapshotInfo> inventory;
-            if (!ApfsSnapshotStore::Enumerate(plain, scope, inventory, error) || inventory.empty())
+            if (!EnumerateFully(plain, scope, inventory, error) || inventory.empty())
                 throw std::runtime_error("plain inventory: " + error);
             backup = inventory[0].identity;
         }
@@ -69,10 +70,10 @@ void CreateRefused() {
     const auto before = f.image;
     AppleSnapshotCreateRequest request; request.volume_object_id = 101;
     request.name_utf8 = "nope"; request.creation_time_ns = 1700000000000000000ull;
-    AppleSnapshotCreatePlan plan; std::string error;
+    AppleSnapshotPlan plan; std::string error;
     VectorRandomAccessSource source(f.image);
     Check(!PlanAppleSnapshotCreate(source, f.checkpoint, request, plan, error), "encrypted create refuses");
-    Check(error == "NativeAppleTransactionEncryptionUnsupported", "exact create code: " + error);
+    Check(error == "VolumeSnapshotUnsupported", "exact create code: " + error);
     Check(f.image == before, "refused create leaves image byte-identical");
     Pass("snapshot create refuses encrypted volumes");
 }
@@ -81,14 +82,11 @@ void DeleteRefused() {
     const auto before = f.image;
     VectorRandomAccessSource source(f.image); std::string error;
     AppleSnapshotDeleteRequest request; request.expected = f.backup;
-    request.modification_time_ns = 1700000000000000000ull;
-    AppleSnapshotDeletePlan plan;
-    // Reference resolution reads the snapshot through the same encrypted
-    // read gate, so it refuses before the write feature gate is reached.
-    // Both orders are fail-closed; this pins the earlier refusal.
+
+    AppleSnapshotPlan plan;
     Check(!PlanAppleSnapshotDelete(source, f.checkpoint, request, plan, error), "encrypted delete refuses");
-    Check(error == "SnapshotVolumeFeaturesUnsupported", "exact delete code: " + error);
-    Check(plan.allocation.allocated_main_blocks.empty(), "refused delete reserves nothing");
+    Check(error == "VolumeSnapshotUnsupported", "exact delete code: " + error);
+    Check(plan.commit.publication.before_superblock_writes.empty(), "refused delete writes nothing");
     Check(f.image == before, "refused delete leaves image byte-identical");
     Pass("snapshot delete refuses encrypted volumes");
 }
@@ -102,8 +100,8 @@ void LiveRefused() {
     AppleVolumeTransactionRequest request; request.volume_object_id = 101;
     request.filesystem_records = records;
     AppleVolumeTransactionPlan plan;
-    Check(!PlanAppleSnapshotLiveTransaction(source, f.checkpoint, request, plan, error), "encrypted live refuses");
-    Check(error == "NativeAppleTransactionEncryptionUnsupported", "exact live code: " + error);
+    Check(!PlanWholeVolumeSave(source, f.checkpoint, request, plan, error), "encrypted live refuses");
+    Check(error == "PlainVolumeSaveUnsupported", "exact live code: " + error);
     Pass("snapshot live transaction refuses encrypted volumes");
 }
 void VolumeTransactionRefused() {

@@ -1,0 +1,24 @@
+#include <winver.h>
+1 ICON "../../../assets/icons/app.ico"
+1 24 "../apfs-ui/app.manifest"
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "APFS Access"
+      VALUE "FileVersion", VERSION_TEXT
+      VALUE "ProductName", "APFS Access"
+      VALUE "ProductVersion", VERSION_TEXT
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

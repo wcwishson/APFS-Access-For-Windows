@@ -2,7 +2,6 @@
 // Include after main.cpp and Require. Parent owns registration and execution.
 #include <cerrno>
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 namespace fs_host_long_runtime_path_tests
 {
 inline std::filesystem::path FixturePath(const std::filesystem::path& ordinary)
@@ -260,4 +259,3 @@ bool TestLongRuntimeControlAndDiagnostics()
         "long runtime: refused reparse operations preserve both target files byte for byte");
     return ok;
 }
-#endif

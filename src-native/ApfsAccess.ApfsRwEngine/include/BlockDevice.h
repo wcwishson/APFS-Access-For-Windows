@@ -24,18 +24,10 @@
 
 #include "RawSnapshotBinding.h"
 
-namespace apfsaccess::catalog { class ApfsEncryptedImageWriteSession; }
-
 namespace apfsaccess::rw
 {
 class BlockDevice
 {
-    friend class catalog::ApfsEncryptedImageWriteSession;
-    // Consumes a duplicated held handle. The owner retains its gate and I/O
-    // mutex until this adapter and its synchronous writer have been destroyed.
-    [[nodiscard]] static std::shared_ptr<BlockDevice> AdoptSoftwareTransitionImage(
-        std::wstring path, HANDLE exclusive_handle, std::uint64_t offset,
-        std::uint64_t container_bytes, std::uint64_t carrier_bytes, std::string& error);
 public:
     struct Geometry
     {
@@ -56,7 +48,6 @@ public:
     [[nodiscard]] std::uint64_t BaseOffsetBytes() const noexcept { return base_offset_bytes_; }
     [[nodiscard]] Geometry GetGeometry() const;
     [[nodiscard]] bool IsRegularFile() const;
-    [[nodiscard]] bool QueryRegularImageIdentity(std::string& identity) const;
     // Private offline management: share-deny-all, handle-bound regular image.
     // A duplicated handle serves the canonical writer, never a second path open.
     [[nodiscard]] static std::shared_ptr<BlockDevice> OpenExclusiveManagementImage(
@@ -68,10 +59,6 @@ public:
     // sharing until destruction. General BlockDevice opens are unchanged.
     [[nodiscard]] static std::shared_ptr<BlockDevice> OpenStableReadOnlyImage(
         std::wstring path, std::string& error);
-    // Command-only sole-owner lease. Takes ownership of an already exclusive,
-    // ordinary file handle; duplicates that file object for the canonical writer.
-    [[nodiscard]] static std::shared_ptr<BlockDevice> AdoptExclusiveRepairImage(
-        std::wstring path, HANDLE handle, std::string& error);
     // Explicit operator admission for one raw APFS store range. Deny-write
     // shared writable open of a whole physical disk, GPT disk GUID plus APFS
     // partition containment binding of [base, base + limit), and a
@@ -103,8 +90,6 @@ public:
     };
     // Identity of the already-held read-only lease; never opens another handle.
     [[nodiscard]] bool QueryStableReadOnlyImageIdentity(StableImageIdentity& out) const;
-    // Observes an already-held ordinary image handle; never opens a path.
-    [[nodiscard]] bool QueryHeldImageIdentity(StableImageIdentity& out) const;
 
     class WriteSourceObservation
     {

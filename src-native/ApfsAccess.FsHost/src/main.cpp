@@ -46,61 +46,36 @@ typedef NTSTATUS* PNTSTATUS;
 #endif
 #include <winfsp/winfsp.h>
 #include "LatencyTrace.h"
-#include "NativeSparseRangeProtocol.h"
-#include "NativeAllocatedRangesProtocol.h"
-#include "NativeHardLinkProtocol.h"
 #include "../../ApfsAccess.ApfsRwEngine/include/WindowsMetadataAttribute.h"
 
 #ifndef STATUS_NOT_SAME_DEVICE
 #define STATUS_NOT_SAME_DEVICE ((NTSTATUS)0xC00000D4L)
 #endif
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 #include "MetadataStore.h"
-#include "VolumeKeeperAdmission.h"
 #include "ApfsExtendedRecordCodec.h"
 #include "AppleTransactionCommit.h"
 #include "InodeMetadataPatch.h"
 #include "NativeApfsReader.h"
-#include "NativeClone.h"
-#include "NativeHardLink.h"
-#include "NativeSparse.h"
-#include "NativeCloneRange.h"
 #include "VolumeMetadata.h"
 #include "ApfsNameCodec.h"
 #include "ApfsContainerCatalog.h"
-#include "ApfsVerifier.h"
-#include "BoundedVerificationOutput.h"
 #include "ContainerMountCoordinator.h"
+#include "DriveUse.h"
 #include "ManifestStartupTerminal.h"
-#include "SnapshotRuntime.h"
-#include "SnapshotRuntimeSource.h"
-#include "NativeRawSnapshotStartupEvidence.h"
+#include "MoveOver.h"
 #include "PayloadSpool.h"
+#include "Sha256Digest.h"
 #include "TransactionManager.h"
 #include "WritePipeline.h"
+#include "WrittenFiles.h"
 #include "NativeCompressionRewrite.h"
 #include "NativeCompressionReplay.h"
 #include "EncryptedMountState.h"
-#include "FusionMountState.h"
-#include "SystemDataMountState.h"
-#include "BackupImageMountState.h"
-#include "BackupImageWriterProfile.h"
-#include "BackupHeldMountState.h"
-#endif
 
 namespace
 {
 struct MountContext;
-#ifdef APFSACCESS_HAS_RW_ENGINE
-std::unique_ptr<apfsaccess::rw::MetadataStore> PublishBackupHeldForHost(MountContext&, std::string&,
-    const apfsaccess::rw::BackupPhysicalWriteOwner::PostpublicationVerifier&);
-void ConfigureBackupHeldProviders(MountContext&);
-bool IsBackupHeldCommitSettled(MountContext&);
-#endif
-bool CanExposeNativeAllocatedRangesControl(MountContext& context);
-NTSTATUS DispatchNativeAllocatedRangesControl(FSP_FILE_SYSTEM* fs, PVOID context,
-    PVOID input, ULONG input_size, PVOID output, ULONG output_size, PULONG transferred);
 
 constexpr std::uint64_t kWriteCommitTimeoutPayloadExtensionMaxSeconds = 180;
 constexpr std::uint64_t kWriteCommitTimeoutPayloadBytesPerSecond = 32ull * 1024ull * 1024ull;
@@ -115,6 +90,9 @@ constexpr std::uint64_t kPayloadSpoolForegroundFlushAppends = 8192;
 constexpr std::chrono::milliseconds kDeferredCloseCommitBaseQuietPeriod{150};
 constexpr std::chrono::milliseconds kDeferredCloseCommitActiveWriteQuietPeriod{750};
 constexpr std::chrono::milliseconds kDeferredCloseCommitBurstQuietPeriod{2500};
+// Like NTFS, a change is safe from a crash of the app at once and from a power cut within this
+// time. Flush, write-through handles, eject and every save to the drive still wait for the disk.
+constexpr std::chrono::milliseconds kJournalWriteBehindLimit{1'000};
 constexpr std::uint16_t kMinimumSafeWinFspMajor = 2;
 constexpr std::uint16_t kMinimumSafeWinFspMinor = 2;
 constexpr std::uint16_t kMinimumSafeWinFspBuild = 26215;
@@ -122,12 +100,22 @@ constexpr std::chrono::milliseconds kStartupAuthorizationTimeout{10'000};
 constexpr std::chrono::milliseconds kStartupAuthorizationPollInterval{20};
 constexpr std::size_t kWinFspServiceStartProbeAttempts = 100;
 constexpr std::chrono::milliseconds kWinFspServiceStartProbeInterval{20};
-constexpr std::uint32_t kGroupedDeferredAcceptanceWindowMs = 25;
-constexpr std::uint32_t kGroupedDeferredAcceptanceMaxParticipants = 32;
 constexpr std::chrono::milliseconds kDeferredCommitMutationMutexRetryPeriod{10};
 constexpr std::chrono::milliseconds kDeferredAccessTimeRefusalRetryPeriod{250};
 constexpr std::uint64_t kDeferredCloseCommitBurstThreshold = 32;
 constexpr std::uint64_t kDeferredCloseCommitPayloadBytesThreshold = 512ull * 1024ull * 1024ull;
+// Changes wait while a save writes its data, so a long copy is saved in parts that take the drive about this long.
+constexpr std::uint64_t kSavePartMs = 1500;
+constexpr std::uint64_t kLeastSavePartBytes = 64ull * 1024ull * 1024ull;
+constexpr std::uint64_t kFirstSavePartBytes = 128ull * 1024ull * 1024ull;
+
+// How much the next part may hold, now that a save of this many bytes took this long.
+std::uint64_t NextSavePart(std::uint64_t part, std::uint64_t saved_bytes, std::uint64_t took_ms)
+{
+    if (saved_bytes < kLeastSavePartBytes / 4) return part; // says more about the overhead than about the drive
+    const auto fits = saved_bytes / (std::max<std::uint64_t>)(took_ms, 1) * kSavePartMs;
+    return std::clamp(part / 2 + fits / 2, kLeastSavePartBytes, kDeferredCloseCommitPayloadBytesThreshold);
+}
 constexpr std::uint64_t kCallbackStatusWriteMinIntervalMs = 500;
 constexpr DWORD kHydrationCacheFileAttributes = FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 constexpr DWORD kHydrationReadWaitTimeoutMs = 30'000;
@@ -219,26 +207,29 @@ constexpr std::chrono::milliseconds DeferredCloseCommitQuietPeriodForBurst(
 }
 
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
+#define COUNT_FOR_TEST(counter, amount) (counter) += (amount)
+#else
+#define COUNT_FOR_TEST(counter, amount) ((void)0)
+#endif
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
 std::uint64_t g_child_name_linear_scan_count_for_test = 0;
 std::uint64_t g_can_remove_node_visit_count_for_test = 0;
 std::uint64_t g_remove_node_child_lookup_count_for_test = 0;
-std::uint64_t g_stage_delete_child_lookup_count_for_test = 0;
-std::uint64_t g_ancestor_child_delete_mark_count_for_test = 0;
 std::uint64_t g_child_node_cached_lookup_count_for_test = 0;
 std::uint64_t g_child_node_cached_lookup_fallback_count_for_test = 0;
 std::uint64_t g_experimental_rename_committed_source_probe_count_for_test = 0;
 std::uint64_t g_normalize_path_call_count_for_test = 0;
-std::uint64_t g_deferred_delete_rollback_plan_probe_count_for_test = 0;
-    std::uint64_t g_create_parent_reuse_count_for_test = 0;
-    std::uint64_t g_delete_context_node_reuse_count_for_test = 0;
-    std::uint64_t g_directory_enumeration_sort_count_for_test = 0;
-    std::uint64_t g_host_status_file_build_count_for_test = 0;
-    std::uint64_t g_native_dirty_status_snapshot_count_for_test = 0;
+std::uint64_t g_create_parent_reuse_count_for_test = 0;
+std::uint64_t g_delete_context_node_reuse_count_for_test = 0;
+std::uint64_t g_directory_enumeration_sort_count_for_test = 0;
+std::uint64_t g_host_status_file_build_count_for_test = 0;
+std::uint64_t g_native_dirty_status_snapshot_count_for_test = 0;
 std::uint64_t g_hydrated_range_zero_fill_bytes_for_test = 0;
 std::uint64_t g_payload_identity_lookup_count_for_test = 0;
 struct MountContext;
 void (*g_mutation_admission_pause_hook)(MountContext*) = nullptr;
 void (*g_hydration_read_before_io_hook)(MountContext*) = nullptr;
+void (*g_payload_overlay_hook)(MountContext*) = nullptr;
 void (*g_hydration_materialization_before_publish_hook)(MountContext*) = nullptr;
 void (*g_lazy_payload_handle_published_hook)() = nullptr;
 #endif
@@ -253,19 +244,9 @@ enum class WinFspLifecyclePhase : std::uint8_t
     Destroyed,
 };
 
-struct RawSnapshotHardwareArguments
-{
-    std::uint32_t bus_type = 0, vpd_type = 0;
-    std::wstring vendor, product, serial;
-};
-
 struct Arguments
 {
     encrypted_mount::Options encrypted;
-    fusion_mount::Options fusion;
-    system_data_mount::Options system_data;
-    backup_image_mount::Options backup_image;
-    backup_held_mount::Options backup_held;
     std::wstring device;
     std::wstring volume;
     std::wstring recovery_identity;
@@ -276,7 +257,6 @@ struct Arguments
     std::wstring startup_gate_file;
     std::wstring startup_gate_token;
     std::wstring status_file;
-    std::wstring management_journal_directory;
     std::uint32_t parent_pid = 0;
     std::uint64_t device_offset_bytes = 0;
     // Explicitly selected APFS volume object ID (0 = unresolved; the catalog
@@ -309,38 +289,11 @@ struct Arguments
     int write_max_dirty_transactions = 128;
     std::wstring write_recovery_policy = L"FailClosed";
     std::wstring write_crash_replay_mode = L"FailClosed";
-    bool write_require_canonical_commit = true;
     bool write_integrity_check_on_mount = true;
     bool allow_raw_physical_write = false;
-    bool enable_image_snapshots = false;
-    bool enable_raw_snapshots = false;
-    RawSnapshotHardwareArguments raw_snapshot_hardware;
-    bool enable_retained_physical_snapshot_inventory = false;
-    bool allow_legacy_scaffold_for_fixtures = true;
-    bool write_disallow_scaffold_commit_on_non_fixture = true;
-    bool write_reject_scaffold_replay_blob_on_non_fixture = true;
-    bool write_require_canonical_replay_candidate_on_non_fixture = true;
-    int validation_crash_fault_passes = 0;
-    int validation_crash_stage_matrix_passes = 0;
-    int validation_hardware_pilot_passes = 0;
-    int validation_hot_unplug_passes = 0;
-    int validation_macos_validation_passes = 0;
-    int validation_macos_consistency_passes = 0;
-    int validation_power_loss_replay_passes = 0;
-    bool validation_power_loss_pass_verified = false;
-    std::wstring validation_last_validated_utc;
-    std::wstring validation_last_profile_id;
     bool readonly = false;
     bool readwrite = false;
-    bool standard_stdio = false;
     bool session_drive = false;
-};
-
-struct DirEntry
-{
-    bool is_directory = false;
-    std::wstring name;
-    std::uint64_t file_size = 0;
 };
 
 enum class NodeKind : std::uint8_t
@@ -383,8 +336,6 @@ struct SharedInodePayload
     std::atomic<std::uint64_t> deferred_access_time{0};
     std::wstring key;
     std::uint64_t object_id = 0;
-    std::uint64_t materialized_generation = 0;
-    bool hardlink_cold_promotion = false;
     std::optional<std::uint64_t> visible_generation;
     std::uint64_t file_size = 0;
     std::optional<std::uint64_t> allocation_size;
@@ -420,10 +371,8 @@ struct Node
     std::optional<InodeTimes> inode_times;
     std::uint64_t times_generation = 0;
     std::uint64_t deferred_write_metadata_generation = 0;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     // Installed only after durable Create acceptance; readers need no creator handle.
     std::optional<apfsaccess::rw::MetadataStore::FreshFileCohort> fresh_file_zero_base;
-#endif
     bool loaded = false;
     std::vector<std::wstring> children;
     // Directory callbacks can be paged by WinFsp with a marker. Keep the
@@ -431,6 +380,7 @@ struct Node
     std::vector<std::wstring> sorted_children;
     bool sorted_children_valid = false;
     std::unordered_map<std::wstring, std::size_t> child_index_by_name_key;
+    std::set<std::wstring> children_being_deleted; // hidden already, but there until their last handle closes
     std::uint32_t open_handle_count = 0;
     std::uint32_t live_context_count = 0;
     // Retired contexts still pin payloads until their Close work has finished.
@@ -459,33 +409,12 @@ struct NativeXattrStreamState
     std::optional<std::vector<std::byte>> unlinked_value;
 };
 
-// Lock order: mutation callback -> open authority -> ticket. Cleanup/Close
-// release both authority locks before entering any mutation or namespace gate.
-// Unrelated closes never wait for the volume mutation lock to revoke authority.
-struct NativeCloneTicketState
-{
-    std::mutex mutex;
-    std::array<std::uint8_t, 32> ticket{};
-    std::shared_ptr<Node> source;
-    std::uint64_t object_id = 0, generation = 0;
-    bool consumed = false;
-    bool revoked = false;
-};
-
-#include "NativeHardLinkState.h"
-
 struct OpenContext
 {
-    std::mutex hardlink_authority_mutex;
-    bool hardlink_authority_closed = false;
-    std::shared_ptr<NativeHardLinkTicketState> hardlink_ticket;
-    MountContext* hardlink_owner = nullptr;
-    std::mutex clone_authority_mutex;
-    bool clone_authority_closed = false;
-    std::shared_ptr<NativeCloneTicketState> clone_ticket;
     std::shared_ptr<Node> node;
     std::atomic<HANDLE> file{INVALID_HANDLE_VALUE};
     UINT32 granted_access = 0;
+    UINT32 process_id = 0;
     bool named_stream = false;
     bool cached_root_observation = false;
     std::string native_xattr_name;
@@ -498,6 +427,7 @@ struct OpenContext
     bool allow_read_data = false;
     bool allow_list_directory = false;
     bool allow_write_data = false;
+    bool write_through = false;
     bool allow_append_data = false;
     bool allow_set_basic_info = false;
     bool allow_set_file_size = false;
@@ -516,7 +446,6 @@ struct OpenContext
     // Never interpret a zero-field basic request as handle-wide time suppression.
     std::atomic<bool> basic_info_noop_completed{false};
     std::atomic<bool> explicit_basic_info_completed{false};
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::optional<apfsaccess::rw::MetadataStore::FreshFileCohort> fresh_file_cohort;
     // A dirty read may be issued many times against one open handle. Keep the
     // path-to-spool identity snapshot local to that handle, but invalidate it
@@ -527,7 +456,6 @@ struct OpenContext
     std::wstring payload_identity_committed_path_key;
     std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity> payload_identity_visible;
     std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity> payload_identity_committed;
-#endif
 };
 
 struct LocalFileRollbackSnapshot
@@ -936,35 +864,11 @@ ActiveWinFspDriverProbeResult ProbeActiveWinFspDriverVersion(
         return ActiveWinFspDriverProbeResult::Failed;
     }
 
+    // Listing the drivers takes Windows about 60 ms: ask once, with the most room one call can use.
     DWORD bytes_needed = 0;
     DWORD service_count = 0;
+    std::vector<std::byte> services_buffer(256 * 1024);
     DWORD resume_handle = 0;
-    SetLastError(ERROR_SUCCESS);
-    const auto initial_query = EnumServicesStatusExW(
-        manager,
-        SC_ENUM_PROCESS_INFO,
-        SERVICE_DRIVER,
-        SERVICE_ACTIVE,
-        nullptr,
-        0,
-        &bytes_needed,
-        &service_count,
-        &resume_handle,
-        nullptr);
-    const auto initial_error = GetLastError();
-    if (!initial_query && initial_error != ERROR_MORE_DATA)
-    {
-        CloseServiceHandle(manager);
-        return ActiveWinFspDriverProbeResult::Failed;
-    }
-    if (bytes_needed == 0)
-    {
-        CloseServiceHandle(manager);
-        return ActiveWinFspDriverProbeResult::NotFound;
-    }
-
-    std::vector<std::byte> services_buffer(bytes_needed);
-    resume_handle = 0;
     if (!EnumServicesStatusExW(
             manager,
             SC_ENUM_PROCESS_INFO,
@@ -1165,6 +1069,10 @@ struct WinFspApi
     using PFN_DeleteSecurityDescriptor = decltype(&FspDeleteSecurityDescriptor);
     using PFN_ServiceVersion = NTSTATUS (*)(PUINT32);
     using PFN_StartService = NTSTATUS (*)();
+    using PFN_OperationContext = decltype(&FspFileSystemGetOperationContext);
+    using PFN_NotifyBegin = decltype(&FspFileSystemNotifyBegin);
+    using PFN_NotifyEnd = decltype(&FspFileSystemNotifyEnd);
+    using PFN_Notify = decltype(&FspFileSystemNotify);
 
     HMODULE dll = nullptr;
     PFN_Create Create = nullptr;
@@ -1177,10 +1085,14 @@ struct WinFspApi
     PFN_AddStream AddStream = nullptr;
     PFN_FindReparsePoint FindReparsePoint = nullptr;
     PFN_ResolveReparsePoints ResolveReparsePoints = nullptr;
+    PFN_NotifyBegin NotifyBegin = nullptr;
+    PFN_NotifyEnd NotifyEnd = nullptr;
+    PFN_Notify Notify = nullptr;
     PFN_SetSecurityDescriptor SetSecurityDescriptor = nullptr;
     PFN_DeleteSecurityDescriptor DeleteSecurityDescriptor = nullptr;
     PFN_ServiceVersion ServiceVersion = nullptr;
     PFN_StartService StartService = nullptr;
+    PFN_OperationContext OperationContext = nullptr;
 
     bool Load(std::wstring& err)
     {
@@ -1226,6 +1138,7 @@ struct WinFspApi
             DeleteSecurityDescriptor = nullptr;
             ServiceVersion = nullptr;
             StartService = nullptr;
+            OperationContext = nullptr;
         };
 
         for (const auto& candidate : candidates)
@@ -1253,7 +1166,10 @@ struct WinFspApi
                  !load(SetSecurityDescriptor, "FspSetSecurityDescriptor") ||
                  !load(DeleteSecurityDescriptor, "FspDeleteSecurityDescriptor") ||
                  !load(ServiceVersion, "FspFsctlServiceVersion") ||
-                !load(StartService, "FspFsctlStartService"))
+                !load(StartService, "FspFsctlStartService") ||
+                !load(NotifyBegin, "FspFileSystemNotifyBegin") || !load(NotifyEnd, "FspFileSystemNotifyEnd") ||
+                !load(Notify, "FspFileSystemNotify") ||
+                !load(OperationContext, "FspFileSystemGetOperationContext"))
             {
                 last_error = L"An installed winfsp-x64.dll is missing required exports.";
                 reset_candidate();
@@ -1330,6 +1246,7 @@ struct WinFspApi
                 continue;
             }
 
+            const bool was_active = active_driver_probe == ActiveWinFspDriverProbeResult::Found;
             active_driver_probe = EnsureActiveWinFspDriverAvailable(
                 active_driver_probe,
                 ProbeActiveWinFspDriverVersion,
@@ -1367,7 +1284,8 @@ struct WinFspApi
                 continue;
             }
 
-            active_driver_probe = ProbeActiveWinFspDriverVersion(
+            // A driver this program has just started is looked at once more.
+            if (!was_active) active_driver_probe = ProbeActiveWinFspDriverVersion(
                 active_driver_major,
                 active_driver_minor,
                 active_driver_build,
@@ -1666,222 +1584,54 @@ bool IsPerfCountersEnabled()
 #endif
 }
 
-constexpr std::uint32_t kDefaultDispatcherThreadCount = 4;
-constexpr std::uint32_t kMaxDispatcherThreadCount = 8;
+// A copy sends several writes at once, and all of them wait while the drive is being saved. With only
+// a few threads nothing would be left to list a folder or open a file meanwhile.
+constexpr std::uint32_t kDispatcherThreads = 8;
 
-std::uint32_t ResolveDispatcherThreadCount()
+// What lies behind small reads in a row. Windows remembers nothing it reads here, so without this a
+// program that reads in 4 KB pieces waits for the drive each time. A piece belongs to one checkpoint:
+// saved data only ever changes together with its number.
+struct ReadAhead
 {
-    wchar_t value[16]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_FSHOST_DISPATCHER_THREADS",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    if (chars == 0 || chars >= std::size(value))
+    static constexpr std::size_t kSmallRead = 64 * 1024, kLeast = 128 * 1024, kMost = 512 * 1024;
+    struct Piece
     {
-        return kDefaultDispatcherThreadCount;
-    }
+        std::uint64_t object_id = 0, xid = 0, offset = 0, next = 0, used = 0;
+        std::size_t ahead = kLeast;
+        std::vector<std::byte> bytes;
+    };
+    std::mutex mutex;
+    std::array<Piece, 8> pieces;
+    std::uint64_t uses = 0;
 
-    for (DWORD index = 0; index < chars; ++index)
+    // Caller owns mutex.
+    Piece& Of(std::uint64_t object_id, std::uint64_t xid)
     {
-        if (value[index] < L'0' || value[index] > L'9')
+        auto piece = std::ranges::find(pieces, object_id, &Piece::object_id);
+        if (piece == pieces.end()) piece = std::ranges::min_element(pieces, {}, &Piece::used);
+        if (piece->object_id != object_id || piece->xid != xid)
         {
-            return kDefaultDispatcherThreadCount;
+            *piece = {};
+            piece->object_id = object_id;
+            piece->xid = xid;
+            piece->next = UINT64_MAX;
         }
+        piece->used = ++uses;
+        return *piece;
     }
-
-    std::uint32_t parsed = 0;
-    for (DWORD index = 0; index < chars; ++index)
-    {
-        const auto digit = static_cast<std::uint32_t>(value[index] - L'0');
-        if (parsed <= kMaxDispatcherThreadCount)
-        {
-            parsed = (std::min)(parsed * 10 + digit, kMaxDispatcherThreadCount);
-        }
-    }
-
-    return parsed == 0
-        ? kDefaultDispatcherThreadCount
-        : (std::min)(parsed, kMaxDispatcherThreadCount);
-}
+};
 
 NTSTATUS StartDispatcherWithResolvedThreadCount(
     WinFspApi::PFN_Start start,
     FSP_FILE_SYSTEM* file_system,
     std::uint32_t& resolved_thread_count)
 {
-    resolved_thread_count = ResolveDispatcherThreadCount();
+    resolved_thread_count = kDispatcherThreads;
     return start(file_system, resolved_thread_count);
-}
-
-bool IsDeferCloseCommitsEnabled()
-{
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    wchar_t disabled[8]{};
-    const auto disabled_chars = GetEnvironmentVariableW(L"APFSACCESS_DISABLE_CONTENT_WRITEBACK", disabled, static_cast<DWORD>(std::size(disabled)));
-    if (disabled_chars > 0 && disabled[0] != L'\0' && disabled[0] != L'0')
-    {
-        return false;
-    }
-
-    wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DEFER_CLOSE_COMMITS",
-            value,
-            static_cast<DWORD>(std::size(value)));
-    if (chars == 0)
-    {
-        return true;
-    }
-    return value[0] != L'\0' && value[0] != L'0';
-#else
-    static const bool enabled = []()
-    {
-        wchar_t disabled[8]{};
-        const auto disabled_chars = GetEnvironmentVariableW(L"APFSACCESS_DISABLE_CONTENT_WRITEBACK", disabled, static_cast<DWORD>(std::size(disabled)));
-        if (disabled_chars > 0 && disabled[0] != L'\0' && disabled[0] != L'0')
-        {
-            return false;
-        }
-
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DEFER_CLOSE_COMMITS",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        if (chars == 0)
-        {
-            return true;
-        }
-        return value[0] != L'\0' && value[0] != L'0';
-    }();
-    return enabled;
-#endif
-}
-
-bool IsGroupedDeferredAcceptanceEnabled()
-{
-    if (!IsDeferCloseCommitsEnabled())
-    {
-        return false;
-    }
-
-    wchar_t enabled[8]{};
-    const auto enabled_chars = GetEnvironmentVariableW(
-        L"APFSACCESS_ENABLE_GROUPED_DEFERRED_ACCEPTANCE",
-        enabled,
-        static_cast<DWORD>(std::size(enabled)));
-    if (enabled_chars != 0 && enabled[0] == L'0')
-    {
-        return false;
-    }
-
-    wchar_t disabled[8]{};
-    const auto disabled_chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_GROUPED_DEFERRED_ACCEPTANCE",
-        disabled,
-        static_cast<DWORD>(std::size(disabled)));
-    return disabled_chars == 0 || disabled[0] == L'0';
-}
-
-bool IsDeferredPayloadIndexPersistenceEnabled()
-{
-    if (!IsDeferCloseCommitsEnabled())
-    {
-        return false;
-    }
-
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_DEFERRED_INDEX_PERSISTENCE",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars == 0 || value[0] == L'0';
-}
-
-bool IsInlineAcceptancePayloadEnabled()
-{
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_INLINE_ACCEPTANCE_PAYLOAD",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars == 0 || value[0] == L'0';
-#else
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_INLINE_ACCEPTANCE_PAYLOAD",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        return chars == 0 || value[0] == L'0';
-    }();
-    return enabled;
-#endif
-}
-
-bool IsManifestWriteBatchingEnabled()
-{
-    if (!IsDeferCloseCommitsEnabled())
-    {
-        return false;
-    }
-
-    wchar_t disabled[8]{};
-    const auto disabled_chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_MANIFEST_WRITE_BATCHING",
-        disabled,
-        static_cast<DWORD>(std::size(disabled)));
-    return disabled_chars == 0 || disabled[0] == L'0';
-}
-
-bool IsFinalizationCoverageCacheEnabled()
-{
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_FINALIZATION_COVERAGE_CACHE",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars == 0 || value[0] == L'0';
-#else
-    static const bool enabled = []()
-    {
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_FINALIZATION_COVERAGE_CACHE",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        return chars == 0 || value[0] == L'0';
-    }();
-    return enabled;
-#endif
-}
-
-bool IsExperimentalDualHydrationMirrorEnabled()
-{
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_EXPERIMENTAL_DUAL_HYDRATION_MIRROR",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars > 0 && chars < std::size(value) && value[0] != L'\0' && value[0] != L'0';
 }
 
 constexpr std::uint64_t kPostCheckpointHydrationPromotionMinimumBytes = 8ull * 1024ull * 1024ull;
 constexpr std::uint64_t kPostCheckpointHydrationPromotionSessionBudgetBytes = 1024ull * 1024ull * 1024ull;
-
-bool IsExperimentalPostCheckpointHydrationPromotionEnabled()
-{
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_EXPERIMENTAL_POST_CHECKPOINT_HYDRATION_PROMOTION",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    return chars == 0 ||
-           (chars < std::size(value) && value[0] != L'\0' && value[0] != L'0');
-}
 
 std::uint64_t ResolvePostCheckpointHydrationPromotionMinimumBytes()
 {
@@ -1910,74 +1660,6 @@ std::uint64_t ResolvePostCheckpointHydrationPromotionMinimumBytes()
         parsed = parsed * 10 + digit;
     }
     return parsed == 0 ? kPostCheckpointHydrationPromotionMinimumBytes : parsed;
-}
-
-constexpr bool kExperimentalNamespaceWriteBackDefault = false;
-
-bool IsExperimentalNamespaceWriteBackEnabled()
-{
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    wchar_t disabled[8]{};
-    const auto disabled_chars = GetEnvironmentVariableW(
-        L"APFSACCESS_DISABLE_NAMESPACE_WRITEBACK",
-        disabled,
-        static_cast<DWORD>(std::size(disabled)));
-    if (disabled_chars > 0 && disabled[0] != L'\0' && disabled[0] != L'0')
-    {
-        return false;
-    }
-
-    wchar_t value[8]{};
-    const auto chars = GetEnvironmentVariableW(
-        L"APFSACCESS_EXPERIMENTAL_NAMESPACE_WRITEBACK",
-        value,
-        static_cast<DWORD>(std::size(value)));
-    if (chars > 0)
-    {
-        return value[0] != L'\0' && value[0] != L'0';
-    }
-
-    return kExperimentalNamespaceWriteBackDefault;
-#else
-    static const bool enabled = []()
-    {
-        wchar_t disabled[8]{};
-        const auto disabled_chars = GetEnvironmentVariableW(
-            L"APFSACCESS_DISABLE_NAMESPACE_WRITEBACK",
-            disabled,
-            static_cast<DWORD>(std::size(disabled)));
-        if (disabled_chars > 0 && disabled[0] != L'\0' && disabled[0] != L'0')
-        {
-            return false;
-        }
-
-        wchar_t value[8]{};
-        const auto chars = GetEnvironmentVariableW(
-            L"APFSACCESS_EXPERIMENTAL_NAMESPACE_WRITEBACK",
-            value,
-            static_cast<DWORD>(std::size(value)));
-        if (chars > 0)
-        {
-            return value[0] != L'\0' && value[0] != L'0';
-        }
-
-        std::error_code ec;
-        auto marker = std::filesystem::temp_directory_path(ec);
-        if (ec)
-        {
-            return false;
-        }
-        marker /= "ApfsAccess";
-        marker /= "experimental-namespace-writeback.enabled";
-        if (std::filesystem::exists(marker, ec) && !ec)
-        {
-            return true;
-        }
-
-        return kExperimentalNamespaceWriteBackDefault;
-    }();
-    return enabled;
-#endif
 }
 
 std::uint64_t ElapsedMicroseconds(std::chrono::steady_clock::time_point started)
@@ -2220,38 +1902,6 @@ struct ReportedVolumeInfoSnapshot
     std::optional<std::uint64_t> free_size_bytes;
 };
 
-enum class GroupedDeferredAcceptanceFailureReason : std::uint32_t
-{
-    None = 0,
-    TransactionInactiveOrChanged = 1,
-    PayloadFlushFailed = 2,
-    WalAcceptanceFailed = 3,
-    AcceptedSequenceBelowBatchRequirement = 4,
-    SealedFollowerUncovered = 5,
-};
-
-const char* GroupedDeferredAcceptanceFailureReasonName(
-    GroupedDeferredAcceptanceFailureReason reason)
-{
-    switch (reason)
-    {
-    case GroupedDeferredAcceptanceFailureReason::None:
-        return "None";
-    case GroupedDeferredAcceptanceFailureReason::TransactionInactiveOrChanged:
-        return "TransactionInactiveOrChanged";
-    case GroupedDeferredAcceptanceFailureReason::PayloadFlushFailed:
-        return "PayloadFlushFailed";
-    case GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed:
-        return "WalAcceptanceFailed";
-    case GroupedDeferredAcceptanceFailureReason::AcceptedSequenceBelowBatchRequirement:
-        return "AcceptedSequenceBelowBatchRequirement";
-    case GroupedDeferredAcceptanceFailureReason::SealedFollowerUncovered:
-        return "SealedFollowerUncovered";
-    default:
-        return "Unknown";
-    }
-}
-
 // Mutation admission/shutdown-drain synchronization domain. Bit 63 of the
 // combined state is the drain flag; the low 63 bits hold the in-flight
 // external mutation callback count. Both writers use CAS loops, so the domain
@@ -2270,33 +1920,62 @@ inline std::uint32_t MutationAdmissionCount(std::uint64_t state) noexcept
     return static_cast<std::uint32_t>(state & kMutationAdmissionCountMask);
 }
 
-struct GroupedDeferredAcceptanceBatch
+// One change at a time. The volumes of one drive share their gate, because the drive takes
+// unsaved work from one volume only: whoever changes something first saves what the others have
+// waiting. So that two copies at once do not save after every single step, a busy volume keeps
+// its turn for up to half a second.
+class MutationGate
 {
-    mutable std::mutex mutex;
-    std::condition_variable cv;
-    std::chrono::steady_clock::time_point deadline{};
-    std::uint64_t generation = 0;
-    std::uint64_t participant_count = 0;
-    std::uint64_t transaction_id = 0;
-    std::uint64_t required_sequence = 0;
-    std::uint64_t initial_accepted_sequence = 0;
-    bool finish_requested = false;
-    bool finishing = false;
-    bool completed = false;
-    bool success = false;
-    bool absorbed_by_boundary = false;
-    bool deferred_request_scheduled = false;
-    bool failure_handled = false;
-    std::uint64_t accepted_sequence = 0;
-    NTSTATUS status = STATUS_SUCCESS;
+public:
+    std::mutex mutex;
+    std::atomic<bool> shared{false};
+
+    // Waits for this volume's turn and takes the lock.
+    void Enter(std::unique_lock<std::mutex>& lock, const void* volume)
+    {
+        // A volume whose time is up lets the waiting one in.
+        for (int i = 0; i < 40 && shared.load(std::memory_order_acquire) && holder_.load() == volume &&
+            Now() - began_.load() >= kTurnMs && wanted_.load() != nullptr && wanted_.load() != volume; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        for (lock.lock(); TurnIsTaken(volume); lock.lock())
+        {
+            // The other volume may have started its turn while this one waited for the lock.
+            lock.unlock();
+            wanted_.store(volume, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        Entered(volume);
+    }
+    [[nodiscard]] bool TurnIsTaken(const void* volume) const noexcept
+    {
+        const auto holder = holder_.load(std::memory_order_acquire);
+        return shared.load(std::memory_order_acquire) && holder != nullptr && holder != volume &&
+            Now() - began_.load() < kTurnMs && Now() - used_.load() < kIdleMs;
+    }
+    void Entered(const void* volume) noexcept
+    {
+        if (holder_.exchange(volume, std::memory_order_acq_rel) != volume) began_.store(Now());
+        if (wanted_.load() == volume) wanted_.store(nullptr);
+        used_.store(Now());
+    }
+    void Left() noexcept { used_.store(Now()); }
+
+private:
+    static constexpr std::int64_t kTurnMs = 500, kIdleMs = 30;
+    static std::int64_t Now() noexcept
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::atomic<const void*> holder_{nullptr}, wanted_{nullptr};
+    std::atomic<std::int64_t> began_{0}, used_{0};
 };
 
 struct MountContext
 {
     std::unique_ptr<encrypted_mount::State> encrypted;
     const char* encrypted_startup_failure_stage = "None";
-    std::unique_ptr<fusion_mount::State> fusion;
-    std::unique_ptr<system_data_mount::State> system_data;
+    std::string encrypted_startup_error;
     ~MountContext() { if (args.encrypted.enabled) encrypted_mount::Wipe(label); }
     Arguments args;
     WinFspApi api;
@@ -2401,7 +2080,7 @@ struct MountContext
     std::atomic<bool> manifest_mount_attached{false};
     std::atomic<WinFspLifecyclePhase> winfsp_lifecycle_phase{
         WinFspLifecyclePhase::Empty};
-    std::uint32_t dispatcher_thread_count = kDefaultDispatcherThreadCount;
+    std::uint32_t dispatcher_thread_count = kDispatcherThreads;
     std::mutex mutex;
     // One synchronization domain for external mutation admission and shutdown
     // draining. Bit 63 is the drain flag; the low 63 bits are the in-flight
@@ -2415,8 +2094,14 @@ struct MountContext
     std::atomic<std::uint32_t> active_foreground_mutation_callbacks{0};
     std::atomic<std::uint64_t> last_foreground_mutation_tick_ms{0};
     std::atomic<std::uint32_t> open_write_handle_count{0};
+    // How many files and folders each program has open here, by process id. Guarded by mutex.
+    std::unordered_map<UINT32, std::uint32_t> open_programs;
+    // The programs that write files: how many they have open for that, and when they last closed one. Guarded by mutex.
+    struct WritingProgram { std::uint32_t open = 0; ULONGLONG last_closed = 0; };
+    std::unordered_map<UINT32, WritingProgram> writing_programs;
     // Serialize mutating callback flows to avoid namespace/delete-intent interleaving races.
-    std::mutex mutation_callback_mutex;
+    std::shared_ptr<MutationGate> mutation_gate = std::make_shared<MutationGate>();
+    std::atomic<std::uint64_t> save_part_bytes{kFirstSavePartBytes};
     struct DeferredAccessTime
     {
         std::shared_ptr<Node> node;
@@ -2432,9 +2117,17 @@ struct MountContext
     bool deferred_access_time_requested = false;
     std::chrono::steady_clock::time_point deferred_access_time_first{};
     std::chrono::steady_clock::time_point deferred_access_time_deadline{};
-    mutable std::mutex grouped_acceptance_mutex;
-    std::shared_ptr<GroupedDeferredAcceptanceBatch> grouped_acceptance_batch;
     std::unordered_map<std::wstring, std::shared_ptr<Node>> nodes;
+    // Names the current change is about to give or take while the work before it is being saved.
+    std::vector<std::wstring> names_in_change;
+    bool saving_accepted_work = false; // under the turn of the change that saves
+    // Files made shorter since the last save, with the save that will bring it. The journal's storage still
+    // holds what they lost, so they are read through the engine's own record of what counts (guarded by mutex).
+    std::unordered_map<std::uint64_t, std::uint64_t> shortened_files;
+    std::atomic<bool> any_shortened_file{false};
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+    bool test_only_late_saves = false;
+#endif
     std::unordered_map<std::wstring, std::shared_ptr<SharedInodePayload>> shared_payload_owners;
     std::unordered_map<std::wstring, std::shared_ptr<SharedInodePayload>> unlinked_payload_candidates;
     std::unordered_map<std::wstring, std::unordered_map<std::wstring, std::uint64_t>> named_stream_sizes;
@@ -2442,6 +2135,7 @@ struct MountContext
     // Protected by MutationCallbackScope, including reads and enumeration.
     std::map<std::pair<std::uint64_t, std::string>, std::weak_ptr<NativeXattrStreamState>> native_xattr_streams;
     std::unordered_set<std::wstring> stale_hydration_keys;
+    std::unordered_set<std::wstring> stale_hydration_files; // of those, the ones whose cache file may still exist
     std::unordered_map<std::wstring, std::filesystem::path> unrestored_hydration_backups;
     std::vector<DeferredDeleteRollbackPlan> deferred_delete_rollback_plans;
     std::unordered_set<std::wstring> deferred_delete_rollback_path_keys;
@@ -2462,7 +2156,17 @@ struct MountContext
     PerfCounter perf_close;
     PerfCounter perf_read;
     PerfCounter perf_flush;
+    std::atomic<std::uint64_t> flush_kind_volume{0};
+    std::atomic<std::uint64_t> flush_kind_directory{0};
+    std::atomic<std::uint64_t> flush_kind_file_dirty{0};
+    std::atomic<std::uint64_t> flush_kind_file_clean{0};
+    std::atomic<std::uint64_t> flush_kind_delete_pending{0};
+    // 2.0 perf diagnostics: why fresh-file cohort admission accepted or refused.
+    std::array<std::atomic<std::uint64_t>, 20> fresh_cohort_reasons{};
+    // Why a manifest rename was or was not WAL-accepted (ManifestRenameReason).
+    std::array<std::atomic<std::uint64_t>, 20> rename_deferral_reasons{};
     PerfCounter perf_read_directory;
+    PerfCounter perf_get_dir_info_by_name;
     PerfCounter perf_ensure_directory_loaded;
     PerfCounter perf_merge_committed_inodes;
     PerfCounter perf_commit_native;
@@ -2488,6 +2192,8 @@ struct MountContext
     PerfCounter perf_metadata_mutex_hold;
     PerfCounter perf_payload_spool_append;
     PerfCounter perf_wal_append;
+    PerfCounter perf_manifest_accept_total;  // coordinator call for one deferred acceptance
+    PerfCounter perf_manifest_accept_hook;   // WAL hook part of that call
     PerfCounter perf_acceptance_wait;
     PerfCounter perf_cleanup_stage;
     PerfCounter perf_post_checkpoint_hydration;
@@ -2518,12 +2224,12 @@ struct MountContext
     NativeCommitOriginCounter perf_commit_origin_manifest_write;
     NativeCommitOriginCounter perf_commit_origin_manifest_rename;
     NativeCommitOriginCounter perf_commit_origin_other;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     mutable std::mutex metadata_mutex;
     // Readers may perform bounded device I/O concurrently, but a committed
     // checkpoint must not change or reuse the snapshotted physical extents
     // until every reader using them has finished.
     mutable std::shared_mutex committed_read_gate;
+    ReadAhead read_ahead;
     mutable std::mutex commit_mutex;
     std::vector<apfsaccess::rw::MetadataStore::CommittedInodeChange> last_committed_inode_changes;
     std::unordered_map<std::uint64_t, std::optional<UINT32>> last_committed_windows_attributes;
@@ -2536,6 +2242,7 @@ struct MountContext
     mutable std::mutex deferred_commit_mutex;
     std::condition_variable deferred_commit_cv;
     std::thread deferred_commit_thread;
+    WrittenFiles<std::shared_ptr<Node>> written_files;
     bool deferred_commit_thread_stop = false;
     bool deferred_commit_worker_done = true;
     std::uint64_t deferred_commit_stop_generation = 0;
@@ -2543,6 +2250,8 @@ struct MountContext
     std::chrono::steady_clock::time_point deferred_commit_deadline{};
     std::uint64_t deferred_commit_deadline_tick_ms = 0;
     std::uint64_t deferred_commit_first_request_tick_ms = 0;
+    // Journal size when the current deferred window opened (journal pressure).
+    std::uint64_t deferred_wal_window_start_bytes = 0;
     std::uint64_t deferred_commit_burst_count = 0;
     std::uint64_t deferred_commit_requested_target = 0;
     std::uint64_t deferred_commit_completed_target = 0;
@@ -2556,54 +2265,22 @@ struct MountContext
     std::atomic<std::uint64_t> deferred_close_commit_count{0};
     std::atomic<std::uint64_t> deferred_commit_worker_claim_attempt_count{0};
     std::atomic<std::uint64_t> deferred_commit_worker_mutex_contention_count{0};
-    std::atomic<std::uint32_t> grouped_acceptance_waiting_participants{0};
-    std::atomic<std::uint64_t> grouped_acceptance_batch_count{0};
-    std::atomic<std::uint64_t> grouped_acceptance_participant_count{0};
-    std::atomic<std::uint64_t> grouped_acceptance_max_cohort_size{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_target{0};
-    std::atomic<std::uint64_t> grouped_acceptance_next_generation{1};
-    std::atomic<std::uint64_t> grouped_acceptance_rollover_count{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_rollover_required_sequence{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_rollover_result_sequence{0};
-    std::atomic<std::uint32_t> grouped_acceptance_last_failure_reason{
-        static_cast<std::uint32_t>(GroupedDeferredAcceptanceFailureReason::None)};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_transaction_id{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_required_sequence{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_batch_required_sequence{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_result_sequence{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_observed_transaction_id{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_observed_accepted_sequence{0};
-    std::atomic<std::uint64_t> grouped_acceptance_last_failure_batch_generation{0};
-    std::atomic<bool> grouped_acceptance_last_failure_batch_sealed{false};
-    std::vector<std::weak_ptr<NativeCloneTicketState>> clone_tickets;
-    std::vector<std::weak_ptr<NativeHardLinkTicketState>> hardlink_tickets;
-    std::unordered_set<OpenContext*> hardlink_live_opens;
-    bool hardlink_open_census_complete = true;
-    std::atomic<std::uint32_t> hardlink_payload_opens_inflight{0};
-    std::string hardlink_last_error;
     mutable std::mutex tx_mutex;
     std::unique_ptr<apfsaccess::rw::TransactionManager> tx_manager;
+    std::chrono::milliseconds journal_write_behind_limit = kJournalWriteBehindLimit;
     std::filesystem::path tx_journal_file;
     std::unique_ptr<apfsaccess::rw::PayloadSpool> payload_spool;
     std::string payload_spool_volume_identity;
-    std::unique_ptr<apfsaccess::fshost::NativeRawSnapshotStartupEvidence> raw_snapshot_startup_evidence;
-    std::unique_ptr<backup_held_mount::State> backup_held;
-    std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeAuthority> raw_snapshot_authority;
-    bool raw_snapshot_startup_admitted = false;
-    bool raw_snapshot_host_write_paused = false;
-    std::uint64_t raw_snapshot_restart_sequence = 0;
-    std::uint64_t raw_snapshot_completion_xid = 0;
-    // Original typed receipt retained by this owner until host marker completion.
-    std::optional<apfsaccess::rw::NativeSnapshotIntent> snapshot_recovery_completion_intent;
-    apfsaccess::rw::BlockDevice::StableImageIdentity snapshot_recovery_completion_source{};
-    std::uint64_t snapshot_recovery_completion_sequence = 0;
-    std::uint64_t snapshot_recovery_completion_clean_generation = 0;
     // Borrowed session store. Legacy single-volume mode owns it via
     // owned_metadata_store; container sessions borrow the coordinator-owned
     // session (same object the coordinator commits; never commit directly in
     // manifest mode -- use CommitManifestMutations).
     apfsaccess::rw::MetadataStore* metadata_store = nullptr;
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+    std::shared_ptr<apfsaccess::catalog::ContainerMountCoordinator> test_session_owner;
+#endif
     std::unique_ptr<apfsaccess::rw::MetadataStore> owned_metadata_store;
+    std::unique_ptr<apfsaccess::rw::DriveUse> snapshot_use;
     // Scoped to startup replay and invoked only under metadata_mutex.
     std::function<bool(apfsaccess::rw::MetadataStore::PayloadIdentity,
         std::uint64_t, std::span<std::byte>)> accepted_replay_payload_reader;
@@ -2643,28 +2320,18 @@ struct MountContext
     bool test_forced_native_mutations_content_only = false;
     std::uint32_t test_native_commit_attempt_count = 0;
     std::uint64_t test_native_commit_started_tick_ms = 0;
-    std::uint32_t test_grouped_acceptance_window_ms = 0;
-    bool test_force_grouped_acceptance_flush_failure = false;
     bool test_force_recovery_marker_finalize_failure = false;
-    bool test_force_snapshot_marker_readback_failure = false;
-    bool test_force_snapshot_resume_failure = false;
     std::atomic<bool> test_pause_after_recovery_marker_arm{false};
     std::atomic<bool> test_recovery_marker_arm_paused{false};
     std::atomic<bool> test_release_recovery_marker_arm{false};
-    std::uint32_t test_grouped_acceptance_failure_recovery_count = 0;
     std::function<void()> test_before_deferred_atime_publish;
     bool test_throw_deferred_worker_exception_after_claim = false;
-    std::atomic<bool> test_pause_deferred_worker_after_wal_flush{false};
-    std::atomic<bool> test_deferred_worker_paused_after_wal_flush{false};
-    std::atomic<bool> test_release_deferred_worker_after_wal_flush{false};
     std::atomic<bool> test_pause_runtime_transition{false};
     std::atomic<bool> test_runtime_transition_paused{false};
     std::atomic<bool> test_release_runtime_transition{false};
 #endif
-#endif
 };
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 // These capabilities belong only to the executing worker thread. A foreground
 // waiter cannot inherit permission to cross Stop from context-wide drain state.
 thread_local MountContext* deferred_commit_worker_context = nullptr;
@@ -2711,10 +2378,6 @@ std::vector<apfsaccess::rw::MetadataStore::MutationRequest> DrainManifestRequest
     MountContext* context)
 {
     std::vector<apfsaccess::rw::MetadataStore::MutationRequest> drained;
-    if (!IsManifestSession(context))
-    {
-        return drained;
-    }
     std::lock_guard<std::mutex> lock(context->manifest_queue_mutex);
     drained.swap(context->manifest_queued_requests);
     return drained;
@@ -2738,6 +2401,19 @@ void RestoreManifestRequests(
     context->manifest_queued_requests = std::move(requests);
 }
 
+// True when a drained manifest batch is exactly the one Delete the closing
+// handle expects. Anything else (children, mixed work, another path) keeps
+// the synchronous publication path.
+bool ManifestRequestsAreSingleDelete(
+    const std::vector<apfsaccess::rw::MetadataStore::MutationRequest>& requests,
+    const std::wstring& path)
+{
+    return requests.size() == 1 &&
+        requests.front().operation == apfsaccess::rw::MetadataStore::MutationOperation::Delete &&
+        requests.front().path == path &&
+        requests.front().secondary_path.empty();
+}
+
 struct ManifestCommitOutcome
 {
     apfsaccess::rw::MetadataStore::CommitStatus status =
@@ -2748,6 +2424,7 @@ struct ManifestCommitOutcome
     std::wstring recovery_reason;
     bool recovery_required = false;
     bool clean_prepublication_refusal = false;
+    bool save_accepted_work_first = false;
     bool accepted_without_publication = false;
     std::optional<apfsaccess::rw::MetadataStore::MutationStatus> mutation_staging_status;
     std::optional<apfsaccess::catalog::ContainerMutationStagingFailure> mutation_staging_failure;
@@ -2832,13 +2509,13 @@ ManifestCommitOutcome CommitManifestMutations(
     outcome.recovery_reason = result.commit_recovery_reason;
     outcome.recovery_required = result.commit_recovery_required;
     outcome.clean_prepublication_refusal = result.clean_prepublication_refusal;
+    outcome.save_accepted_work_first = result.save_accepted_work_first;
     outcome.accepted_without_publication = result.accepted_without_publication;
     outcome.mutation_staging_status = result.mutation_staging_status;
     outcome.mutation_staging_failure = std::move(result.mutation_staging_failure);
     outcome.staged_identities = std::move(result.staged_identities);
     return outcome;
 }
-#endif
 
 ReportedVolumeInfoSnapshot CaptureReportedVolumeInfo(const MountContext& context)
 {
@@ -2848,7 +2525,6 @@ ReportedVolumeInfoSnapshot CaptureReportedVolumeInfo(const MountContext& context
         result = {context.reported_allocation_unit_bytes,
             context.reported_total_size_bytes, context.reported_free_size_bytes};
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (context.use_container_shared_space)
     {
         const auto space = apfsaccess::catalog::LookupContainerSharedSpace(
@@ -2858,7 +2534,6 @@ ReportedVolumeInfoSnapshot CaptureReportedVolumeInfo(const MountContext& context
         result.free_size_bytes = space ? std::optional<std::uint64_t>{space->available_bytes} : std::nullopt;
         if (space) result.allocation_unit_bytes = space->allocation_unit_bytes;
     }
-#endif
     return result;
 }
 
@@ -2934,11 +2609,9 @@ void TraceMove(MountContext* c, const std::wstring& message)
     out << L" " << message << std::endl;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 bool MergeCommittedInodeStateIntoNodeIndex(MountContext* c);
 bool MergeLastCommittedInodeChangesIntoNodeIndex(MountContext* c);
 bool MergeCommittedDirectoryChildrenIntoNodeIndex(MountContext* c, const std::shared_ptr<Node>& dir);
-#endif
 
 void AppendNativeMutationFailureJson(std::ostream& out, MountContext& context);
 
@@ -2948,11 +2621,6 @@ bool WriteHostStatusFileLocked(
     std::optional<std::uint64_t> last_commit_xid = std::nullopt,
     bool terminal = false
 );
-
-#include "FusionMountStatus.h"
-#include "SystemDataMountStatus.h"
-#include "BackupImageMountStatus.h"
-#include "BackupHeldMountStatus.h"
 
 bool WriteHostStatusFile(MountContext& context);
 
@@ -3110,16 +2778,10 @@ void WriteCallbackWatchdogFile(MountContext& context, const std::wstring& diagno
              << ",\"activeCallback\":\"" << EscapeJson(active_name)
              << "\",\"lastCallback\":\"" << EscapeJson(last_name) << "\""
              << ",\"tickMs\":" << GetTickCount64();
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto encrypted_failure=context.encrypted ? context.encrypted->CachedFailureStatus() :
         encrypted_mount::State::FailureStatus{"None",0};
     contents << ",\"encryptedFailureReason\":\"" << encrypted_failure.reason
-             << "\",\"encryptedFailureTickMs\":" << encrypted_failure.tick_ms
-             << ",\"encryptedNoProgressMs\":" << encrypted_mount::OperationDeadline::interval_ms
-             << ",\"encryptedCallbackAbsoluteMs\":" << encrypted_mount::OperationDeadline::absolute_interval_ms
-             << ",\"encryptedCompletedBarriers\":" << (context.encrypted ? context.encrypted->completed_barriers.load() : 0)
-             << ",\"encryptedPublicationBarriers\":" << (context.encrypted ? context.encrypted->publication_barriers.load() : 0);
-#endif
+             << "\",\"encryptedFailureTickMs\":" << encrypted_failure.tick_ms;
     contents << ",\"operations\":[";
     bool first_operation = true;
     for (const auto& [thread, operation] : operations)
@@ -3270,6 +2932,8 @@ void WriteShutdownStageFile(MountContext& context, const char* stage)
     AppendPerfCounterJson(contents, "close", context.perf_close);
     contents << ",";
     AppendPerfCounterJson(contents, "readDirectory", context.perf_read_directory);
+    contents << ",";
+    AppendPerfCounterJson(contents, "getDirInfoByName", context.perf_get_dir_info_by_name);
     contents << ",";
     AppendPerfCounterJson(contents, "getVolumeInfo", context.perf_get_volume_info);
     contents << ",";
@@ -3476,13 +3140,10 @@ bool IsExactRootCreateName(const FSP_FSCTL_TRANSACT_REQ& request) noexcept
 bool IsCachedRootObservationRequest(const MountContext& context, const FSP_FILE_SYSTEM& fs,
     const FSP_FSCTL_TRANSACT_REQ& request) noexcept
 {
-#ifndef APFSACCESS_HAS_RW_ENGINE
-    return false;
-#else
     const bool encrypted_cache = context.args.encrypted.enabled && context.encrypted &&
         context.encrypted->root_attributes.load(std::memory_order_acquire) != 0;
     if ((!IsManifestSession(&context) && !encrypted_cache) ||
-        (context.args.encrypted.enabled && !encrypted_cache) || context.args.fusion.enabled ||
+        (context.args.encrypted.enabled && !encrypted_cache) ||
         context.args.snapshot_xid || !context.args.snapshot_name.empty() ||
         fs.OpGuardStrategy != FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE ||
         request.Size < offsetof(FSP_FSCTL_TRANSACT_REQ, Buffer)) return false;
@@ -3499,7 +3160,6 @@ bool IsCachedRootObservationRequest(const MountContext& context, const FSP_FILE_
         ((create.DesiredAccess | create.GrantedAccess) & ~read_access) == 0 &&
         !create.OpenTargetDirectory && !create.NamedStream && !create.Ea.Size &&
         !create.SecurityDescriptor.Size && !create.AllocationSize;
-#endif
 }
 
 struct RootObservationGuardBypass
@@ -3614,37 +3274,15 @@ void InstallOperationDiagnostics(FSP_FILE_SYSTEM* fs)
     fs->LeaveOperation = ObserveOperationLeave;
 }
 
-struct NativeHardLinkPayloadOpenScope
+void ShareMutationGate(const std::vector<MountContext*>& volumes)
 {
-    explicit NativeHardLinkPayloadOpenScope(MountContext* context) : context_(context)
-    {
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        if (!context_) return;
-        auto count = context_->hardlink_payload_opens_inflight.load(std::memory_order_relaxed);
-        while (count < 65536)
-            if (context_->hardlink_payload_opens_inflight.compare_exchange_weak(count, count + 1,
-                std::memory_order_acq_rel, std::memory_order_relaxed)) { acquired_ = true; break; }
-#else
-        acquired_ = true;
-#endif
-    }
-    ~NativeHardLinkPayloadOpenScope()
-    {
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        if (acquired_) context_->hardlink_payload_opens_inflight.fetch_sub(1, std::memory_order_release);
-#endif
-    }
-    NativeHardLinkPayloadOpenScope(const NativeHardLinkPayloadOpenScope&) = delete;
-    NativeHardLinkPayloadOpenScope& operator=(const NativeHardLinkPayloadOpenScope&) = delete;
-    bool Acquired() const { return acquired_; }
-private:
-    MountContext* context_;
-    bool acquired_ = false;
-};
+    if (volumes.size() < 2) return;
+    const auto gate = volumes.front()->mutation_gate;
+    gate->shared.store(true, std::memory_order_release);
+    for (auto* volume : volumes) volume->mutation_gate = gate;
+}
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-std::function<void(OpenContext*)> g_hardlink_before_open_accounting;
-#endif
+void SaveBeforeChangeIfDue(MountContext* c);
 
 struct MutationCallbackScope
 {
@@ -3668,21 +3306,21 @@ struct MutationCallbackScope
         if (context_)
         {
             LatencySpan wait(TraceFor(context_), "mutation.wait", {track_foreground_, try_lock});
-            if (try_lock)
+            auto& gate = *context_->mutation_gate;
+            lock_ = std::unique_lock<std::mutex>(gate.mutex, std::defer_lock);
+            if (!try_lock)
             {
-                lock_ = std::unique_lock<std::mutex>(
-                    context_->mutation_callback_mutex,
-                    std::defer_lock);
-                (void)lock_.try_lock();
+                gate.Enter(lock_, context_);
             }
-            else
+            else if (!gate.TurnIsTaken(context_) && lock_.try_lock())
             {
-                lock_ = std::unique_lock<std::mutex>(context_->mutation_callback_mutex);
+                gate.Entered(context_);
             }
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (lock_.owns_lock())
+            {
                 context_->manifest_preaccept_failure_status.store(STATUS_SUCCESS, std::memory_order_release);
-#endif
+                if (!try_lock) SaveBeforeChangeIfDue(context_);
+            }
         }
         if (lock_.owns_lock()) hold_.emplace(TraceFor(context_), "mutation.hold", std::array<std::uint64_t, 6>{track_foreground_});
         if (context_ && lock_wait_started != std::chrono::steady_clock::time_point{})
@@ -3693,6 +3331,7 @@ struct MutationCallbackScope
 
     ~MutationCallbackScope()
     {
+        if (lock_.owns_lock()) context_->mutation_gate->Left();
         if (track_foreground_ && context_)
         {
             context_->last_foreground_mutation_tick_ms.store(
@@ -3704,27 +3343,6 @@ struct MutationCallbackScope
             {
                 RequestCallbackStatusPublish(context_);
             }
-        }
-    }
-
-    void Unlock()
-    {
-        if (lock_.owns_lock())
-        {
-            hold_.reset();
-            lock_.unlock();
-        }
-    }
-
-    void Lock()
-    {
-        if (context_ && !lock_.owns_lock())
-        {
-            {
-                LatencySpan wait(TraceFor(context_), "mutation.relock");
-                lock_.lock();
-            }
-            hold_.emplace(TraceFor(context_), "mutation.hold", std::array<std::uint64_t, 6>{track_foreground_});
         }
     }
 
@@ -3824,16 +3442,13 @@ private:
 
 bool IsMutationWriteEnabled(const MountContext* c);
 NTSTATUS HandleMutationWriteDisabled(MountContext* c, const wchar_t* operation);
-std::shared_ptr<Node> TryGetNodeLocked(MountContext* c, const std::wstring& path);
 std::shared_ptr<Node> FindNodeNormalized(MountContext* c, const std::wstring& normalized_path);
 std::shared_ptr<Node> TryGetVisibleNodeLockedNormalized(MountContext* c, const std::wstring& normalized_path);
 bool HasBlockedRecoveryEvidence(const MountContext& context);
 std::string WideToUtf8(const std::wstring& in);
 std::string EscapeJson(const std::string& value);
-#ifdef APFSACCESS_HAS_RW_ENGINE
 void RefreshReportedVolumeInfoFromMetadata(MountContext& ctx);
 void ConfigureVolumeParamsForExplorer(MountContext& ctx, const FILETIME& now, FSP_FSCTL_VOLUME_PARAMS& vp);
-#endif
 
 std::atomic<bool> g_exit{false};
 
@@ -3938,140 +3553,9 @@ bool TryUtf8ToWideStrict(const std::string& input, std::wstring& output)
         output.data(), required) == required;
 }
 
-std::wstring QuoteArg(const std::wstring& arg)
-{
-    if (arg.empty())
-    {
-        return L"\"\"";
-    }
-    if (arg.find_first_of(L" \t\"") == std::wstring::npos)
-    {
-        return arg;
-    }
-    std::wstring out = L"\"";
-    int bs = 0;
-    for (wchar_t ch : arg)
-    {
-        if (ch == L'\\')
-        {
-            ++bs;
-            continue;
-        }
-        if (ch == L'"')
-        {
-            out.append((size_t)(bs * 2 + 1), L'\\');
-            out.push_back(ch);
-            bs = 0;
-            continue;
-        }
-        out.append((size_t)bs, L'\\');
-        bs = 0;
-        out.push_back(ch);
-    }
-    out.append((size_t)(bs * 2), L'\\');
-    out.push_back(L'"');
-    return out;
-}
-
-std::wstring BuildCommandLine(const std::wstring& exe, const std::vector<std::wstring>& args)
-{
-    std::wstring cmd = QuoteArg(exe);
-    for (const auto& a : args)
-    {
-        cmd.push_back(L' ');
-        cmd += QuoteArg(a);
-    }
-    return cmd;
-}
-
-bool RunProcessCapture(const std::wstring& exe, const std::vector<std::wstring>& args, std::string& output, DWORD& exit_code)
-{
-    output.clear();
-    exit_code = (DWORD)-1;
-
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE rp = nullptr, wp = nullptr;
-    if (!CreatePipe(&rp, &wp, &sa, 0))
-    {
-        return false;
-    }
-    SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = wp;
-    si.hStdError = wp;
-
-    PROCESS_INFORMATION pi{};
-    auto cmd = BuildCommandLine(exe, args);
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(wp);
-    if (!ok)
-    {
-        CloseHandle(rp);
-        return false;
-    }
-
-    char buf[4096];
-    DWORD read = 0;
-    while (ReadFile(rp, buf, sizeof(buf), &read, nullptr) && read > 0)
-    {
-        output.append(buf, buf + read);
-    }
-    CloseHandle(rp);
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
-bool RunProcessToFile(const std::wstring& exe, const std::vector<std::wstring>& args, const std::filesystem::path& file, DWORD& exit_code)
-{
-    exit_code = (DWORD)-1;
-    std::filesystem::create_directories(file.parent_path());
-    HANDLE fh = CreateFileW(file.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh == INVALID_HANDLE_VALUE)
-    {
-        return false;
-    }
-    HANDLE nh = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (nh == INVALID_HANDLE_VALUE)
-    {
-        CloseHandle(fh);
-        return false;
-    }
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = fh;
-    si.hStdError = nh;
-    PROCESS_INFORMATION pi{};
-    auto cmd = BuildCommandLine(exe, args);
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(fh);
-    CloseHandle(nh);
-    if (!ok)
-    {
-        return false;
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
-}
-
 std::wstring NormalizePath(const std::wstring& in)
 {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_normalize_path_call_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_normalize_path_call_count_for_test, 1);
     if (in.empty())
     {
         return L"\\";
@@ -4381,11 +3865,6 @@ bool CallbackFileNameIsStream(const std::wstring& retained_normalized_path, PCWS
     return SplitNamedStreamPath(file_name).is_named_stream;
 }
 
-bool LooksLikeNamedStreamArtifactName(const std::wstring& name)
-{
-    return SplitNamedStreamPath(L"\\" + name).is_named_stream;
-}
-
 bool LooksLikeNamedStreamArtifactNameFromLeaf(const std::wstring& leaf_name)
 {
     if (leaf_name.empty())
@@ -4430,11 +3909,6 @@ bool IsDescendantPathNormalized(const std::wstring& candidate_path, const std::w
     return candidate_key.rfind(ancestor_prefix, 0) == 0;
 }
 
-bool IsDescendantPath(const std::wstring& candidate_path, const std::wstring& ancestor_path)
-{
-    return IsDescendantPathNormalized(NormalizePath(candidate_path), NormalizePath(ancestor_path));
-}
-
 bool IsDescendantPathNormalized(
     const MountContext* context,
     const std::wstring& candidate_path,
@@ -4463,14 +3937,14 @@ bool IsRecycleBinPathNormalized(const std::wstring& path)
            key.rfind(std::wstring(kRecycleBinRoot) + L"\\", 0) == 0;
 }
 
-bool IsRecycleBinPath(const std::wstring& path)
-{
-    return IsRecycleBinPathNormalized(NormalizePath(path));
-}
-
 constexpr UINT32 kPersistedWindowsAttributeMask = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
     FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 static_assert(kPersistedWindowsAttributeMask == apfsaccess::rw::windows_metadata::PersistedAttributeMask);
+// What Windows notes about how the source of a copy was stored. The copy holds ordinary bytes, so these are
+// accepted and forgotten; refusing them would make Explorer leave out sparse disk images and cloud files.
+constexpr UINT32 kForgottenWindowsAttributeMask = FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_OFFLINE |
+    FILE_ATTRIBUTE_INTEGRITY_STREAM | FILE_ATTRIBUTE_NO_SCRUB_DATA | FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED |
+    FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 constexpr char kWindowsAttributesName[] = "com.apfsaccess.windows.attributes";
 constexpr wchar_t kWindowsAttributesNameWide[] = L"com.apfsaccess.windows.attributes";
 constexpr char kWindowsSymlinkKindName[] = "com.apfsaccess.windows.symlink-kind";
@@ -5107,7 +4581,6 @@ std::wstring SanitizeFileComponent(std::wstring value)
     return value;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 std::filesystem::path BuildLegacyPayloadSpoolSessionRoot(
     const Arguments& args,
     const std::filesystem::path& base_root)
@@ -5130,13 +4603,12 @@ std::filesystem::path BuildPayloadSpoolSessionRoot(
 {
     if (!args.recovery_identity.empty())
     {
-        return (args.backup_image.enabled ? std::filesystem::path(args.backup_image.journal_root) / L"spool" : base_root) /
+        return base_root /
             BuildRecoveryStorageKey(args);
     }
 
     return BuildLegacyPayloadSpoolSessionRoot(args, base_root);
 }
-#endif
 
 bool IsWriteBackendMode(const std::wstring& value, const wchar_t* expected)
 {
@@ -5230,6 +4702,13 @@ bool HasOpenMutationIntent(UINT32 granted_access, UINT32 create_options)
     // Delete-on-close mutates namespace state even when requested access bits are
     // minimal; treat it as mutation intent for shutdown-drain and write-mode gates.
     return (create_options & FILE_DELETE_ON_CLOSE) != 0;
+}
+
+bool CacheFileIsMissing(const std::filesystem::path& path)
+{
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const auto error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
 bool HasPayloadWriteIntent(const OpenContext* open_ctx)
@@ -5773,34 +5252,6 @@ bool RecoveryMarkerFastPathFileIsPresent(const std::filesystem::path& marker_pat
 bool PersistRecoveryMarkerState(MountContext* context, const std::filesystem::path& marker_path, const RecoveryMarkerState& state)
 {
     ScopedPerfTimer perf_scope(context ? &context->perf_recovery_marker : nullptr);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (context && context->args.backup_held.enabled)
-    {
-        auto* owner = context->backup_held ? context->backup_held->census.get() : nullptr;
-        if (!owner || !state.last_commit_xid || !owner->OwnsMarkerPath(marker_path.wstring())) return false;
-        std::string error;
-        const bool persisted = state.dirty ? owner->BeforeMutation(*state.last_commit_xid, error)
-            : owner->CompleteRecovery(*state.last_commit_xid, error);
-        if (!persisted) { context->backup_held->error = error; return false; }
-        context->last_recovery_marker_dirty = state.dirty;
-        context->last_recovery_marker_commit_xid = state.last_commit_xid;
-        return true;
-    }
-    if (context && context->args.enable_raw_snapshots)
-    {
-        auto* owner = context->raw_snapshot_startup_evidence.get();
-        if (!owner || !owner->OwnsMarkerPath(marker_path.wstring())) return false;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        if (context->test_force_recovery_marker_finalize_failure) return false;
-#endif
-        const auto bytes = std::string("dirty=") + (state.dirty ? "1" : "0") +
-            "\nlastCommitXid=" + (state.last_commit_xid ? std::to_string(*state.last_commit_xid) : "") + "\n";
-        if (!owner->PersistOwnedMarker(std::as_bytes(std::span(bytes)))) return false;
-        context->last_recovery_marker_dirty = state.dirty;
-        context->last_recovery_marker_commit_xid = state.last_commit_xid;
-        return true;
-    }
-#endif
     if (context &&
         context->last_recovery_marker_dirty.has_value() &&
         context->last_recovery_marker_dirty.value() == state.dirty &&
@@ -5901,10 +5352,7 @@ bool PersistRecoveryMarkerState(MountContext* context, const std::filesystem::pa
         {
             ResetRecoveryMarkerCache(context);
         }
-        if (!MoveFileExW(
-                temp_path.wstring().c_str(),
-                marker_path.wstring().c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        if (!apfsaccess::rw::MoveOver(temp_path, marker_path))
         {
             if (context)
             {
@@ -6136,6 +5584,10 @@ void AppendStagePerformanceCountersJson(std::ostringstream& buffer, const MountC
     buffer << ",";
     AppendPerfCounterJson(buffer, "walAppend", context.perf_wal_append);
     buffer << ",";
+    AppendPerfCounterJson(buffer, "manifestAcceptTotal", context.perf_manifest_accept_total);
+    buffer << ",";
+    AppendPerfCounterJson(buffer, "manifestAcceptHook", context.perf_manifest_accept_hook);
+    buffer << ",";
     AppendPerfCounterJson(buffer, "acceptanceWait", context.perf_acceptance_wait);
     buffer << ",";
     AppendPerfCounterJson(buffer, "cleanupStage", context.perf_cleanup_stage);
@@ -6188,7 +5640,6 @@ void AppendCommitOriginCountersJson(std::ostringstream& buffer, const MountConte
 
 std::wstring ResolveWriteBackendStatus(const MountContext& context)
 {
-    if(context.fusion && context.fusion->write_mode) return context.fusion->Writable() ? L"Native" : L"Disabled";
     if(context.encrypted && context.encrypted->writer) return context.encrypted->Writable() ? L"Native" : L"Disabled";
     if (!context.args.readwrite)
     {
@@ -6208,11 +5659,8 @@ std::wstring ResolveWriteBackendStatus(const MountContext& context)
     return L"Disabled";
 }
 
-bool RequiresCanonicalMutationGate(const Arguments& args);
-
 std::wstring ResolveNativeWriteReadinessStatus(const MountContext& context)
 {
-    if(context.fusion && context.fusion->write_mode) return context.fusion->Writable() ? L"CommitReady" : L"RecoveryMode";
     if(context.encrypted && context.encrypted->writer) return context.encrypted->Writable() ? L"CommitReady" : L"RecoveryMode";
     if (!context.args.readwrite)
     {
@@ -6234,7 +5682,6 @@ std::wstring ResolveNativeWriteReadinessStatus(const MountContext& context)
         return L"Unavailable";
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     {
         std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
         if (!context.metadata_store)
@@ -6247,8 +5694,7 @@ std::wstring ResolveNativeWriteReadinessStatus(const MountContext& context)
             return L"RecoveryMode";
         }
 
-        if (RequiresCanonicalMutationGate(context.args) &&
-            context.metadata_store->IsCommitPathReady() &&
+        if (context.metadata_store->IsCommitPathReady() &&
             !context.metadata_store->IsCanonicalCommitReady())
         {
             return L"MutationReady";
@@ -6269,7 +5715,6 @@ std::wstring ResolveNativeWriteReadinessStatus(const MountContext& context)
             return L"BootstrapReady";
         }
     }
-#endif
 
     return L"Unavailable";
 }
@@ -6286,7 +5731,6 @@ std::wstring ResolveRecoveryReasonStatus(const MountContext& context, bool recov
         return context.runtime_recovery_reason;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store && context.metadata_store->IsRecoveryRequired())
     {
@@ -6296,7 +5740,6 @@ std::wstring ResolveRecoveryReasonStatus(const MountContext& context, bool recov
             return reason;
         }
     }
-#endif
 
     return L"RecoveryActive";
 }
@@ -6320,27 +5763,8 @@ bool IsCanonicalGateFailureReason(const std::wstring& reason)
            !_wcsicmp(reason.c_str(), L"CanonicalCommitNotReady");
 }
 
-bool IsFixtureLegacyFallbackReason(const std::wstring& reason)
-{
-    return !reason.empty() &&
-           !_wcsicmp(reason.c_str(), L"FixtureLegacyFallbackActive");
-}
-
-bool IsFixtureCompatibilityPathReason(const std::wstring& reason)
-{
-    return !reason.empty() &&
-           !_wcsicmp(reason.c_str(), L"FixtureCompatibilityPathActive");
-}
-
-bool IsScaffoldCommitBlobReason(const std::wstring& reason)
-{
-    return !reason.empty() &&
-           !_wcsicmp(reason.c_str(), L"ScaffoldCommitBlobActive");
-}
-
 std::wstring ResolveNativeWriteCommitModelStatus(const MountContext& context)
 {
-    if(context.fusion && context.fusion->write_mode) return L"CanonicalApfsCheckpoint";
     if(context.encrypted && context.encrypted->writer) return L"CanonicalApfsCheckpoint";
     if (context.args.snapshot_xid) return L"None";
     if (!context.args.readwrite)
@@ -6354,7 +5778,6 @@ std::wstring ResolveNativeWriteCommitModelStatus(const MountContext& context)
         return L"ScaffoldCheckpoint";
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store &&
         context.metadata_store->ActiveCommitModel() ==
@@ -6362,14 +5785,12 @@ std::wstring ResolveNativeWriteCommitModelStatus(const MountContext& context)
     {
         return L"CanonicalApfsCheckpoint";
     }
-#endif
 
     return L"ScaffoldCheckpoint";
 }
 
 std::wstring ResolveNativeWriteValidationStateStatus(const MountContext& context)
 {
-    if(context.fusion && context.fusion->write_mode) return L"CanonicalImageValidated";
     if(context.encrypted && context.encrypted->writer) return L"CanonicalImageValidated";
     if (context.args.snapshot_xid) return L"NotApplicable";
     if (!context.args.readwrite)
@@ -6383,7 +5804,6 @@ std::wstring ResolveNativeWriteValidationStateStatus(const MountContext& context
         return L"Scaffold";
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     {
         std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
         if (context.metadata_store)
@@ -6404,104 +5824,12 @@ std::wstring ResolveNativeWriteValidationStateStatus(const MountContext& context
             }
         }
     }
-#endif
 
     return L"Scaffold";
 }
 
-bool ResolveFixtureLegacyFallbackStatus(const MountContext& context)
-{
-    if (!context.args.readwrite)
-    {
-        return false;
-    }
-
-    const auto write_backend = ResolveWriteBackendStatus(context);
-    if (_wcsicmp(write_backend.c_str(), L"Native") != 0)
-    {
-        // Preserve explicit fail-closed fixture fallback reasons after native
-        // runtime downgrades write backend to Disabled.
-        if (IsFixtureLegacyFallbackReason(context.runtime_recovery_reason))
-        {
-            return true;
-        }
-        return false;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
-    if (context.metadata_store)
-    {
-        return context.metadata_store->IsFixtureLegacyFallbackActive();
-    }
-#endif
-
-    return false;
-}
-
-bool ResolveFixtureCompatibilityPathStatus(const MountContext& context)
-{
-    if (!context.args.readwrite)
-    {
-        return false;
-    }
-
-    const auto write_backend = ResolveWriteBackendStatus(context);
-    if (_wcsicmp(write_backend.c_str(), L"Native") != 0)
-    {
-        // Preserve explicit compatibility-path fail-closed reasons after
-        // native runtime downgrade.
-        if (IsFixtureCompatibilityPathReason(context.runtime_recovery_reason))
-        {
-            return true;
-        }
-        return false;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
-    if (context.metadata_store)
-    {
-        return context.metadata_store->IsFixtureCompatibilityPathActive();
-    }
-#endif
-
-    return false;
-}
-
-bool ResolveUsesScaffoldCommitBlobStatus(const MountContext& context)
-{
-    if (!context.args.readwrite)
-    {
-        return false;
-    }
-
-    const auto write_backend = ResolveWriteBackendStatus(context);
-    if (_wcsicmp(write_backend.c_str(), L"Native") != 0)
-    {
-        // Preserve scaffold commit-blob fail-closed reason visibility after
-        // native runtime downgrade.
-        if (IsScaffoldCommitBlobReason(context.runtime_recovery_reason))
-        {
-            return true;
-        }
-        return false;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
-    if (context.metadata_store)
-    {
-        return context.metadata_store->UsesScaffoldCommitBlob();
-    }
-#endif
-
-    return false;
-}
-
 std::optional<bool> ResolveCanonicalPathActiveStatus(const MountContext& context)
 {
-    if(context.fusion && context.fusion->write_mode) return context.fusion->Writable();
     if(context.encrypted && context.encrypted->writer) return context.encrypted->Writable();
     if (!context.args.readwrite)
     {
@@ -6521,13 +5849,11 @@ std::optional<bool> ResolveCanonicalPathActiveStatus(const MountContext& context
         return std::nullopt;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->IsProductionCanonicalPathActive();
     }
-#endif
 
     return std::nullopt;
 }
@@ -6549,7 +5875,6 @@ std::wstring ResolveCanonicalGateFailureStatus(const MountContext& context)
         return L"";
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
@@ -6565,7 +5890,6 @@ std::wstring ResolveCanonicalGateFailureStatus(const MountContext& context)
             return recovery_reason;
         }
     }
-#endif
 
     if (IsCanonicalGateFailureReason(context.runtime_recovery_reason))
     {
@@ -6575,172 +5899,89 @@ std::wstring ResolveCanonicalGateFailureStatus(const MountContext& context)
     return L"";
 }
 
-std::optional<bool> ResolveReplayCheckpointCandidatePresentStatus(const MountContext& context)
-{
-    if (!context.args.readwrite)
-    {
-        return std::nullopt;
-    }
-
-    const auto write_backend = ResolveWriteBackendStatus(context);
-    if (_wcsicmp(write_backend.c_str(), L"Native") != 0)
-    {
-        return std::nullopt;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
-    if (context.metadata_store)
-    {
-        return context.metadata_store->LastReplayCheckpointCandidatePresent();
-    }
-#endif
-
-    return std::nullopt;
-}
-
-std::optional<bool> ResolveReplayCheckpointPendingWindowStatus(const MountContext& context)
-{
-    if (!context.args.readwrite)
-    {
-        return std::nullopt;
-    }
-
-    const auto write_backend = ResolveWriteBackendStatus(context);
-    if (_wcsicmp(write_backend.c_str(), L"Native") != 0)
-    {
-        return std::nullopt;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
-    if (context.metadata_store)
-    {
-        return context.metadata_store->LastReplayCheckpointPendingWindow();
-    }
-#endif
-
-    return std::nullopt;
-}
-
 std::string ResolveCommitStageStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastCommitStage();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::wstring ResolveCommitFailureReasonStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastCommitFailureReason();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::wstring ResolveCommitFailureDetailStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastCommitFailureDetail();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::optional<std::uint64_t> ResolveCommitFailureObjectIdStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastCommitFailureObjectId();
     }
-#else
-    (void)context;
-#endif
     return std::nullopt;
 }
 
 std::string ResolveReplayStageStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastReplayStage();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::string ResolveCommitBlobMagicStatus(const MountContext& context)
 {
     if (context.args.snapshot_xid) return {};
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastCommitBlobMagic();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::wstring ResolveIntegrityFailureReasonStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastIntegrityFailureReason();
     }
-#else
-    (void)context;
-#endif
     return {};
 }
 
 std::optional<std::uint64_t> ResolveIntegrityFailureObjectIdStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         return context.metadata_store->LastIntegrityFailureObjectId();
     }
-#else
-    (void)context;
-#endif
     return std::nullopt;
 }
 
 std::wstring ResolveNativeWriteSafetyStateStatus(const MountContext& context)
 {
-    if (context.args.system_data.enabled) return L"CanonicalSystemDataTableReadOnly";
-    if (context.args.fusion.enabled) return context.fusion && context.fusion->write_mode
-        ? context.fusion->Writable() ? L"CanonicalImageValidated" : L"RecoveryBlocked" : L"ImmutableFusionImageSetReadOnly";
     if (context.args.encrypted.enabled) return context.encrypted && context.encrypted->writer
         ? context.encrypted->Writable() ? L"CanonicalImageValidated" : L"RecoveryBlocked"
         : L"ImmutableEncryptedImageReadOnly";
@@ -6810,58 +6051,6 @@ std::wstring ResolveLastRecoveryActionStatus(const MountContext& context)
     return L"RecoveryBlocked";
 }
 
-std::wstring ResolveMetadataRecoveryReasonOrFallback(
-    const MountContext& context,
-    const std::wstring& fallback)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (context.metadata_store)
-    {
-        const auto reason = context.metadata_store->RecoveryReason();
-        if (!reason.empty())
-        {
-            return reason;
-        }
-    }
-#else
-    (void)context;
-#endif
-
-    return fallback;
-}
-
-void RecordVolumeStateBootstrapFailure(MountContext& context)
-{
-    const auto reason = ResolveMetadataRecoveryReasonOrFallback(context, L"VolumeStateLoadFailed");
-
-    if (!context.args.readwrite)
-    {
-        std::wcerr << L"[FsHost] RW engine bootstrap notice: volume state not ready in read-only mode (reason="
-            << reason
-            << L"); native metadata overlay is unavailable, but read-only filesystem enumeration may continue."
-            << std::endl;
-        return;
-    }
-
-    if (HasBlockedRecoveryEvidence(context))
-    {
-        std::wcerr << L"[FsHost] RW engine bootstrap warning: volume state not ready; preserving blocked recovery evidence."
-            << std::endl;
-        return;
-    }
-
-    {
-        std::lock_guard<std::recursive_mutex> runtime_lock(context.runtime_state_mutex);
-        context.recovery_active = true;
-        context.runtime_recovery_reason = reason;
-        context.runtime_last_recovery_action = L"BootstrapVolumeStateUnavailable";
-    }
-    std::wcerr << L"[FsHost] RW engine bootstrap warning: volume state not ready (reason="
-        << reason
-        << L"); native APFS metadata enumeration remains unavailable."
-        << std::endl;
-}
-
 struct NativeDirtyStatus
 {
     std::uint64_t transaction_journal_pending_count = 0;
@@ -6898,10 +6087,7 @@ struct NativeDirtyStatus
 
 NativeDirtyStatus SnapshotNativeDirtyStatus(const MountContext& context)
 {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_native_dirty_status_snapshot_count_for_test;
-#endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
+    COUNT_FOR_TEST(g_native_dirty_status_snapshot_count_for_test, 1);
     std::uint64_t tx_pending = 0;
     std::uint64_t metadata_pending = 0;
     apfsaccess::rw::TransactionManager::DurabilityWatermarks watermarks{};
@@ -6945,12 +6131,8 @@ NativeDirtyStatus SnapshotNativeDirtyStatus(const MountContext& context)
         else if (context.encrypted && context.encrypted->writer)
         {
             const auto status = context.encrypted->writer->CachedStatus();
-            watermarks.accepted_sequence = status.accepted;
-            watermarks.apfs_durable_sequence = status.durable;
-            watermarks.cleanup_sequence = status.cleaned;
-            tx_pending = status.accepted > status.cleaned ? 1 : 0;
-            wal_recovery_state_valid = context.encrypted->writer->CachedPersistenceStateValid() &&
-                !context.encrypted->failed.load();
+            watermarks.accepted_sequence = watermarks.apfs_durable_sequence = watermarks.cleanup_sequence = status.commits;
+            wal_recovery_state_valid = !context.encrypted->failed.load() && status.phase != apfsaccess::catalog::EncryptedImagePhase::Failed;
         }
     }
     {
@@ -7026,14 +6208,6 @@ NativeDirtyStatus SnapshotNativeDirtyStatus(const MountContext& context)
         deferred_commit_last_status,
         deferred_access_time_requested,
     };
-#else
-    NativeDirtyStatus fallback{};
-    const auto admission_state =
-        context.mutation_admission_state.load(std::memory_order_acquire);
-    fallback.shutdown_drain_active = MutationAdmissionIsDraining(admission_state);
-    fallback.in_flight_mutation_callbacks = MutationAdmissionCount(admission_state);
-    return fallback;
-#endif
 }
 
 struct PayloadSpoolStatusCounters
@@ -7074,7 +6248,6 @@ struct PayloadSpoolStatusCounters
 
 PayloadSpoolStatusCounters SnapshotPayloadSpoolStatusCounters(const MountContext& context)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!context.payload_spool)
     {
         return {};
@@ -7114,10 +6287,6 @@ PayloadSpoolStatusCounters SnapshotPayloadSpoolStatusCounters(const MountContext
         counters.index_dirty,
         counters.recovery_required,
     };
-#else
-    (void)context;
-    return {};
-#endif
 }
 
 CallbackStatusSnapshot BuildCallbackStatusSnapshot(
@@ -7295,7 +6464,6 @@ struct NativeMetadataCounts
 {
     std::size_t committed_objects = 0;
     std::size_t committed_inodes = 0;
-    std::size_t committed_btree_records = 0;
     std::size_t committed_allocations = 0;
     std::size_t committed_free_extents = 0;
 };
@@ -7303,19 +6471,14 @@ struct NativeMetadataCounts
 NativeMetadataCounts ResolveNativeMetadataCounts(const MountContext& context)
 {
     NativeMetadataCounts counts{};
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::lock_guard<std::mutex> metadata_lock(context.metadata_mutex);
     if (context.metadata_store)
     {
         counts.committed_objects = context.metadata_store->CommittedObjectCount();
         counts.committed_inodes = context.metadata_store->CommittedInodeCount();
-        counts.committed_btree_records = context.metadata_store->CommittedBtreeRecordCount();
         counts.committed_allocations = context.metadata_store->CommittedAllocationCount();
         counts.committed_free_extents = context.metadata_store->CommittedFreeExtentCount();
     }
-#else
-    (void)context;
-#endif
     return counts;
 }
 
@@ -7427,21 +6590,14 @@ bool WriteHostStatusFileLocked(
     }
     try
     {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        ++g_host_status_file_build_count_for_test;
-#endif
+        COUNT_FOR_TEST(g_host_status_file_build_count_for_test, 1);
         std::ostringstream buffer;
         const auto write_backend = EscapeJson(WideToUtf8(ResolveWriteBackendStatus(context)));
         const auto commit_model = EscapeJson(WideToUtf8(ResolveNativeWriteCommitModelStatus(context)));
         const auto readiness = EscapeJson(WideToUtf8(ResolveNativeWriteReadinessStatus(context)));
         const auto validation_state = EscapeJson(WideToUtf8(ResolveNativeWriteValidationStateStatus(context)));
-        const auto fixture_legacy_fallback_active = ResolveFixtureLegacyFallbackStatus(context);
-        const auto fixture_compatibility_path_active = ResolveFixtureCompatibilityPathStatus(context);
-        const auto uses_scaffold_commit_blob = ResolveUsesScaffoldCommitBlobStatus(context);
         const auto canonical_path_active = ResolveCanonicalPathActiveStatus(context);
         const auto canonical_gate_failure = ResolveCanonicalGateFailureStatus(context);
-        const auto replay_checkpoint_candidate_present = ResolveReplayCheckpointCandidatePresentStatus(context);
-        const auto replay_checkpoint_pending_window = ResolveReplayCheckpointPendingWindowStatus(context);
         const auto commit_stage = ResolveCommitStageStatus(context);
         const auto commit_failure_reason = ResolveCommitFailureReasonStatus(context);
         const auto commit_failure_detail = ResolveCommitFailureDetailStatus(context);
@@ -7478,22 +6634,19 @@ bool WriteHostStatusFileLocked(
         }
         buffer << "{\"volumeLabel\":\"" << EscapeJson(WideToUtf8(context.runtime_volume_label.empty()
             ? context.args.volume : context.runtime_volume_label))
-               << "\"" << FusionStatusJson(context) << SystemDataStatusJson(context) << BackupImageStatusJson(context) << BackupHeldStatusJson(context)
+               << "\""
                << ",\"immutableEncryptedImage\":" << (context.args.encrypted.enabled && context.args.encrypted.write_root.empty() ? "true" : "false")
                << ",\"encryptedHealth\":\"" << (!context.args.encrypted.enabled ? "NotApplicable" :
                    !context.encrypted ? "Locked" : context.encrypted->failed.load()
                        ? context.encrypted->writer ? "FailedReadWrite" : "FailedReadOnly" :
-                   terminal || dirty_status.shutdown_drain_active || context.encrypted->cancelled->load() || encrypted_status.closed
+                   terminal || dirty_status.shutdown_drain_active || context.encrypted->cancelled->load() || encrypted_status.phase == apfsaccess::catalog::EncryptedImagePhase::Closed
                        ? context.encrypted->writer ? "StoppingReadWrite" : "StoppingReadOnly" :
                    context.encrypted->writer ? context.encrypted->Writable() ? "ReadWrite" : "RecoveryRequired" : "ReadOnly")
                << "\",\"encryptedMacPermissionPolicy\":\"" << (context.args.encrypted.enabled ? "PreserveWithoutEnforcement" : "NotApplicable")
                << "\",\"encryptedFailureReason\":\"" << encrypted_failure.reason
                << "\",\"encryptedFailureTickMs\":" << encrypted_failure.tick_ms
                << ",\"encryptedStartupFailureStage\":\"" << context.encrypted_startup_failure_stage << "\""
-               << ",\"encryptedNoProgressMs\":" << encrypted_mount::OperationDeadline::interval_ms
-               << ",\"encryptedCallbackAbsoluteMs\":" << encrypted_mount::OperationDeadline::absolute_interval_ms
-               << ",\"encryptedCompletedBarriers\":" << (context.encrypted ? context.encrypted->completed_barriers.load() : 0)
-               << ",\"encryptedPublicationBarriers\":" << (context.encrypted ? context.encrypted->publication_barriers.load() : 0)
+               << ",\"encryptedStartupError\":\"" << EscapeJson(context.encrypted_startup_error) << "\""
                << ",\"encryptedSourceId\":";
         if (encrypted_writer) buffer << "\"" << EscapeJson(encrypted_writer->SourceIdentity()) << "\"";
         else buffer << "null";
@@ -7507,7 +6660,7 @@ bool WriteHostStatusFileLocked(
         // selector before installing the owner. It remains fixed across writes.
         buffer << ",\"encryptedVolumeOid\":" << (encrypted_writer ? encrypted_writer->VolumeObjectId() : 0)
                << ",\"encryptedSelectionCheckpointXid\":" << (encrypted_writer ? context.args.encrypted.checkpoint : 0)
-               << ",\"encryptedCheckpointXid\":" << encrypted_status.image.checkpoint_xid
+               << ",\"encryptedCheckpointXid\":" << encrypted_status.checkpoint_xid
                << ",\"snapshotXid\":";
         if (context.args.snapshot_xid) buffer << "\"" << context.args.snapshot_xid << "\"";
         else buffer << "null";
@@ -7520,10 +6673,7 @@ bool WriteHostStatusFileLocked(
                << "\",\"commitModel\":\"" << commit_model
                << "\",\"nativeWriteReadiness\":\"" << readiness
                << "\",\"nativeWriteValidationState\":\"" << validation_state
-               << "\",\"fixtureLegacyFallbackActive\":" << (fixture_legacy_fallback_active ? "true" : "false")
-               << ",\"fixtureCompatibilityPathActive\":" << (fixture_compatibility_path_active ? "true" : "false")
-               << ",\"usesScaffoldCommitBlob\":" << (uses_scaffold_commit_blob ? "true" : "false")
-               << ",\"canonicalPathActive\":";
+               << "\",\"canonicalPathActive\":";
 
         if (canonical_path_active.has_value())
         {
@@ -7538,26 +6688,6 @@ bool WriteHostStatusFileLocked(
         if (!canonical_gate_failure.empty())
         {
             buffer << "\"" << EscapeJson(WideToUtf8(canonical_gate_failure)) << "\"";
-        }
-        else
-        {
-            buffer << "null";
-        }
-
-        buffer << ",\"replayCheckpointCandidatePresent\":";
-        if (replay_checkpoint_candidate_present.has_value())
-        {
-            buffer << (replay_checkpoint_candidate_present.value() ? "true" : "false");
-        }
-        else
-        {
-            buffer << "null";
-        }
-
-        buffer << ",\"replayCheckpointPendingWindow\":";
-        if (replay_checkpoint_pending_window.has_value())
-        {
-            buffer << (replay_checkpoint_pending_window.value() ? "true" : "false");
         }
         else
         {
@@ -7696,7 +6826,6 @@ bool WriteHostStatusFileLocked(
 
         buffer << ",\"committedObjectCount\":" << metadata_counts.committed_objects;
         buffer << ",\"committedInodeCount\":" << metadata_counts.committed_inodes;
-        buffer << ",\"committedBtreeRecordCount\":" << metadata_counts.committed_btree_records;
         buffer << ",\"committedAllocationCount\":" << metadata_counts.committed_allocations;
         buffer << ",\"committedFreeExtentCount\":" << metadata_counts.committed_free_extents;
         buffer << ",\"dirtyTransactionCount\":" << dirty_status.dirty_transaction_count;
@@ -7704,55 +6833,6 @@ bool WriteHostStatusFileLocked(
         buffer << ",\"shutdownDrainActive\":" << (dirty_status.shutdown_drain_active ? "true" : "false");
         buffer << ",\"closeCommitDeferred\":" << (dirty_status.close_commit_deferred ? "true" : "false");
         buffer << ",\"deferredCloseCommitCount\":" << dirty_status.deferred_close_commit_count;
-        buffer << ",\"deferredCloseCommitsEnabled\":" << (IsDeferCloseCommitsEnabled() ? "true" : "false");
-        buffer << ",\"groupedDeferredAcceptanceEnabled\":" << (IsGroupedDeferredAcceptanceEnabled() ? "true" : "false");
-        buffer << ",\"deferredPayloadIndexPersistenceEnabled\":" << (IsDeferredPayloadIndexPersistenceEnabled() ? "true" : "false");
-        buffer << ",\"inlineAcceptancePayloadEnabled\":" << (IsInlineAcceptancePayloadEnabled() ? "true" : "false");
-        buffer << ",\"finalizationCoverageCacheEnabled\":" << (IsFinalizationCoverageCacheEnabled() ? "true" : "false");
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        buffer << ",\"groupedAcceptanceWaitingParticipants\":" << context.grouped_acceptance_waiting_participants.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceBatchCount\":" << context.grouped_acceptance_batch_count.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceParticipantCount\":" << context.grouped_acceptance_participant_count.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceMaxCohortSize\":" << context.grouped_acceptance_max_cohort_size.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastTarget\":" << context.grouped_acceptance_last_target.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceRolloverCount\":" << context.grouped_acceptance_rollover_count.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastRolloverRequiredSequence\":" << context.grouped_acceptance_last_rollover_required_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastRolloverResultSequence\":" << context.grouped_acceptance_last_rollover_result_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureReason\":\""
-               << GroupedDeferredAcceptanceFailureReasonName(
-                      static_cast<GroupedDeferredAcceptanceFailureReason>(
-                          context.grouped_acceptance_last_failure_reason.load(std::memory_order_relaxed)))
-               << "\"";
-        buffer << ",\"groupedAcceptanceLastFailureTransactionId\":" << context.grouped_acceptance_last_failure_transaction_id.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureRequiredSequence\":" << context.grouped_acceptance_last_failure_required_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureBatchRequiredSequence\":" << context.grouped_acceptance_last_failure_batch_required_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureResultSequence\":" << context.grouped_acceptance_last_failure_result_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureObservedTransactionId\":" << context.grouped_acceptance_last_failure_observed_transaction_id.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureObservedAcceptedSequence\":" << context.grouped_acceptance_last_failure_observed_accepted_sequence.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureBatchGeneration\":" << context.grouped_acceptance_last_failure_batch_generation.load(std::memory_order_relaxed);
-        buffer << ",\"groupedAcceptanceLastFailureBatchSealed\":" << (context.grouped_acceptance_last_failure_batch_sealed.load(std::memory_order_relaxed) ? "true" : "false");
-#else
-        buffer << ",\"groupedAcceptanceWaitingParticipants\":0";
-        buffer << ",\"groupedAcceptanceBatchCount\":0";
-        buffer << ",\"groupedAcceptanceParticipantCount\":0";
-        buffer << ",\"groupedAcceptanceMaxCohortSize\":0";
-        buffer << ",\"groupedAcceptanceLastTarget\":0";
-        buffer << ",\"groupedAcceptanceRolloverCount\":0";
-        buffer << ",\"groupedAcceptanceLastRolloverRequiredSequence\":0";
-        buffer << ",\"groupedAcceptanceLastRolloverResultSequence\":0";
-        buffer << ",\"groupedAcceptanceLastFailureReason\":\"None\"";
-        buffer << ",\"groupedAcceptanceLastFailureTransactionId\":0";
-        buffer << ",\"groupedAcceptanceLastFailureRequiredSequence\":0";
-        buffer << ",\"groupedAcceptanceLastFailureBatchRequiredSequence\":0";
-        buffer << ",\"groupedAcceptanceLastFailureResultSequence\":0";
-        buffer << ",\"groupedAcceptanceLastFailureObservedTransactionId\":0";
-        buffer << ",\"groupedAcceptanceLastFailureObservedAcceptedSequence\":0";
-        buffer << ",\"groupedAcceptanceLastFailureBatchGeneration\":0";
-        buffer << ",\"groupedAcceptanceLastFailureBatchSealed\":false";
-#endif
-        buffer << ",\"experimentalNamespaceWriteBack\":" << (IsExperimentalNamespaceWriteBackEnabled() ? "true" : "false");
-        buffer << ",\"experimentalPostCheckpointHydrationPromotion\":"
-               << (IsExperimentalPostCheckpointHydrationPromotionEnabled() ? "true" : "false");
         buffer << ",\"postCheckpointHydrationMinimumBytes\":"
                << ResolvePostCheckpointHydrationPromotionMinimumBytes();
         buffer << ",\"postCheckpointHydrationSessionBudgetBytes\":"
@@ -7872,8 +6952,15 @@ bool WriteHostStatusFileLocked(
             AppendPerfCounterJson(buffer, "read", context.perf_read);
             buffer << ",";
             AppendPerfCounterJson(buffer, "flush", context.perf_flush);
+            buffer << ",\"flushKinds\":{\"volume\":" << context.flush_kind_volume.load(std::memory_order_relaxed)
+                   << ",\"directory\":" << context.flush_kind_directory.load(std::memory_order_relaxed)
+                   << ",\"fileDirty\":" << context.flush_kind_file_dirty.load(std::memory_order_relaxed)
+                   << ",\"fileClean\":" << context.flush_kind_file_clean.load(std::memory_order_relaxed)
+                   << ",\"deletePending\":" << context.flush_kind_delete_pending.load(std::memory_order_relaxed) << "}";
             buffer << ",";
             AppendPerfCounterJson(buffer, "readDirectory", context.perf_read_directory);
+            buffer << ",";
+            AppendPerfCounterJson(buffer, "getDirInfoByName", context.perf_get_dir_info_by_name);
             buffer << ",";
             AppendPerfCounterJson(buffer, "ensureDirectoryLoaded", context.perf_ensure_directory_loaded);
             buffer << ",";
@@ -7897,63 +6984,11 @@ bool WriteHostStatusFileLocked(
             buffer << "},\"commitOrigins\":{";
             AppendCommitOriginCountersJson(buffer, context);
             buffer << "}";
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (context.metadata_store)
             {
                 buffer << ",\"metadata\":" << context.metadata_store->PerformanceJson();
             }
-#endif
             buffer << "}";
-        }
-        const auto crash_fault_passes = std::max(0, context.args.validation_crash_fault_passes);
-        const auto crash_stage_matrix_passes = std::max(0, context.args.validation_crash_stage_matrix_passes);
-        const auto hardware_pilot_passes = std::max(0, context.args.validation_hardware_pilot_passes);
-        const auto hot_unplug_passes = std::max(0, context.args.validation_hot_unplug_passes);
-        const auto macos_validation_passes = std::max(0, context.args.validation_macos_validation_passes);
-        const auto macos_consistency_passes = std::max(0, context.args.validation_macos_consistency_passes);
-        const auto power_loss_replay_passes = std::max(0, context.args.validation_power_loss_replay_passes);
-        const auto power_loss_pass_verified = context.args.validation_power_loss_pass_verified;
-        const auto has_last_validated_utc = !context.args.validation_last_validated_utc.empty();
-        const auto has_last_profile_id = !context.args.validation_last_profile_id.empty();
-        const auto has_validation_evidence = crash_fault_passes > 0 ||
-            crash_stage_matrix_passes > 0 ||
-            hardware_pilot_passes > 0 ||
-            hot_unplug_passes > 0 ||
-            macos_validation_passes > 0 ||
-            macos_consistency_passes > 0 ||
-            power_loss_replay_passes > 0 ||
-            power_loss_pass_verified ||
-            has_last_validated_utc ||
-            has_last_profile_id;
-
-        if (has_validation_evidence)
-        {
-            buffer << ",\"validationCrashFaultPasses\":" << crash_fault_passes;
-            buffer << ",\"validationCrashStageMatrixPasses\":" << crash_stage_matrix_passes;
-            buffer << ",\"validationHardwarePilotPasses\":" << hardware_pilot_passes;
-            buffer << ",\"validationHotUnplugPasses\":" << hot_unplug_passes;
-            buffer << ",\"validationMacOsValidationPasses\":" << macos_validation_passes;
-            buffer << ",\"validationMacOsConsistencyPasses\":" << macos_consistency_passes;
-            buffer << ",\"validationPowerLossReplayPasses\":" << power_loss_replay_passes;
-            buffer << ",\"validationPowerLossPassVerified\":" << (power_loss_pass_verified ? "true" : "false");
-            buffer << ",\"validationLastValidatedUtc\":";
-            if (has_last_validated_utc)
-            {
-                buffer << "\"" << EscapeJson(WideToUtf8(context.args.validation_last_validated_utc)) << "\"";
-            }
-            else
-            {
-                buffer << "null";
-            }
-            buffer << ",\"validationLastValidationProfileId\":";
-            if (has_last_profile_id)
-            {
-                buffer << "\"" << EscapeJson(WideToUtf8(context.args.validation_last_profile_id)) << "\"";
-            }
-            else
-            {
-                buffer << "null";
-            }
         }
         buffer << "}";
         const auto contents = buffer.str();
@@ -8018,14 +7053,6 @@ bool WriteTerminalMountNotReadyStatusFile(MountContext& context)
     {
         context.mount_ready.store(false, std::memory_order_release);
         return WriteHostStatusFileLocked(context, false, std::nullopt, true);
-    }
-    if (context.args.system_data.enabled || context.args.fusion.enabled)
-    {
-        // Fusion has no mutable metadata/commit locks. Serialize its current
-        // all-member health even before the first status, and after Close;
-        // copying the prior JSON would retain stale held/read-only state.
-        context.mount_ready.store(false, std::memory_order_release);
-        return WriteHostStatusFileLocked(context);
     }
 
     if (context.args.status_file.empty())
@@ -8096,27 +7123,6 @@ FILETIME ToFileTime(std::uint64_t value)
     file_time.dwLowDateTime = stamp.LowPart;
     file_time.dwHighDateTime = stamp.HighPart;
     return file_time;
-}
-
-std::wstring Parent(const std::wstring& path)
-{
-    auto p = NormalizePath(path);
-    if (p == L"\\")
-    {
-        return p;
-    }
-    auto pos = p.find_last_of(L'\\');
-    if (pos <= 0 || pos == std::wstring::npos)
-    {
-        return L"\\";
-    }
-    return p.substr(0, pos);
-}
-
-std::wstring Join(const std::wstring& parent, const std::wstring& name)
-{
-    auto p = NormalizePath(parent);
-    return p == L"\\" ? L"\\" + name : p + L"\\" + name;
 }
 
 std::wstring ParentOfNormalizedPath(const std::wstring& normalized_path)
@@ -8223,11 +7229,6 @@ std::wstring NormalizeRenameTargetPath(const std::wstring& source_path, const st
     return NormalizePath(JoinFromNormalizedPath(ParentOfNormalizedPath(source_path), target));
 }
 
-std::wstring LeafName(const std::wstring& path)
-{
-    return LeafNameOfNormalizedPath(NormalizePath(path));
-}
-
 std::wstring ApfsRoot(const Arguments& a)
 {
     std::wstring p = a.device;
@@ -8249,56 +7250,6 @@ std::wstring ApfsChild(const std::wstring& parent, const std::wstring& name)
     }
     p += name;
     return p;
-}
-
-std::string TrimAscii(std::string v)
-{
-    while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || std::isspace((unsigned char)v.back())))
-    {
-        v.pop_back();
-    }
-    size_t i = 0;
-    while (i < v.size() && std::isspace((unsigned char)v[i]))
-    {
-        ++i;
-    }
-    return v.substr(i);
-}
-
-bool ParseEnumLine(const std::string& line, DirEntry& e)
-{
-    auto t = TrimAscii(line);
-    if (t.empty())
-    {
-        return false;
-    }
-    char k = t[0];
-    if (!(k == 'd' || k == '-' || k == 'l' || k == 's' || k == 'b' || k == 'c'))
-    {
-        return false;
-    }
-    std::istringstream ss(t);
-    std::string a, m, h, u, g, size;
-    if (!(ss >> a >> m >> h >> u >> g >> size))
-    {
-        return false;
-    }
-    std::string n;
-    std::getline(ss, n);
-    n = TrimAscii(n);
-    if (n.empty() || n == "." || n == "..")
-    {
-        return false;
-    }
-    auto arrow = n.find(" -> ");
-    if (arrow != std::string::npos)
-    {
-        n = n.substr(0, arrow);
-    }
-    e.name = Utf8ToWide(n);
-    e.is_directory = (k == 'd');
-    try { e.file_size = (std::uint64_t)std::stoull(size); } catch (...) { e.file_size = 0; }
-    return !e.name.empty();
 }
 
 InodeTimes VisibleInodeTimes(const Node& node)
@@ -8411,12 +7362,6 @@ bool AddDirectoryEntry(
     return api.AddDir(dir_info, buffer, length, done);
 }
 
-std::shared_ptr<Node> TryGetNodeLocked(MountContext* c, const std::wstring& path)
-{
-    auto it = c->nodes.find(Key(c, path));
-    return it == c->nodes.end() ? std::shared_ptr<Node>{} : it->second;
-}
-
 std::shared_ptr<Node> TryGetNodeLockedNormalized(MountContext* c, const std::wstring& normalized_path)
 {
     auto it = c->nodes.find(LowerPathKey(c, normalized_path));
@@ -8445,9 +7390,7 @@ std::shared_ptr<Node> TryReuseOpenContextNodeLockedNormalized(
         return {};
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_delete_context_node_reuse_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_delete_context_node_reuse_count_for_test, 1);
     return it->second;
 }
 
@@ -8462,9 +7405,7 @@ std::shared_ptr<Node> TryGetChildNodeByParentKeyLocked(
         return {};
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_child_node_cached_lookup_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_child_node_cached_lookup_count_for_test, 1);
 
     std::wstring child_path = normalized_parent_path;
     if (child_path != L"\\")
@@ -8480,9 +7421,7 @@ std::shared_ptr<Node> TryGetChildNodeByParentKeyLocked(
         return it->second;
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_child_node_cached_lookup_fallback_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_child_node_cached_lookup_fallback_count_for_test, 1);
     return TryGetNodeLockedNormalized(c, JoinFromNormalizedPath(normalized_parent_path, child_name));
 }
 
@@ -8545,16 +7484,6 @@ bool HasDeletePendingAncestorLockedNormalized(MountContext* c, const std::wstrin
     return false;
 }
 
-bool HasDeletePendingAncestorLocked(MountContext* c, const std::wstring& path)
-{
-    return HasDeletePendingAncestorLockedNormalized(c, NormalizePath(path));
-}
-
-std::shared_ptr<Node> TryGetVisibleNodeLocked(MountContext* c, const std::wstring& path)
-{
-    return TryGetVisibleNodeLockedNormalized(c, NormalizePath(path));
-}
-
 std::shared_ptr<Node> TryGetVisibleNodeLockedNormalized(MountContext* c, const std::wstring& normalized_path)
 {
     if (LooksLikeNamedStreamArtifactNameFromLeaf(LeafNameOfNormalizedPath(normalized_path)))
@@ -8594,9 +7523,7 @@ std::shared_ptr<Node> TryGetVisibleChildNodeLocked(
 
 bool HasChildName(const std::vector<std::wstring>& children, const std::wstring& name)
 {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_child_name_linear_scan_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_child_name_linear_scan_count_for_test, 1);
     return std::any_of(children.begin(), children.end(), [&](const std::wstring& existing)
     {
         return EqualsIgnoreCase(existing, name);
@@ -8669,14 +7596,6 @@ void RebuildChildNameIndex(Node& directory)
     }
 }
 
-void ClearChildNames(Node& directory)
-{
-    directory.children.clear();
-    directory.sorted_children.clear();
-    directory.sorted_children_valid = true;
-    directory.child_index_by_name_key.clear();
-}
-
 void EnsureSortedChildNamesLocked(Node& directory)
 {
     if (directory.sorted_children_valid)
@@ -8693,13 +7612,12 @@ void EnsureSortedChildNamesLocked(Node& directory)
             return CompareChildNames(directory, left, right) < 0;
         });
     directory.sorted_children_valid = true;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_directory_enumeration_sort_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_directory_enumeration_sort_count_for_test, 1);
 }
 
 void AddChildName(Node& directory, const std::wstring& name)
 {
+    directory.children_being_deleted.erase(name);
     const auto key = ChildNameKey(directory, name);
     if (directory.child_index_by_name_key.size() != directory.children.size())
     {
@@ -8717,6 +7635,7 @@ void AddChildName(Node& directory, const std::wstring& name)
 
 void RemoveChildName(Node& directory, const std::wstring& name)
 {
+    directory.children_being_deleted.erase(name);
     if (directory.child_index_by_name_key.size() != directory.children.size())
     {
         RebuildChildNameIndex(directory);
@@ -8744,77 +7663,32 @@ void RemoveChildName(Node& directory, const std::wstring& name)
 
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
 std::uint64_t DebugChildNameLinearScanCountForTest()
-{
-    return g_child_name_linear_scan_count_for_test;
-}
-
+{ return g_child_name_linear_scan_count_for_test; }
 std::uint64_t DebugCanRemoveNodeVisitCountForTest()
-{
-    return g_can_remove_node_visit_count_for_test;
-}
-
+{ return g_can_remove_node_visit_count_for_test; }
 std::uint64_t DebugRemoveNodeChildLookupCountForTest()
-{
-    return g_remove_node_child_lookup_count_for_test;
-}
-
-std::uint64_t DebugStageDeleteChildLookupCountForTest()
-{
-    return g_stage_delete_child_lookup_count_for_test;
-}
-
-std::uint64_t DebugAncestorChildDeleteMarkCountForTest()
-{
-    return g_ancestor_child_delete_mark_count_for_test;
-}
-
+{ return g_remove_node_child_lookup_count_for_test; }
 std::uint64_t DebugChildNodeCachedLookupCountForTest()
-{
-    return g_child_node_cached_lookup_count_for_test;
-}
-
+{ return g_child_node_cached_lookup_count_for_test; }
 std::uint64_t DebugChildNodeCachedLookupFallbackCountForTest()
-{
-    return g_child_node_cached_lookup_fallback_count_for_test;
-}
-
+{ return g_child_node_cached_lookup_fallback_count_for_test; }
 std::uint64_t DebugExperimentalRenameCommittedSourceProbeCountForTest()
-{
-    return g_experimental_rename_committed_source_probe_count_for_test;
-}
-
-std::uint64_t DebugDeferredDeleteRollbackPlanProbeCountForTest()
-{
-    return g_deferred_delete_rollback_plan_probe_count_for_test;
-}
-
+{ return g_experimental_rename_committed_source_probe_count_for_test; }
 std::uint64_t DebugCreateParentReuseCountForTest()
-{
-    return g_create_parent_reuse_count_for_test;
-}
-
+{ return g_create_parent_reuse_count_for_test; }
 std::uint64_t DebugDeleteContextNodeReuseCountForTest()
-{
-    return g_delete_context_node_reuse_count_for_test;
-}
-
+{ return g_delete_context_node_reuse_count_for_test; }
 std::uint64_t DebugDirectoryEnumerationSortCountForTest()
-{
-    return g_directory_enumeration_sort_count_for_test;
-}
-
+{ return g_directory_enumeration_sort_count_for_test; }
 void ResetChildNameDebugCountersForTest()
 {
     g_child_name_linear_scan_count_for_test = 0;
     g_can_remove_node_visit_count_for_test = 0;
     g_remove_node_child_lookup_count_for_test = 0;
-    g_stage_delete_child_lookup_count_for_test = 0;
-    g_ancestor_child_delete_mark_count_for_test = 0;
     g_child_node_cached_lookup_count_for_test = 0;
     g_child_node_cached_lookup_fallback_count_for_test = 0;
     g_experimental_rename_committed_source_probe_count_for_test = 0;
     g_normalize_path_call_count_for_test = 0;
-    g_deferred_delete_rollback_plan_probe_count_for_test = 0;
     g_create_parent_reuse_count_for_test = 0;
     g_delete_context_node_reuse_count_for_test = 0;
     g_directory_enumeration_sort_count_for_test = 0;
@@ -8843,11 +7717,21 @@ void UpdateDeletePendingVisibilityLocked(MountContext* c, const std::shared_ptr<
     if (node->delete_pending)
     {
         RemoveChildName(*parent, leaf);
+        parent->children_being_deleted.insert(leaf);
     }
     else
     {
         AddChildName(*parent, leaf);
     }
+}
+
+// A folder is not empty while a deleted file in it is still open somewhere.
+bool HasChildBeingDeletedLocked(MountContext* c, const std::shared_ptr<Node>& folder)
+{
+    return std::ranges::any_of(folder->children_being_deleted, [&](const std::wstring& name) {
+        const auto child = TryGetChildNodeLocked(c, folder, name);
+        return child && child->delete_pending;
+    });
 }
 
 void RefreshDeletePendingStateLocked(MountContext* c, const std::shared_ptr<Node>& node)
@@ -8874,9 +7758,6 @@ void MarkAncestorChildDeleteLockedNormalized(MountContext* c, const std::wstring
         return;
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_ancestor_child_delete_mark_count_for_test;
-#endif
 
     const auto now = static_cast<std::uint64_t>(GetTickCount64());
     auto cursor = ParentOfNormalizedPath(deleted_path);
@@ -8904,11 +7785,6 @@ void MarkAncestorChildDeleteLockedNormalized(MountContext* c, const std::wstring
         }
         cursor = std::move(next);
     }
-}
-
-void MarkAncestorChildDeleteLocked(MountContext* c, const std::wstring& deleted_path)
-{
-    MarkAncestorChildDeleteLockedNormalized(c, NormalizePath(deleted_path));
 }
 
 bool HasRecentChildDeleteLocked(const std::shared_ptr<Node>& node)
@@ -8976,6 +7852,22 @@ void LatchDeleteOnCleanupLocked(MountContext* c, OpenContext* open_ctx)
     RefreshDeletePendingStateLocked(c, node);
 }
 
+// Counts the program that asks for a file or folder right now; its process id, 0 when unknown.
+UINT32 CountOpenProgramLocked(MountContext& c)
+{
+    const auto* operation = c.api.OperationContext ? c.api.OperationContext() : nullptr;
+    if (!operation || !operation->Request || operation->Request->Kind != FspFsctlTransactCreateKind) return 0;
+    const UINT32 process_id = FSP_FSCTL_TRANSACT_REQ_TOKEN_PID(operation->Request->Req.Create.AccessToken);
+    ++c.open_programs[process_id];
+    return process_id;
+}
+
+void DiscountOpenProgramLocked(MountContext& c, UINT32 process_id)
+{
+    if (const auto program = c.open_programs.find(process_id); program != c.open_programs.end() && --program->second == 0)
+        c.open_programs.erase(program);
+}
+
 void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
 {
     if (!c || !open_ctx || !open_ctx->node || open_ctx->cleanup_seen)
@@ -8987,9 +7879,15 @@ void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
     {
         --open_ctx->node->open_handle_count;
     }
+    DiscountOpenProgramLocked(*c, open_ctx->process_id);
     if (open_ctx->write_open && open_ctx->node->write_handle_count > 0)
     {
         --open_ctx->node->write_handle_count;
+        if (const auto program = c->writing_programs.find(open_ctx->process_id); program != c->writing_programs.end() && program->second.open > 0)
+        {
+            --program->second.open;
+            program->second.last_closed = GetTickCount64();
+        }
         auto current = c->open_write_handle_count.load(std::memory_order_relaxed);
         while (current > 0 &&
                !c->open_write_handle_count.compare_exchange_weak(
@@ -9015,24 +7913,14 @@ void AcquireOpenContextAccountingLocked(
         return;
     }
 
-#if APFSACCESS_ENABLE_NATIVE_HARD_LINK_CONTROL || APFSACCESS_ENABLE_STANDARD_HARDLINK
-    if (node->node_kind == NodeKind::RegularFile && !open_ctx->lifetime_accounted)
-    {
-        try
-        {
-            if (c->hardlink_live_opens.size() >= 65536) c->hardlink_open_census_complete = false;
-            else { c->hardlink_live_opens.insert(open_ctx); open_ctx->hardlink_owner = c; }
-        }
-        catch (...) { c->hardlink_open_census_complete = false; }
-    }
-#endif
-
     ++node->open_handle_count;
     ++node->live_context_count;
     open_ctx->lifetime_accounted = true;
+    open_ctx->process_id = CountOpenProgramLocked(*c);
     if (open_ctx->write_open)
     {
         ++node->write_handle_count;
+        if (!node->is_directory) ++c->writing_programs[open_ctx->process_id].open;
         c->open_write_handle_count.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -9055,7 +7943,7 @@ NTSTATUS ValidateDeleteEligibilityLocked(
     {
         return STATUS_DELETE_PENDING;
     }
-    if (node->is_directory && !node->children.empty())
+    if (node->is_directory && (!node->children.empty() || HasChildBeingDeletedLocked(c, node)))
     {
         return STATUS_DIRECTORY_NOT_EMPTY;
     }
@@ -9094,19 +7982,9 @@ bool IsDirectChildPathNormalized(const std::wstring& parent_path, const std::wst
     return relative.find(L'\\') == std::wstring::npos;
 }
 
-bool IsDirectChildPath(const std::wstring& parent_path, const std::wstring& candidate_path)
-{
-    return IsDirectChildPathNormalized(NormalizePath(parent_path), NormalizePath(candidate_path));
-}
-
 void RetireOpenContextLifetimeLocked(OpenContext* open_ctx)
 {
     if (!open_ctx || !open_ctx->node || !open_ctx->lifetime_accounted) return;
-    if (open_ctx->hardlink_owner)
-    {
-        open_ctx->hardlink_owner->hardlink_live_opens.erase(open_ctx);
-        open_ctx->hardlink_owner = nullptr;
-    }
     open_ctx->lifetime_accounted = false;
     if (open_ctx->node->live_context_count != 0) --open_ctx->node->live_context_count;
     ++open_ctx->node->closing_context_count;
@@ -9156,14 +8034,6 @@ bool HasDeletePermissionForTargetNormalized(
         IsDirectChildPathNormalized(c, open_ctx->node->path, target_path);
 }
 
-bool HasDeletePermissionForTarget(
-    MountContext* c,
-    const OpenContext* open_ctx,
-    const std::wstring& target_path)
-{
-    return HasDeletePermissionForTargetNormalized(c, open_ctx, NormalizePath(target_path));
-}
-
 bool HasDirectoryInsertPermission(const OpenContext* open_ctx, bool inserting_directory)
 {
     if (!open_ctx || !open_ctx->node || !open_ctx->node->is_directory)
@@ -9199,7 +8069,6 @@ bool EnsureDirectoryLoaded(MountContext* c, const std::shared_ptr<Node>& dir)
         }
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c->metadata_store)
     {
         (void)MergeLastCommittedInodeChangesIntoNodeIndex(c);
@@ -9231,7 +8100,6 @@ bool EnsureDirectoryLoaded(MountContext* c, const std::shared_ptr<Node>& dir)
             &c->perf_namespace_mutex_hold);
         return dir->loaded;
     }
-#endif
 
     return false;
 }
@@ -9314,7 +8182,6 @@ std::wstring SnapshotMutationPathForNode(MountContext* c, const Node& n)
         auto path = CurrentDataPathForNodeLocked(c, n);
         if (!path.empty()) return path;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::wstring remaining_path;
     if (c->metadata_store)
     {
@@ -9325,7 +8192,6 @@ std::wstring SnapshotMutationPathForNode(MountContext* c, const Node& n)
     if (!remaining_path.empty())
         if (const auto alias = FindNodeNormalized(c, remaining_path); alias && alias->object_id == n.object_id)
             return remaining_path;
-#endif
     return {};
 }
 
@@ -9499,13 +8365,6 @@ void RememberNamedStreamSizeByStateKeyLocked(
     }
 
     streams[stream_key] = size;
-}
-
-void RememberNamedStreamSizeLocked(
-    MountContext* c, const std::wstring& base_path, const std::wstring& stream_name, std::uint64_t size)
-{
-    if (c) RememberNamedStreamSizeByStateKeyLocked(c,
-        HydrationStateKeyForPathKeyLocked(c, Key(c, base_path)), stream_name, size);
 }
 
 bool HasUnrestoredHydrationLocked(MountContext* c, const std::shared_ptr<Node>& node)
@@ -9686,16 +8545,7 @@ void MarkHydrationStaleLocked(MountContext* c, const std::shared_ptr<Node>& node
     if (c && node && !node->is_directory)
     {
         InvalidateHydrationReadHandle(c);
-        c->stale_hydration_keys.insert(HydrationStateKey(c, *node));
-    }
-}
-
-void ClearHydrationStaleLocked(MountContext* c, const std::wstring& path)
-{
-    if (c)
-    {
-        InvalidateHydrationReadHandle(c);
-        c->stale_hydration_keys.erase(HydrationStateKeyForPathKeyLocked(c, Key(c, path)));
+        c->stale_hydration_files.insert(*c->stale_hydration_keys.insert(HydrationStateKey(c, *node)).first);
     }
 }
 
@@ -9834,9 +8684,6 @@ bool HasDeferredDeleteRollbackPlanForPathLocked(
         return false;
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_deferred_delete_rollback_plan_probe_count_for_test;
-#endif
     if (!c->deferred_delete_rollback_plans.empty() &&
         c->deferred_delete_rollback_path_keys.empty())
     {
@@ -9899,6 +8746,7 @@ void RestoreFileRollbackSnapshotLocked(MountContext* c, const LocalFileRollbackS
         if (ec)
         {
             c->stale_hydration_keys.insert(state_key);
+            c->stale_hydration_files.insert(state_key);
             c->unrestored_hydration_backups[state_key] = snapshot.hydration_backup_path;
             std::wcerr << L"[FsHost] Cache rollback failed (" << ec.value()
                        << L"); recovery copy retained when present: '"
@@ -10201,7 +9049,6 @@ void DiscardSetFileSizeRollbackTail(const SetFileSizeRollbackSnapshot& snapshot)
     }
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 bool ReadCommittedFileRangeWithoutMetadataLock(
     MountContext* c,
     const std::wstring& canonical_path_key,
@@ -10211,8 +9058,10 @@ bool ReadCommittedFileRangeWithoutMetadataLock(
     std::byte* destination,
     std::size_t destination_size,
     std::size_t& out_bytes_read,
-    std::uint64_t expected_object_id = 0);
-#endif
+    std::uint64_t expected_object_id = 0,
+    std::shared_lock<std::shared_mutex>* keep_gate = nullptr);
+
+std::optional<bool> ReadShortenedFile(MountContext* c, std::uint64_t object, std::uint64_t offset, std::span<std::byte> destination);
 
 bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_empty_placeholder = false)
 {
@@ -10285,7 +9134,6 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
         std::filesystem::remove(file, ec);
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto try_hydrate_from_metadata = [&]() -> bool
     {
         if (!c->metadata_store)
@@ -10293,15 +9141,20 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
             return false;
         }
 
+        std::uint64_t object_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            object_id = n->object_id;
+        }
         {
             std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
-            auto inode = c->metadata_store->LookupCommittedInodeByPath(committed_read_path);
-            if (!inode.has_value() || inode->is_directory)
+            const auto plan = c->metadata_store->SnapshotCommittedFileReadPlan(committed_read_path_key, object_id);
+            if (!plan)
             {
                 return false;
             }
 
-            logical_size = inode->logical_size;
+            logical_size = plan->logical_size;
         }
 
         if (logical_size > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max()))
@@ -10369,11 +9222,14 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
                 remaining,
                 static_cast<std::uint64_t>(kHydrationChunkBytes)));
             std::size_t bytes_read = 0;
+            const auto shortened = ReadShortenedFile(c, object_id, offset, std::span(chunk).first(chunk_bytes));
+            if (shortened && !*shortened) return false;
+            if (shortened) bytes_read = chunk_bytes;
             // Snapshot the committed extents under metadata_mutex, then keep
             // that mutex free while the bounded device read runs. The helper
             // pins the snapshot with committed_read_gate so a checkpoint
             // cannot reuse its physical extents during the read.
-            if (!ReadCommittedFileRangeWithoutMetadataLock(
+            else if (!ReadCommittedFileRangeWithoutMetadataLock(
                     c,
                     committed_read_path_key,
                     committed_read_path,
@@ -10381,7 +9237,8 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
                     chunk_bytes,
                     chunk.data(),
                     chunk.size(),
-                    bytes_read))
+                    bytes_read,
+                    object_id))
             {
                 return false;
             }
@@ -10446,10 +9303,7 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
             return false;
         }
         hydrated = INVALID_HANDLE_VALUE;
-        if (!MoveFileExW(
-                temp_file.wstring().c_str(),
-                file.wstring().c_str(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        if (!apfsaccess::rw::MoveOver(temp_file, file))
         {
             return false;
         }
@@ -10460,14 +9314,11 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
         }
         return true;
     };
-#endif
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (try_hydrate_from_metadata())
     {
         return true;
     }
-#endif
 
     if (!allow_empty_placeholder)
     {
@@ -10490,7 +9341,6 @@ bool EnsureHydrated(MountContext* c, const std::shared_ptr<Node>& n, bool allow_
     return created;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 struct PayloadSpoolReadIdentities
 {
     std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity> visible;
@@ -10507,11 +9357,6 @@ bool SamePayloadSpoolIdentity(
         left->object_id == right->object_id &&
         left->generation == right->generation;
 }
-
-PayloadSpoolReadIdentities ResolvePayloadSpoolIdentities(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path);
 
 PayloadSpoolReadIdentities ResolvePayloadSpoolIdentitiesForCanonicalKeys(
     MountContext* c,
@@ -10545,9 +9390,7 @@ std::optional<std::vector<std::byte>> LoadHydratedPayloadForPath(
         return std::nullopt;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c->accepted_replay_payload_reader) return std::nullopt;
-#endif
 
     auto node = FindNode(c, path);
     if (!node || node->is_directory)
@@ -10792,38 +9635,57 @@ bool TryReadNativeCommitHydrationBaseRange(
     return true;
 }
 
-bool ReadFreshFileCohortRangeWithMetadataLocked(
-    MountContext* c, const std::shared_ptr<Node>& node, const std::wstring& path,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity& identity,
+bool ReadPendingFileRangeWithMetadataLocked(
+    MountContext* c, const apfsaccess::rw::MetadataStore::PayloadIdentity& identity, bool only_new_files,
     std::uint64_t offset, std::span<std::byte> destination)
 {
-    if (!c || !node || !c->metadata_store || !c->payload_spool) return false;
-    std::optional<apfsaccess::rw::MetadataStore::FreshFileCohort> proof;
-    {
-        std::lock_guard<std::mutex> lock(c->mutex);
-        if (node->node_kind != NodeKind::RegularFile || node->is_directory || node->shared_payload ||
-            node->namespace_detached || node->delete_pending || node->object_id != identity.object_id ||
-            !node->fresh_file_zero_base || node->fresh_file_zero_base->path != path ||
-            node->fresh_file_zero_base->identity.object_id != identity.object_id ||
-            node->fresh_file_zero_base->identity.generation != identity.generation) return false;
-        proof = node->fresh_file_zero_base;
-    }
-    return c->metadata_store->ReadPendingFreshFileCohortRange(*proof, offset, destination,
-        [&](std::uint64_t written_offset, std::span<std::byte> written) {
-            std::size_t read = 0;
-            return c->payload_spool->ReadFullyCoveredRange({c->payload_spool_volume_identity,
-                identity.object_id, identity.generation, written_offset, written}, read) && read == written.size();
-        });
+    return c && c->metadata_store && c->payload_spool &&
+        c->metadata_store->ReadPendingFileRange(identity, only_new_files, offset, destination,
+            [&](std::uint64_t written_offset, std::span<std::byte> written) {
+                std::size_t read = 0;
+                return c->payload_spool->ReadFullyCoveredRange({c->payload_spool_volume_identity,
+                    identity.object_id, identity.generation, written_offset, written}, read) && read == written.size();
+            });
 }
 
-bool ReadFreshFileCohortRange(
-    MountContext* c, const std::shared_ptr<Node>& node, const std::wstring& path,
-    const std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity>& identity,
-    std::uint64_t offset, std::span<std::byte> destination)
+// What a file holds that became shorter since the last save; nothing for all other files.
+std::optional<bool> ReadShortenedFile(MountContext* c, std::uint64_t object, std::uint64_t offset, std::span<std::byte> destination)
+{
+    if (!c || !c->any_shortened_file.load(std::memory_order_acquire)) return std::nullopt;
+    std::uint64_t save = 0;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        const auto found = c->shortened_files.find(object);
+        if (found == c->shortened_files.end()) return std::nullopt;
+        save = found->second;
+    }
+    std::unique_lock<std::mutex> metadata(c->metadata_mutex);
+    if (!c->metadata_store || !c->payload_spool) return false;
+    if (c->metadata_store->CheckpointXid().value_or(0) >= save &&
+        c->payload_spool->MaxDirtyRangeEnd(c->payload_spool_volume_identity, object, save) == 0)
+    {
+        metadata.unlock();
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (const auto found = c->shortened_files.find(object); found != c->shortened_files.end() && found->second == save)
+            c->shortened_files.erase(found);
+        c->any_shortened_file.store(!c->shortened_files.empty(), std::memory_order_release);
+        return std::nullopt;
+    }
+    const auto inode = c->metadata_store->LookupWorkingInodeByObjectId(object);
+    if (!inode) return false;
+    // The caller may still know the longer size: a program shortens the file at this very moment.
+    const auto there = offset < inode->logical_size
+        ? static_cast<std::size_t>((std::min<std::uint64_t>)(destination.size(), inode->logical_size - offset)) : 0;
+    std::ranges::fill(destination.subspan(there), std::byte{0});
+    return there == 0 || ReadPendingFileRangeWithMetadataLocked(c, {object, inode->xid}, false, offset, destination.first(there));
+}
+
+bool ReadNewFileRange(MountContext* c, const std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity>& identity,
+    std::uint64_t offset, std::span<std::byte> destination, bool only_new_files = true)
 {
     if (!c || !identity) return false;
     std::lock_guard<std::mutex> metadata(c->metadata_mutex);
-    return ReadFreshFileCohortRangeWithMetadataLocked(c, node, path, *identity, offset, destination);
+    return ReadPendingFileRangeWithMetadataLocked(c, *identity, only_new_files, offset, destination);
 }
 
 bool ReadHydratedPayloadRangeForPath(
@@ -10845,13 +9707,15 @@ bool ReadHydratedPayloadRangeForPath(
         return c->accepted_replay_payload_reader(identity, offset, destination);
     }
 
+    // The commit caller holds metadata_mutex. Everything accepted is in the journal's storage.
+    if (ReadPendingFileRangeWithMetadataLocked(c, identity, false, offset, destination)) return true;
+
     // MetadataStore supplies normalized inode paths. Avoid normalizing the
     // same path again for every bounded commit-range callback.
     std::shared_ptr<Node> node;
     bool read_state_captured = false;
     bool hydration_stale = false;
     bool hydration_unrestored = false;
-    bool materialized_shared_payload = false;
     std::wstring committed_read_path;
     {
         ObservedMutexGuard lock(
@@ -10870,8 +9734,6 @@ bool ReadHydratedPayloadRangeForPath(
             }
             hydration_stale = IsHydrationStaleLocked(c, node);
             hydration_unrestored = HasUnrestoredHydrationLocked(c, node);
-            materialized_shared_payload = identity.object_id != 0 && identity.generation != 0 && node->shared_payload &&
-                node->shared_payload->materialized_generation == identity.generation;
             committed_read_path = CommittedReadPathForNodeLocked(c, *node);
             read_state_captured = true;
         }
@@ -10906,8 +9768,6 @@ bool ReadHydratedPayloadRangeForPath(
         }
         hydration_stale = IsHydrationStaleLocked(c, node);
         hydration_unrestored = HasUnrestoredHydrationLocked(c, node);
-        materialized_shared_payload = identity.object_id != 0 && identity.generation != 0 && node->shared_payload &&
-            node->shared_payload->materialized_generation == identity.generation;
         committed_read_path = CommittedReadPathForNodeLocked(c, *node);
     }
     const auto committed_read_path_for_lookup = committed_read_path.empty() ? path : committed_read_path;
@@ -10948,12 +9808,11 @@ bool ReadHydratedPayloadRangeForPath(
         return !require_full_coverage || bytes_overlayed == destination.size();
     };
 
-    // The commit caller already holds metadata_mutex. Validate the accepted
-    // incarnation and pending history even when a hydration sidecar exists.
-    if (ReadFreshFileCohortRangeWithMetadataLocked(c, node, path, identity, offset, destination))
-        return true;
-
-    if (hydration_stale)
+    const bool copy_missing = !hydration_stale && [&] {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        return !node->shared_payload && CacheFileIsMissing(HydrationPath(c, *node));
+    }();
+    if (hydration_stale || copy_missing)
     {
         std::uint64_t logical_size = 0;
         {
@@ -11002,7 +9861,7 @@ bool ReadHydratedPayloadRangeForPath(
             std::size_t committed_bytes_read = 0;
             // The range provider is invoked while metadata_mutex is held by
             // the commit path, so call the store directly without re-locking.
-            const auto plan = c->metadata_store->SnapshotCommittedFileReadPlan(committed_read_path_key);
+            const auto plan = c->metadata_store->SnapshotCommittedFileReadPlan(committed_read_path_key, identity.object_id);
             if (plan && identity.object_id != 0 && plan->object_id == identity.object_id)
             {
                 const auto expected_bytes = offset < plan->logical_size
@@ -11150,9 +10009,7 @@ bool ReadHydratedPayloadRangeForPath(
             destination.begin() + static_cast<std::ptrdiff_t>(bytes_to_read),
             destination.end(),
             std::byte{0});
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        g_hydrated_range_zero_fill_bytes_for_test += destination.size() - bytes_to_read;
-#endif
+        COUNT_FOR_TEST(g_hydrated_range_zero_fill_bytes_for_test, destination.size() - bytes_to_read);
     }
 
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
@@ -11225,7 +10082,6 @@ bool ReadHydratedPayloadRangeForPath(
 
     // The shared cache already reflects intervening truncation/zero extension;
     // older spool bytes must not resurrect the discarded ranges.
-    if (materialized_shared_payload) return true;
     std::size_t bytes_overlayed = 0;
     const auto overlay_ok = OverlayPayloadSpoolBestEffort(
         c,
@@ -11444,6 +10300,7 @@ public:
             paths_.insert(LowerPathKey(context_, plan.old_path));
             paths_.insert(LowerPathKey(context_, plan.new_path));
         }
+        for (const auto& name : context_->names_in_change) paths_.insert(LowerPathKey(context_, name));
     }
 
     bool Contains(const std::wstring& path) const
@@ -12043,8 +10900,13 @@ bool MergeLastCommittedInodeChangesIntoNodeIndex(MountContext* c)
             const auto previous_node = try_get_node_by_normalized_path(previous_path);
             const bool previous_owner_matches = !previous_node || previous_node->object_id == 0 ||
                 previous_node->object_id == change.object_id;
+            // An entry republished at the same name (a folder whose contents
+            // changed) stays linked: unlinking it relied on the re-link below,
+            // and a parent created in this session could not provide one, so
+            // the folder vanished from Windows while it still held files.
+            const bool same_entry = change.current.has_value() && change.current->full_path == previous_path;
             if (auto previous_parent = try_get_node_by_normalized_path(parent_of_normalized(previous_path));
-                previous_owner_matches &&
+                previous_owner_matches && !same_entry &&
                 previous_parent && previous_parent->is_directory)
             {
                 RemoveChildName(*previous_parent, leaf_of_normalized(previous_path));
@@ -12103,19 +10965,20 @@ bool MergeLastCommittedInodeChangesIntoNodeIndex(MountContext* c)
             node->apfs_path = ApfsRoot(c->args);
             node->loaded = true;
         }
-        else if (auto parent = try_get_node_by_normalized_path(parent_path); parent && !parent->apfs_path.empty())
-        {
-            const auto leaf_name = leaf_of_normalized(normalized_path);
-            node->apfs_path = ApfsChild(parent->apfs_path, leaf_name);
-            AddChildName(*parent, leaf_name);
-            if (node->is_directory)
-            {
-                node->loaded = true;
-            }
-        }
         else
         {
-            node->apfs_path.clear();
+            // Link under any directory parent, as the full merge does. Only the
+            // derived apfs_path needs a parent that has one; changes arrive in
+            // no particular order, so a parent created in this session may get
+            // its own apfs_path later in this same pass.
+            const auto parent = try_get_node_by_normalized_path(parent_path);
+            const auto leaf_name = leaf_of_normalized(normalized_path);
+            if (parent && !parent->apfs_path.empty())
+                node->apfs_path = ApfsChild(parent->apfs_path, leaf_name);
+            else
+                node->apfs_path.clear();
+            if (parent && parent->is_directory)
+                AddChildName(*parent, leaf_name);
             if (node->is_directory)
             {
                 node->loaded = true;
@@ -12129,7 +10992,6 @@ bool MergeLastCommittedInodeChangesIntoNodeIndex(MountContext* c)
         c->namespace_checkpoint_xid = (std::max)(c->namespace_checkpoint_xid, committed_xid.value_or(0));
     return applied_entries > 0;
 }
-#endif
 
 bool IsOverlayWriteEnabled(const MountContext* c)
 {
@@ -12162,78 +11024,6 @@ bool IsRawPhysicalDevicePath(const std::wstring& device_path)
            !_wcsnicmp(device_path.c_str(), L"\\\\?\\PhysicalDrive", 17);
 }
 
-bool IsFixtureImagePathForCanonicalGate(const std::wstring& device_path)
-{
-    if (device_path.empty() || IsRawPhysicalDevicePath(device_path))
-    {
-        return false;
-    }
-
-    std::wstring normalized = device_path;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(), towlower);
-    std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
-
-    const auto has_suffix = [&](const wchar_t* suffix) -> bool
-    {
-        if (!suffix)
-        {
-            return false;
-        }
-        const std::wstring suffix_view(suffix);
-        if (normalized.size() < suffix_view.size())
-        {
-            return false;
-        }
-        return normalized.compare(normalized.size() - suffix_view.size(), suffix_view.size(), suffix_view) == 0;
-    };
-
-    if (has_suffix(L".apfs.img") || has_suffix(L".img") || has_suffix(L".apfs.fixture"))
-    {
-        return true;
-    }
-
-    const auto last_dot = normalized.find_last_of(L'.');
-    if (last_dot != std::wstring::npos)
-    {
-        const auto extension = normalized.substr(last_dot);
-        if (extension == L".img" || extension == L".apfs" || extension == L".fixture")
-        {
-            return true;
-        }
-    }
-
-    // Fixture detection is explicit-pattern only. Parent directory names like
-    // "fixtures" or "synthetic" must not relax canonical non-fixture safety gates.
-    return false;
-}
-
-bool RequiresCanonicalMutationGate(const Arguments& args)
-{
-    if (args.device.empty() || !IsFixtureImagePathForCanonicalGate(args.device))
-    {
-        // Non-fixture/unknown media must always require canonical mutation gating.
-        return true;
-    }
-
-    // Treat strict non-fixture scaffold controls as canonical gate requirements.
-    return args.write_require_canonical_commit ||
-           args.write_disallow_scaffold_commit_on_non_fixture ||
-           args.write_reject_scaffold_replay_blob_on_non_fixture ||
-           args.write_require_canonical_replay_candidate_on_non_fixture;
-}
-
-void ApplyNonFixtureCanonicalSafetyOverrides(Arguments& args)
-{
-    if (args.device.empty() || !IsFixtureImagePathForCanonicalGate(args.device))
-    {
-        args.allow_legacy_scaffold_for_fixtures = false;
-        args.write_require_canonical_commit = true;
-        args.write_disallow_scaffold_commit_on_non_fixture = true;
-        args.write_reject_scaffold_replay_blob_on_non_fixture = true;
-        args.write_require_canonical_replay_candidate_on_non_fixture = true;
-    }
-}
-
 bool IsNativeMutationWriteEnabled(const MountContext* c)
 {
     if (!c)
@@ -12248,7 +11038,6 @@ bool IsNativeMutationWriteEnabled(const MountContext* c)
         }
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
     if (c->test_force_native_mutation_staging_success)
     {
@@ -12267,15 +11056,7 @@ bool IsNativeMutationWriteEnabled(const MountContext* c)
         return false;
     }
 
-    if (RequiresCanonicalMutationGate(c->args))
-    {
-        return c->metadata_store->IsCanonicalCommitReady();
-    }
-
-    return true;
-#else
-    return false;
-#endif
+    return c->metadata_store->IsCanonicalCommitReady();
 }
 
 bool IsMutationWriteEnabled(const MountContext* c)
@@ -12296,20 +11077,6 @@ bool ReportsReadOnly(const MountContext* context)
         (!context->overlay_write_enabled.load(std::memory_order_acquire) &&
          !context->native_write_enabled.load(std::memory_order_acquire));
 }
-
-bool HasRequiredRecoveryIdentityForNativeWrite(const Arguments& args)
-{
-    if (args.readwrite &&
-        IsWriteBackendMode(args.write_backend, L"Native") &&
-        IsRawPhysicalDevicePath(args.device))
-    {
-        return IsValidRecoveryIdentity(args.recovery_identity);
-    }
-
-    return true;
-}
-
-void RequestGroupedDeferredAcceptanceFinish(MountContext* c);
 
 bool BeginMutationShutdownDrain(MountContext* c)
 {
@@ -12335,7 +11102,6 @@ bool BeginMutationShutdownDrain(MountContext* c)
             break;
         }
     }
-    RequestGroupedDeferredAcceptanceFinish(c);
     const auto admission_state_after_flag =
         c->mutation_admission_state.load(std::memory_order_acquire);
     const auto initial_external = MutationAdmissionCount(admission_state_after_flag);
@@ -12716,7 +11482,6 @@ void CleanupHydrationSession(MountContext* c)
     std::filesystem::remove_all(c->session_root, ec);
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 std::filesystem::path BuildLegacyRecoveryMarkerPath(
     const Arguments& args,
     const std::filesystem::path& recovery_root)
@@ -12785,8 +11550,7 @@ std::filesystem::path ResolveRecoveryRoot()
 
 std::filesystem::path BuildRecoveryMarkerPath(const Arguments& args)
 {
-    const auto recovery_root = args.backup_image.enabled
-        ? std::filesystem::path(args.backup_image.journal_root) / L"recovery" : ResolveRecoveryRoot();
+    const auto recovery_root = ResolveRecoveryRoot();
     if (!args.recovery_identity.empty())
     {
         return recovery_root /
@@ -12797,7 +11561,6 @@ std::filesystem::path BuildRecoveryMarkerPath(const Arguments& args)
     return BuildLegacyRecoveryMarkerPath(args, recovery_root);
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 bool EndsWithIgnoreCase(const std::wstring& value, const std::wstring& suffix)
 {
     return value.size() >= suffix.size() &&
@@ -12870,34 +11633,6 @@ bool LegacySpoolRootHasAmbiguousEvidence(
     const Arguments& args)
 {
     const auto wal_path = root / "write-ahead.wal";
-    if (args.enable_raw_snapshots)
-    {
-        // Startup inspection cannot inherit the legacy reader's repair path.
-        // Any matching legacy history needs explicit reconciliation first.
-        UniqueWinHandle held(CreateFileW(wal_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-            nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (held.get() == INVALID_HANDLE_VALUE)
-        {
-            const auto error = GetLastError();
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return true;
-            std::error_code ec;
-            if (!LegacySpoolDirectoryNameMatchesVolume(root, args)) return false;
-            for (const auto* name : {L"payload-spool.bin", L"payload-spool.idx"})
-            {
-                const auto status = std::filesystem::symlink_status(root / name, ec);
-                if (ec == std::errc::no_such_file_or_directory) ec.clear();
-                else if (ec || std::filesystem::exists(status)) return true;
-            }
-            return false;
-        }
-        const auto history = apfsaccess::rw::WriteAheadLog::ReadAllEvidenceFromHeldHandle(
-            held.get(), "", {64ull << 20, 1000000}, 256ull << 20);
-        if (history.status != apfsaccess::rw::WriteAheadLog::ReadStatus::Ok || history.recovered_torn_tail)
-            return true;
-        return LegacySpoolDirectoryNameMatchesVolume(root, args) ||
-            std::any_of(history.records.begin(), history.records.end(), [&](const auto& record)
-                { return LegacyWalIdentityMatchesVolume(record.volume_identity, args); });
-    }
     std::error_code ec;
     const auto wal_exists = std::filesystem::is_regular_file(wal_path, ec) && !ec;
     if (!wal_exists)
@@ -13039,14 +11774,10 @@ std::optional<std::filesystem::path> FindAmbiguousLegacyRecoveryEvidence(
     }
     if (spool_base_exists)
     {
-        std::size_t inspected = 0;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         for (std::filesystem::directory_iterator it(spool_base_root, ec), end;
              !ec && it != end;
              it.increment(ec))
         {
-            if (args.enable_raw_snapshots && (++inspected > 4096 || std::chrono::steady_clock::now() >= deadline))
-                return spool_base_root;
             if (!it->is_directory(ec) || ec || it->path() == stable_spool_root)
             {
                 ec.clear();
@@ -13084,14 +11815,10 @@ std::optional<std::filesystem::path> FindAmbiguousLegacyRecoveryEvidence(
     }
     if (recovery_root_exists)
     {
-        std::size_t inspected = 0;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         for (std::filesystem::directory_iterator it(recovery_root, ec), end;
              !ec && it != end;
              it.increment(ec))
         {
-            if (args.enable_raw_snapshots && (++inspected > 4096 || std::chrono::steady_clock::now() >= deadline))
-                return recovery_root;
             if (!it->is_regular_file(ec) || ec || it->path() == stable_marker ||
                 !EndsWithIgnoreCase(it->path().filename().wstring(), marker_suffix))
             {
@@ -13231,7 +11958,6 @@ void PreflightRecoveryIdentityStartup(MountContext& ctx)
         std::wcerr << L"[FsHost] Immutable recovery identity policy blocked native RW startup (reason="
             << ctx.runtime_recovery_reason << L"); the volume will remain mounted read-only." << std::endl;
 }
-#endif
 
 std::uint64_t ComputeWriteCommitTimeoutBudgetSeconds(
     int configured_timeout_seconds,
@@ -13407,7 +12133,6 @@ bool ArmRecoveryMarkerForPendingWriteAheadLog(
 NTSTATUS CommitNativeMutationsBestEffort(
     MountContext* c,
     const wchar_t* origin
-#ifdef APFSACCESS_HAS_RW_ENGINE
     , const apfsaccess::catalog::ContainerPrepublicationHook&
         manifest_prepublication_hook = {}
     , const std::function<bool(const apfsaccess::rw::MetadataStore&, std::string&)>&
@@ -13418,7 +12143,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
     , bool preserve_unaccepted_manifest_queue = false
     , const std::function<bool()>& namespace_publication = {}
     , const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal = nullptr
-#endif
 );
 bool HasPendingNativeMutations(MountContext* c);
 bool HasUnappliedAcceptedWorkBestEffort(MountContext* c);
@@ -13435,7 +12159,6 @@ bool CompleteDeferredCommitBarrier(
     bool success,
     NTSTATUS status,
     bool* effective_success = nullptr);
-bool DeferredCommitPressureReached(MountContext* c);
 bool DrainNativeMutationsForDeferredPressure(MountContext* c);
 
 bool HasBlockedRecoveryEvidence(const MountContext& context)
@@ -13467,19 +12190,9 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
     MountContext* c,
     const wchar_t* origin,
     std::uint64_t* accepted_sequence = nullptr,
-    GroupedDeferredAcceptanceFailureReason* failure_reason = nullptr,
-    MutationCallbackScope* callback_scope = nullptr,
     bool wait_for_durability = true,
     std::uint64_t preimage_checkpoint_xid = 0);
-bool AcceptMutationJournalForGroupedDeferredCommitBestEffort(
-    MountContext* c,
-    MutationCallbackScope& mutation_scope,
-    const wchar_t* origin,
-    std::uint64_t* accepted_sequence = nullptr,
-    bool* grouped_attempted = nullptr,
-    bool* grouped_failure_handled = nullptr);
 void AbortMutationJournalBestEffort(MountContext* c, const wchar_t* origin);
-#ifdef APFSACCESS_HAS_RW_ENGINE
 struct ManifestJournalExpectation
 {
     apfsaccess::rw::TransactionManager::MutationKind kind =
@@ -13504,7 +12217,8 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
     bool defer_finalization = false,
     ManifestCommitOutcome* manifest_result = nullptr,
     bool preserve_unaccepted_manifest_queue = false,
-    const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal = nullptr);
+    const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal = nullptr,
+    bool may_save_first = true);
 enum class ManifestWriteBatchResult
 {
     NotEligible,
@@ -13513,6 +12227,8 @@ enum class ManifestWriteBatchResult
 };
 
 NTSTATUS DrainManifestSiblingAcceptedWrites(MountContext* c);
+NTSTATUS PrepareManifestAcceptance(MountContext* c);
+NTSTATUS SaveAcceptedWork(MountContext* c);
 struct ManifestTimestampContinuation
 {
     apfsaccess::rw::MetadataStore::PayloadIdentity identity;
@@ -13541,7 +12257,6 @@ ManifestWriteBatchResult AcceptQueuedManifestWritesWithWalBestEffort(
     const void* payload,
     std::uint32_t payload_bytes,
     const wchar_t* origin);
-#endif
 NTSTATUS DrainDeferredAccessTimes(MountContext* c);
 NTSTATUS DrainDeferredAccessTimesIfNeeded(MountContext* c, const Node* target = nullptr, bool force_all = true);
 void StartDeferredCommitWorker(MountContext* c);
@@ -13549,94 +12264,12 @@ bool StopDeferredCommitWorker(MountContext* c);
 NTSTATUS LatchDeferredWalAcceptanceFailureBeforeApfsCommit(
     MountContext* c,
     const wchar_t* origin);
-bool NodePathCommittedForExperimentalRename(MountContext* c, const std::wstring& path, bool require_directory);
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 using NativeCommitUrgency = apfsaccess::rw::WritePipeline::CommitUrgency;
-#else
-enum class NativeCommitUrgency
-{
-    None,
-    MetadataOnlyCanDelay,
-    FileContentCloseCanDelay,
-    DirtyLimitMustCommit,
-    UserFlushMustCommit,
-    NamespaceBoundaryMustCommit,
-    DeleteBoundaryMustCommit,
-    ShutdownMustCommit,
-};
-#endif
-
-NativeCommitUrgency ClassifyNativeCommitRequest(
-    MountContext* c,
-    const wchar_t* origin,
-    bool has_delete_plans,
-    bool namespace_boundary);
-
-void LatchDirtyTransactionLimitExceeded(MountContext* c, std::size_t dirty_limit)
-{
-    if (!c)
-    {
-        return;
-    }
-
-    const auto fail_closed = apfsaccess::rw::WritePipeline::AbortOrFailClosed({
-        true,
-        IsRecoveryPolicyFailClosed(c->args.write_recovery_policy),
-    });
-    {
-        std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
-        c->recovery_active = true;
-        c->runtime_recovery_reason = L"DirtyTransactionLimitExceeded";
-        c->runtime_last_recovery_action = L"DowngradedAfterDirtyTransactionLimit";
-        if (fail_closed.should_fail_closed)
-        {
-            c->write_degraded = true;
-            c->native_write_enabled = false;
-            c->overlay_write_enabled = false;
-        }
-    }
-
-    std::wcerr << L"[FsHost] RW native-mutation warning: pending mutation limit reached ("
-        << dirty_limit
-        << L") and write path was downgraded for safety."
-        << std::endl;
-    (void)UpdateRecoveryMarkerBestEffort(c, true);
-    (void)WriteHostStatusFile(*c);
-}
-
-bool DrainNativeMutationsForDirtyLimit(MountContext* c, std::size_t dirty_limit, const wchar_t* origin)
-{
-    if (!c || !IsNativeWriteEnabled(c) || !c->metadata_store)
-    {
-        return true;
-    }
-
-    std::wcerr << L"[FsHost] RW native-mutation: pending mutation limit reached ("
-        << dirty_limit
-        << L"); draining commit before accepting more writes."
-        << std::endl;
-
-    const auto status = DrainNativeMutationsByPolicy(c, origin);
-    if (NT_SUCCESS(status))
-    {
-        return FinalizeMutationJournalBestEffort(c, origin);
-    }
-
-    std::wcerr << L"[FsHost] RW native-mutation warning: dirty-limit drain failed with status 0x"
-        << std::hex << static_cast<unsigned long>(status) << std::dec
-        << L"."
-        << std::endl;
-    RestoreDeferredDeleteRollbackPlans(c);
-    RestoreDeferredRenameRollbackPlans(c);
-    LatchDirtyTransactionLimitExceeded(c, dirty_limit);
-    return false;
-}
 
 bool DrainNativeMutationsForDeferredPressure(MountContext* c)
 {
     if (!c ||
-        !IsDeferCloseCommitsEnabled() ||
         !IsNativeWriteEnabled(c))
     {
         return true;
@@ -13654,7 +12287,6 @@ bool DrainNativeMutationsForDeferredPressure(MountContext* c)
     return FinalizeMutationJournalBestEffort(c, L"DirtyLimit");
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 const wchar_t* operation_text_for_manifest(
     apfsaccess::rw::MetadataStore::MutationOperation operation) noexcept
 {
@@ -13690,8 +12322,6 @@ const wchar_t* operation_text_for_manifest(
         return L"RemoveExtendedAttribute";
     case apfsaccess::rw::MetadataStore::MutationOperation::RewriteCompressedContent:
         return L"RewriteCompressedContent";
-    case apfsaccess::rw::MetadataStore::MutationOperation::CloneFile:
-        return L"CloneFile";
     default:
         return L"Unknown";
     }
@@ -13711,6 +12341,10 @@ void RecordManifestMutationStagingFailure(MountContext& context, const ManifestC
     default: break;
     }
     const auto& failure = *outcome.mutation_staging_failure;
+    if (IsHostMoveTraceEnabled())
+        TraceMove(&context, L"StagingFailure op=" + std::wstring(operation_text_for_manifest(failure.operation)) +
+            L" path='" + failure.path + L"' index=" + std::to_wstring(failure.mutation_index) +
+            L" reason=" + failure.reason);
     std::lock_guard<std::recursive_mutex> runtime_lock(context.runtime_state_mutex);
     context.last_native_mutation_failure_operation = operation_text_for_manifest(failure.operation);
     context.last_native_mutation_failure_path = failure.path;
@@ -13722,7 +12356,6 @@ void RecordManifestMutationStagingFailure(MountContext& context, const ManifestC
     context.last_native_mutation_failure_offset = failure.offset;
     context.last_native_mutation_failure_length = failure.length;
 }
-#endif
 
 NTSTATUS CaptureNativeXattrsBeforeUnlink(MountContext* c, const std::wstring& path);
 
@@ -13757,11 +12390,6 @@ bool RecordNativeMutationBestEffort(
     }
 
     using Operation = apfsaccess::rw::MetadataStore::MutationOperation;
-    if (c->args.backup_image.enabled &&
-        (WideToUtf8(path).size() > 4096 || WideToUtf8(secondary_path).size() > 4096 ||
-         ((operation == Operation::SetFileSize || operation == Operation::SetAllocationSize) && length > (8ull << 20)) ||
-         (operation == Operation::Write && (offset > (8ull << 20) || length > (8ull << 20) - offset))))
-        return false;
     if (operation == Operation::Delete && !NT_SUCCESS(CaptureNativeXattrsBeforeUnlink(c, path))) return false;
     if (operation == Operation::Rename && replace_if_exists)
     {
@@ -13848,290 +12476,47 @@ bool RecordNativeMutationBestEffort(
         request.generation = compression_source.generation;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (IsManifestSession(c))
+    c->manifest_preaccept_failure_status.store(STATUS_SUCCESS, std::memory_order_release);
+    // Manifest sessions always defer: the worker commits the queued
+    // batch through the container funnel (stage+commit atomically under
+    // the container mutex), so nothing is staged eagerly here and the
+    // staged-payload identity stays deferred (payload spools by path).
+    if (!UpdateRecoveryMarkerBestEffort(c, true))
     {
-        c->manifest_preaccept_failure_status.store(STATUS_SUCCESS, std::memory_order_release);
-        // Manifest sessions always defer: the worker commits the queued
-        // batch through the container funnel (stage+commit atomically under
-        // the container mutex), so nothing is staged eagerly here and the
-        // staged-payload identity stays deferred (payload spools by path).
-        if (!UpdateRecoveryMarkerBestEffort(c, true))
-        {
-            std::wcerr << L"[FsHost] RW native-mutation warning: failed to persist recovery marker before queueing." << std::endl;
-            return false;
-        }
-        const auto manifest_dirty_limit =
-            (std::max)(atomic_batch_limit, static_cast<std::size_t>((std::max)(1, c->args.write_max_dirty_transactions)));
-        if (ManifestQueuedRequestCount(c) >= manifest_dirty_limit)
-        {
-            // A manifest request has no replay-safe object identity until the
-            // coordinator stages it under the shared container lock. Never
-            // publish an identity-less pressure batch; the callback-level
-            // WAL binder below drains every normally accepted request.
-            std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
-            c->last_native_mutation_failure_operation = operation_text_for_manifest(operation);
-            c->last_native_mutation_failure_path = path;
-            c->last_native_mutation_failure_secondary_path = secondary_path;
-            c->last_native_mutation_failure_status = L"manifest-unjournaled-queue-limit";
-            c->last_native_mutation_failure_reason.clear();
-            c->last_native_mutation_failure_status_code.reset();
-            c->last_native_mutation_failure_index.reset();
-            c->last_native_mutation_failure_offset = offset;
-            c->last_native_mutation_failure_length = length;
-            return false;
-        }
-        EnqueueManifestRequest(c, request);
-        if (staged_payload_identity)
-        {
-            *staged_payload_identity = {};
-        }
-        if (metadata_staged)
-        {
-            *metadata_staged = false;
-        }
-        InvalidatePayloadIdentityCache(c);
-        return true;
-    }
-#endif
-
-    apfsaccess::rw::MetadataStore::MutationStatus status = apfsaccess::rw::MetadataStore::MutationStatus::NotReady;
-    std::wstring failure_reason;
-    // Drain older work before the first member, never between members of a batch.
-    const auto configured_dirty_limit = static_cast<std::size_t>(std::max(1, c->args.write_max_dirty_transactions));
-    const auto dirty_limit = start_atomic_batch ? configured_dirty_limit :
-        (std::max)(atomic_batch_limit, configured_dirty_limit);
-    bool drained_for_dirty_limit = false;
-    bool drained_for_deferred_pressure = false;
-    bool recovery_marker_armed = false;
-    bool recovery_marker_was_clean = false;
-    for (;;)
-    {
-        bool should_drain_dirty_limit = false;
-        bool should_drain_deferred_pressure = false;
-        bool should_arm_recovery_marker = false;
-        {
-            auto metadata_lock = AcquireObservedMutex(c->metadata_mutex, &c->perf_metadata_mutex_wait);
-            should_drain_deferred_pressure =
-                (atomic_batch_limit == 0 || start_atomic_batch) &&
-                IsDeferCloseCommitsEnabled() &&
-                (c->metadata_store->PendingPayloadDirtyByteEstimate() >=
-                    kDeferredCloseCommitPayloadBytesThreshold ||
-                 c->metadata_store->PendingPayloadObjectSummaryCount() >=
-                    kDeferredCloseCommitBurstThreshold);
-            if (!should_drain_deferred_pressure)
-            {
-                const auto decision = apfsaccess::rw::WritePipeline::StageForegroundMutation({
-                    IsNativeWriteEnabled(c),
-                    c->metadata_store != nullptr,
-                    c->metadata_store->PendingMutationCount(),
-                    dirty_limit,
-                });
-                if (decision.should_stage)
-                {
-                    if (!recovery_marker_armed)
-                    {
-                        should_arm_recovery_marker = true;
-                    }
-                    else
-                    {
-                        ScopedPerfTimer metadata_stage_scope(&c->perf_metadata_stage);
-                        status = c->backup_held && c->backup_held->source
-                            ? c->metadata_store->StageBackupRetainedTypedMutation(*c->backup_held->source, request, staged_payload_identity, unlink_outcome)
-                            : c->metadata_store->StageMutation(request, staged_payload_identity, unlink_outcome);
-                        if (status != apfsaccess::rw::MetadataStore::MutationStatus::Applied)
-                        {
-                            failure_reason = c->metadata_store->LastMutationFailureReason();
-                        }
-                        break;
-                    }
-                }
-                else
-                {
-                    should_drain_dirty_limit = decision.should_drain_dirty_limit;
-                }
-            }
-        }
-
-        if (should_arm_recovery_marker)
-        {
-            {
-                std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
-                recovery_marker_was_clean = !c->pending_native_writes.load(std::memory_order_relaxed);
-            }
-            if (!UpdateRecoveryMarkerBestEffort(c, true))
-            {
-                std::wcerr << L"[FsHost] RW native-mutation warning: failed to persist recovery marker before staging." << std::endl;
-                return false;
-            }
-            recovery_marker_armed = true;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-            if (c->test_pause_after_recovery_marker_arm.load(std::memory_order_acquire))
-            {
-                c->test_recovery_marker_arm_paused.store(true, std::memory_order_release);
-                while (!c->test_release_recovery_marker_arm.load(std::memory_order_acquire))
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            }
-#endif
-            continue;
-        }
-
-        if (should_drain_deferred_pressure)
-        {
-            if (drained_for_deferred_pressure ||
-                !DrainNativeMutationsForDeferredPressure(c))
-            {
-                return false;
-            }
-            drained_for_deferred_pressure = true;
-            recovery_marker_armed = false;
-            continue;
-        }
-
-        if (!should_drain_dirty_limit || drained_for_dirty_limit)
-        {
-            LatchDirtyTransactionLimitExceeded(c, dirty_limit);
-            return false;
-        }
-        if (!DrainNativeMutationsForDirtyLimit(c, dirty_limit, L"DirtyLimit"))
-        {
-            return false;
-        }
-        drained_for_dirty_limit = true;
-        recovery_marker_armed = false;
-    }
-
-    const auto rollback_recovery_marker_if_newly_armed = [&]()
-    {
-        if (recovery_marker_armed && recovery_marker_was_clean &&
-            !UpdateRecoveryMarkerBestEffort(c, false))
-        {
-            std::wcerr << L"[FsHost] RW native-mutation warning: failed to roll back the recovery marker after mutation rejection." << std::endl;
-        }
-    };
-
-    if (status != apfsaccess::rw::MetadataStore::MutationStatus::Applied)
-    {
-        const wchar_t* status_text = L"unknown";
-        const wchar_t* operation_text = L"Unknown";
-        switch (operation)
-        {
-        case apfsaccess::rw::MetadataStore::MutationOperation::CreateFile:
-            operation_text = L"CreateFile";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::CreateDirectory:
-            operation_text = L"CreateDirectory";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::Write:
-            operation_text = L"Write";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize:
-            operation_text = L"SetFileSize";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::SetAllocationSize:
-            operation_text = L"SetAllocationSize";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::Rename:
-            operation_text = L"Rename";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::Delete:
-            operation_text = L"Delete";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::SetBasicInfo:
-            operation_text = L"SetBasicInfo";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata:
-            operation_text = L"SetInodeMetadata";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::SetSymbolicLinkTarget:
-            operation_text = L"SetSymbolicLinkTarget";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::RemoveSymbolicLinkTarget:
-            operation_text = L"RemoveSymbolicLinkTarget";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationOperation::RestoreDirectoryFromSymbolicLink:
-            operation_text = L"RestoreDirectoryFromSymbolicLink";
-            break;
-        default:
-            break;
-        }
-        switch (status)
-        {
-        case apfsaccess::rw::MetadataStore::MutationStatus::NotReady:
-            status_text = L"not-ready";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationStatus::InvalidRequest:
-            status_text = L"invalid-request";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationStatus::AllocationFailed:
-            status_text = L"allocation-failed";
-            break;
-        case apfsaccess::rw::MetadataStore::MutationStatus::UnsupportedOperation:
-            status_text = L"unsupported-operation";
-            break;
-        default:
-            break;
-        }
-
-        if (operation == apfsaccess::rw::MetadataStore::MutationOperation::Delete &&
-            !_wcsicmp(failure_reason.c_str(), L"DeleteTargetMissing"))
-        {
-            rollback_recovery_marker_if_newly_armed();
-            std::wcerr << L"[FsHost] RW native-mutation info: delete target '"
-                << path
-                << L"' is already absent from native APFS metadata; treating duplicate delete as idempotent."
-                << std::endl;
-            return true;
-        }
-
-        {
-            std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
-            c->last_native_mutation_failure_operation = operation_text;
-            c->last_native_mutation_failure_path = path;
-            c->last_native_mutation_failure_secondary_path = secondary_path;
-            c->last_native_mutation_failure_reason = failure_reason;
-            c->last_native_mutation_failure_status = status_text;
-            c->last_native_mutation_failure_status_code = static_cast<int>(status);
-            c->last_native_mutation_failure_index.reset();
-            c->last_native_mutation_failure_offset = offset;
-            c->last_native_mutation_failure_length = length;
-        }
-
-        std::wcerr << L"[FsHost] RW native-mutation warning: failed to apply mutation operation for path '"
-            << path
-            << L"' (status="
-            << status_text;
-        if (!failure_reason.empty())
-        {
-            std::wcerr << L", reason=" << failure_reason;
-        }
-        std::wcerr << L")."
-            << std::endl;
-        rollback_recovery_marker_if_newly_armed();
+        std::wcerr << L"[FsHost] RW native-mutation warning: failed to persist recovery marker before queueing." << std::endl;
         return false;
     }
-
+    const auto manifest_dirty_limit =
+        (std::max)(atomic_batch_limit, static_cast<std::size_t>((std::max)(1, c->args.write_max_dirty_transactions)));
+    if (ManifestQueuedRequestCount(c) >= manifest_dirty_limit)
+    {
+        // A manifest request has no replay-safe object identity until the
+        // coordinator stages it under the shared container lock. Never
+        // publish an identity-less pressure batch; the callback-level
+        // WAL binder below drains every normally accepted request.
+        std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
+        c->last_native_mutation_failure_operation = operation_text_for_manifest(operation);
+        c->last_native_mutation_failure_path = path;
+        c->last_native_mutation_failure_secondary_path = secondary_path;
+        c->last_native_mutation_failure_status = L"manifest-unjournaled-queue-limit";
+        c->last_native_mutation_failure_reason.clear();
+        c->last_native_mutation_failure_status_code.reset();
+        c->last_native_mutation_failure_index.reset();
+        c->last_native_mutation_failure_offset = offset;
+        c->last_native_mutation_failure_length = length;
+        return false;
+    }
+    EnqueueManifestRequest(c, request);
+    if (staged_payload_identity)
+    {
+        *staged_payload_identity = {};
+    }
     if (metadata_staged)
     {
-        *metadata_staged = true;
+        *metadata_staged = false;
     }
     InvalidatePayloadIdentityCache(c);
     return true;
-}
-
-PayloadSpoolReadIdentities ResolvePayloadSpoolIdentities(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path)
-{
-    return ResolvePayloadSpoolIdentitiesForCanonicalKeys(
-        c,
-        visible_path,
-        Key(c, visible_path),
-        committed_read_path,
-        Key(c, committed_read_path));
 }
 
 PayloadSpoolReadIdentities ResolvePayloadSpoolIdentitiesForCanonicalKeys(
@@ -14166,9 +12551,7 @@ PayloadSpoolReadIdentities ResolvePayloadSpoolIdentitiesForCanonicalKeys(
     auto metadata_lock = AcquireObservedMutex(c->metadata_mutex, &c->perf_metadata_mutex_wait);
     const auto lookup = [&](const std::wstring& path, const std::wstring& path_key)
     {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        ++g_payload_identity_lookup_count_for_test;
-#endif
+        COUNT_FOR_TEST(g_payload_identity_lookup_count_for_test, 1);
         (void)path;
         return c->metadata_store->LookupWorkingPayloadIdentityByCanonicalPathKey(path_key);
     };
@@ -14201,51 +12584,6 @@ std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity> ResolvePayloadSpoo
         path_key,
         path,
         path_key).visible;
-}
-
-bool AppendPayloadSpoolForIdentityBestEffort(
-    MountContext* c,
-    const std::wstring& path,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity& identity,
-    std::uint64_t offset,
-    const void* payload,
-    std::uint32_t payload_bytes,
-    std::uint64_t wal_sequence,
-    apfsaccess::rw::PayloadSpool::AppendResult* append_result = nullptr)
-{
-    if (!c ||
-        !c->payload_spool ||
-        c->payload_spool_volume_identity.empty() ||
-        !payload ||
-        payload_bytes == 0)
-    {
-        return true;
-    }
-
-    ScopedPerfTimer payload_spool_scope(&c->perf_payload_spool_append);
-    const auto status = c->payload_spool->AppendWithStatus({
-        c->payload_spool_volume_identity,
-        identity.object_id,
-        identity.generation,
-        offset,
-        wal_sequence,
-        std::span<const std::byte>(
-            static_cast<const std::byte*>(payload),
-            static_cast<std::size_t>(payload_bytes)),
-        }, append_result);
-    const auto staged = status == apfsaccess::rw::PayloadSpool::AppendStatus::Succeeded;
-    if (!staged && IsHostCommitTraceEnabled())
-    {
-        std::wcerr << L"[FsHost] RW payload-spool warning: failed to stage dirty range for '"
-            << path
-            << L"' at offset "
-            << offset
-            << L" (bytes="
-            << payload_bytes
-            << L")."
-            << std::endl;
-    }
-    return staged;
 }
 
 enum class PayloadSpoolCapacityOutcome
@@ -14313,6 +12651,22 @@ PayloadSpoolCapacityOutcome EnsurePayloadSpoolCapacityBeforeNativeWriteBestEffor
         : PayloadSpoolCapacityOutcome::UnsafeFailure;
 }
 
+void LogPayloadSpoolOverlayRefusal(MountContext* c, const std::wstring& path)
+{
+    if (c && c->payload_spool && c->payload_spool->RecoveryRequired())
+    {
+        std::wcerr << L"[FsHost] RW payload-spool recovery: refusing read of '"
+            << path
+            << L"'; it may have accepted writes that are not yet APFS-durable, so its committed bytes would be stale."
+            << std::endl;
+        return;
+    }
+    std::wcerr << L"[FsHost] RW payload-spool warning: dirty range checksum/read failed for '"
+        << path
+        << L"'; refusing stale metadata fallback bytes."
+        << std::endl;
+}
+
 bool OverlayPayloadSpoolBestEffort(
     MountContext* c,
     const std::wstring& path,
@@ -14350,10 +12704,7 @@ bool OverlayPayloadSpoolBestEffort(
     }
     if (!ok)
     {
-        std::wcerr << L"[FsHost] RW payload-spool warning: dirty range checksum/read failed for '"
-            << path
-            << L"'; refusing stale metadata fallback bytes."
-            << std::endl;
+        LogPayloadSpoolOverlayRefusal(c, path);
     }
     return ok;
 }
@@ -14383,31 +12734,6 @@ bool OverlayPayloadSpoolBestEffort(
     return OverlayPayloadSpoolBestEffort(c, path, *identity, offset, destination, destination_size);
 }
 
-bool HasReadablePayloadSpoolRange(
-    MountContext* c,
-    const std::wstring& path,
-    std::uint64_t offset,
-    std::size_t bytes_to_read)
-{
-    if (!c || !c->payload_spool || bytes_to_read == 0)
-    {
-        return false;
-    }
-
-    const auto identity = ResolvePayloadSpoolIdentity(c, path);
-    if (!identity.has_value())
-    {
-        return false;
-    }
-
-    return c->payload_spool->IsRangeFullyCovered(
-        c->payload_spool_volume_identity,
-        identity->object_id,
-        identity->generation,
-        offset,
-        static_cast<std::uint64_t>(bytes_to_read));
-}
-
 bool HasReadablePayloadSpoolRangeWithIdentity(
     MountContext* c,
     const std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity>& identity,
@@ -14427,25 +12753,6 @@ bool HasReadablePayloadSpoolRangeWithIdentity(
         static_cast<std::uint64_t>(bytes_to_read));
 }
 
-std::uint64_t PayloadSpoolLogicalEndBestEffort(MountContext* c, const std::wstring& path)
-{
-    if (!c || !c->payload_spool)
-    {
-        return 0;
-    }
-
-    const auto identity = ResolvePayloadSpoolIdentity(c, path);
-    if (!identity.has_value())
-    {
-        return 0;
-    }
-
-    return c->payload_spool->MaxDirtyRangeEnd(
-        c->payload_spool_volume_identity,
-        identity->object_id,
-        identity->generation);
-}
-
 std::uint64_t PayloadSpoolLogicalEndWithIdentity(
     MountContext* c,
     const std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity>& identity)
@@ -14459,56 +12766,6 @@ std::uint64_t PayloadSpoolLogicalEndWithIdentity(
         c->payload_spool_volume_identity,
         identity->object_id,
         identity->generation);
-}
-
-bool ReadPayloadSpoolRangeIfFullyCovered(
-    MountContext* c,
-    const std::wstring& path,
-    std::uint64_t file_size,
-    std::uint64_t offset,
-    ULONG requested_bytes,
-    std::byte* destination,
-    std::size_t& bytes_read)
-{
-    bytes_read = 0;
-    const auto spool_logical_end = PayloadSpoolLogicalEndBestEffort(c, path);
-    const auto logical_size = std::max(file_size, spool_logical_end);
-    if (!c || !destination || requested_bytes == 0 || offset >= logical_size)
-    {
-        return c != nullptr && destination != nullptr;
-    }
-
-    const auto available_u64 = logical_size - offset;
-    const auto bytes_to_read = static_cast<std::size_t>(std::min<std::uint64_t>(
-        static_cast<std::uint64_t>(requested_bytes),
-        available_u64));
-    std::fill_n(destination, bytes_to_read, std::byte{0});
-
-    const auto identity = ResolvePayloadSpoolIdentity(c, path);
-    if (!identity.has_value())
-    {
-        return false;
-    }
-
-    std::size_t bytes_overlayed = 0;
-    if (!OverlayPayloadSpoolBestEffort(
-            c,
-            path,
-            *identity,
-            offset,
-            destination,
-            bytes_to_read,
-            &bytes_overlayed))
-    {
-        return false;
-    }
-    if (bytes_overlayed != bytes_to_read)
-    {
-        return false;
-    }
-
-    bytes_read = bytes_to_read;
-    return true;
 }
 
 bool ReadPayloadSpoolRangeIfFullyCoveredWithIdentity(
@@ -14658,6 +12915,9 @@ bool OverlayPayloadSpoolForReadPathsWithIdentitiesAndLogicalEnd(
     {
         return true;
     }
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+    if (g_payload_overlay_hook) g_payload_overlay_hook(c);
+#endif
 
     const auto overlay_identity = [&, destination, destination_size](
         const std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity>& identity) -> bool
@@ -14680,10 +12940,7 @@ bool OverlayPayloadSpoolForReadPathsWithIdentitiesAndLogicalEnd(
                 bytes_overlayed,
                 identity_logical_end))
         {
-            std::wcerr << L"[FsHost] RW payload-spool warning: dirty range checksum/read failed for '"
-                << visible_path
-                << L"'; refusing stale metadata fallback bytes."
-                << std::endl;
+            LogPayloadSpoolOverlayRefusal(c, visible_path);
             return false;
         }
         logical_end = (std::max)(logical_end, identity_logical_end);
@@ -14734,85 +12991,6 @@ bool ReadPayloadSpoolRangeIfFullyCoveredForReadPathsWithIdentities(
         bytes_read);
 }
 
-bool HasReadablePayloadSpoolRangeForReadPaths(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path,
-    std::uint64_t offset,
-    std::size_t bytes_to_read)
-{
-    return HasReadablePayloadSpoolRange(c, visible_path, offset, bytes_to_read) ||
-        (!IsSameNormalizedPath(c, visible_path, committed_read_path) &&
-            HasReadablePayloadSpoolRange(c, committed_read_path, offset, bytes_to_read));
-}
-
-std::uint64_t PayloadSpoolLogicalEndForReadPaths(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path)
-{
-    auto logical_end = PayloadSpoolLogicalEndBestEffort(c, visible_path);
-    if (!IsSameNormalizedPath(c, visible_path, committed_read_path))
-    {
-        logical_end = std::max(logical_end, PayloadSpoolLogicalEndBestEffort(c, committed_read_path));
-    }
-    return logical_end;
-}
-
-bool OverlayPayloadSpoolForReadPathsBestEffort(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path,
-    std::uint64_t offset,
-    std::byte* destination,
-    std::size_t destination_size)
-{
-    if (!OverlayPayloadSpoolBestEffort(c, visible_path, offset, destination, destination_size))
-    {
-        return false;
-    }
-    if (!IsSameNormalizedPath(c, visible_path, committed_read_path))
-    {
-        return OverlayPayloadSpoolBestEffort(c, committed_read_path, offset, destination, destination_size);
-    }
-    return true;
-}
-
-bool ReadPayloadSpoolRangeIfFullyCoveredForReadPaths(
-    MountContext* c,
-    const std::wstring& visible_path,
-    const std::wstring& committed_read_path,
-    std::uint64_t file_size,
-    std::uint64_t offset,
-    ULONG requested_bytes,
-    std::byte* destination,
-    std::size_t& bytes_read)
-{
-    if (ReadPayloadSpoolRangeIfFullyCovered(
-            c,
-            visible_path,
-            file_size,
-            offset,
-            requested_bytes,
-            destination,
-            bytes_read))
-    {
-        return true;
-    }
-    if (IsSameNormalizedPath(c, visible_path, committed_read_path))
-    {
-        return false;
-    }
-    return ReadPayloadSpoolRangeIfFullyCovered(
-        c,
-        committed_read_path,
-        file_size,
-        offset,
-        requested_bytes,
-        destination,
-        bytes_read);
-}
-
 bool TryHydrateFromCurrentPayloadOverlay(
     MountContext* c,
     const std::shared_ptr<Node>& node,
@@ -14829,6 +13007,7 @@ bool TryHydrateFromCurrentPayloadOverlay(
     std::wstring visible_path;
     std::wstring visible_path_key;
     std::wstring committed_read_path;
+    std::uint64_t object_id = 0;
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         if (TryGetNodeLockedNormalized(c, node->path) != node ||
@@ -14850,6 +13029,7 @@ bool TryHydrateFromCurrentPayloadOverlay(
         visible_path = node->path;
         visible_path_key = NodePathKey(c, *node);
         committed_read_path = CommittedReadPathForNodeLocked(c, *node);
+        object_id = node->object_id;
     }
     const auto committed_read_path_key = LowerPathKey(c, committed_read_path);
 
@@ -14926,7 +13106,9 @@ bool TryHydrateFromCurrentPayloadOverlay(
             : PayloadSpoolReadIdentities{};
 
         std::size_t spool_bytes_read = 0;
-        const bool fully_spooled = ReadPayloadSpoolRangeIfFullyCoveredForReadPathsWithIdentities(
+        const auto shortened = ReadShortenedFile(c, object_id, offset, std::span(chunk).first(chunk_bytes));
+        if (shortened && !*shortened) return false;
+        const bool fully_spooled = shortened || ReadPayloadSpoolRangeIfFullyCoveredForReadPathsWithIdentities(
             c,
             visible_path,
             payload_spool_identities,
@@ -14937,12 +13119,13 @@ bool TryHydrateFromCurrentPayloadOverlay(
             spool_bytes_read) &&
             spool_bytes_read == chunk_bytes;
 
-        const bool fresh_file_read = !fully_spooled && ReadFreshFileCohortRange(
-            c, node, visible_path, payload_spool_identities.visible, offset,
+        const bool fresh_file_read = !fully_spooled && ReadNewFileRange(
+            c, payload_spool_identities.visible, offset,
             std::span<std::byte>(chunk.data(), chunk_bytes));
         if (!fully_spooled && !fresh_file_read)
         {
             std::size_t committed_bytes_read = 0;
+            std::shared_lock<std::shared_mutex> gate;
             const bool committed_read_ok = ReadCommittedFileRangeWithoutMetadataLock(
                 c,
                 committed_read_path_key,
@@ -14951,7 +13134,9 @@ bool TryHydrateFromCurrentPayloadOverlay(
                 chunk_bytes,
                 chunk.data(),
                 chunk_bytes,
-                committed_bytes_read);
+                committed_bytes_read,
+                object_id,
+                &gate);
             if (!committed_read_ok)
             {
                 return false;
@@ -15045,8 +13230,7 @@ void PromoteFullySpooledHydrationAfterCheckpointBestEffort(
     std::uint64_t committed_sequence)
 {
     if (!c || !c->payload_spool || !c->metadata_store ||
-        committed_sequence == 0 ||
-        !IsExperimentalPostCheckpointHydrationPromotionEnabled())
+        committed_sequence == 0)
     {
         return;
     }
@@ -15196,13 +13380,6 @@ bool CleanupPayloadSpoolAfterCheckpointBestEffort(MountContext* c, std::uint64_t
         return true;
     }
 
-    if (c->args.backup_image.enabled || c->args.backup_held.enabled)
-    {
-        std::lock_guard journal(c->tx_mutex);
-        if (!c->tx_manager || c->tx_manager->Watermarks().apfs_durable_sequence < committed_sequence ||
-            !c->tx_manager->MarkCleanedThrough(committed_sequence)) return false;
-    }
-
     // Promotion is strictly non-authoritative. It runs only after the APFS
     // checkpoint is durable and before the spool source is discarded; failure
     // leaves hydration stale and cannot turn a successful commit into failure.
@@ -15304,6 +13481,68 @@ bool CanClearDirtyMarkerAgainstCleanCheckpoint(const MountContext& ctx, std::opt
     return true;
 }
 
+// Spool recovery retains every unproven payload byte, but a valid WAL still
+// names each object and path its accepted, not yet cleaned work touches.
+// Fence those and the committed objects now at those paths; every other
+// object reads its committed bytes. Without a valid WAL nothing is admitted.
+bool InstallPayloadSpoolRecoveryReadFenceBestEffort(MountContext& ctx)
+{
+    if (!ctx.payload_spool || !ctx.tx_manager || !ctx.metadata_store)
+    {
+        return false;
+    }
+
+    std::vector<std::uint64_t> unproven_object_ids;
+    std::vector<std::wstring> unproven_paths;
+    {
+        std::lock_guard<std::mutex> tx_lock(ctx.tx_mutex);
+        std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> accepted_transactions;
+        std::string load_failure;
+        if (!ctx.tx_manager->RecoveryStateValid() ||
+            ctx.tx_manager->PendingMutationCount() != 0 ||
+            !ctx.tx_manager->LoadAcceptedTransactionsSinceCleanup(accepted_transactions, &load_failure) ||
+            !load_failure.empty())
+        {
+            return false;
+        }
+        for (const auto& transaction : accepted_transactions)
+        {
+            for (const auto& record : transaction.mutations)
+            {
+                if (record.object_id == 0 && record.path_utf8.empty() && record.secondary_path_utf8.empty())
+                {
+                    return false;
+                }
+                if (record.object_id != 0)
+                {
+                    unproven_object_ids.push_back(record.object_id);
+                }
+                for (const auto* path : {&record.path_utf8, &record.secondary_path_utf8})
+                {
+                    if (!path->empty())
+                    {
+                        unproven_paths.push_back(Utf8ToWide(*path));
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
+        for (const auto& path : unproven_paths)
+        {
+            const auto committed = ctx.metadata_store->LookupWorkingPayloadIdentityByCanonicalPathKey(Key(&ctx, path));
+            if (committed.has_value() && committed->object_id != 0)
+            {
+                unproven_object_ids.push_back(committed->object_id);
+            }
+        }
+    }
+    return ctx.payload_spool->InstallRecoveryReadFence(
+        std::span<const std::uint64_t>(unproven_object_ids.data(), unproven_object_ids.size()));
+}
+
 void ReconcilePayloadSpoolRecoveryAfterMetadataBootstrap(MountContext& ctx, bool payload_spool_recovery_pending)
 {
     if (!payload_spool_recovery_pending ||
@@ -15354,6 +13593,10 @@ void ReconcilePayloadSpoolRecoveryAfterMetadataBootstrap(MountContext& ctx, bool
     LatchPayloadSpoolRecoveryRequired(ctx);
     std::wcerr << L"[FsHost] RW payload spool recovery is required; recovered payload bytes are retained until replay can prove their checkpoint state."
         << std::endl;
+    std::wcerr << (InstallPayloadSpoolRecoveryReadFenceBestEffort(ctx)
+            ? L"[FsHost] Committed files stay readable; files with accepted writes that are not yet APFS-durable refuse reads until replay."
+            : L"[FsHost] The WAL cannot prove which files have accepted writes; every payload-spool read is refused until replay.")
+        << std::endl;
 }
 
 bool BuildAcceptedReplayMutationRequest(
@@ -15361,8 +13604,6 @@ bool BuildAcceptedReplayMutationRequest(
     apfsaccess::rw::MetadataStore::MutationRequest& request)
 {
     request = {};
-    if (record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::CloneFile)
-        return apfsaccess::rw::MetadataStore::NativeCloneFromWal(record, request);
     if (record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::RewriteCompressedContent)
         return apfsaccess::fshost::NativeCompressionRewrite::ReplayRequest(record, request);
     request.path = Utf8ToWide(record.path_utf8);
@@ -15626,14 +13867,18 @@ bool ReadAppleReplayPayloadRange(
         case Operation::Write:
         {
             if (!exists || node_type != NodeType::RegularFile ||
-                record->logical_length > UINT64_MAX - record->logical_offset ||
-                !ReadAcceptedReplayPayload(ctx, *record, payload)) return false;
+                record->logical_length > UINT64_MAX - record->logical_offset) return false;
             const auto write_end = record->logical_offset + record->logical_length;
             if (record->logical_offset > size) zero_range(size, record->logical_offset);
             const auto left = std::max(offset, record->logical_offset);
             const auto right = std::min(end, write_end);
-            if (left < right) std::copy_n(payload.begin() + static_cast<std::size_t>(left - record->logical_offset),
-                static_cast<std::size_t>(right - left), destination.begin() + static_cast<std::size_t>(left - offset));
+            if (left < right)
+            {
+                // Only what is asked for is read and checked: a long copy has hundreds of other pieces.
+                if (!ReadAcceptedReplayPayload(ctx, *record, payload)) return false;
+                std::copy_n(payload.begin() + static_cast<std::size_t>(left - record->logical_offset),
+                    static_cast<std::size_t>(right - left), destination.begin() + static_cast<std::size_t>(left - offset));
+            }
             size = std::max(size, write_end); generation = target_generation; changed = true;
             has_file_storage = true;
             break;
@@ -15883,33 +14128,9 @@ bool VerifyAcceptedReplayMutationApplied(
     }
     case apfsaccess::rw::MetadataStore::MutationOperation::Delete:
     {
-        if (inode.has_value())
-        {
-            return false;
-        }
-        const auto object_inode =
-            ctx.metadata_store->LookupCommittedInodeByObjectId(record.object_id);
-        const bool legacy_fixture = !ctx.metadata_store->AuthoritativeAppleCheckpointView() &&
-            ctx.metadata_store->Context().allow_legacy_scaffold_for_fixtures &&
-            ctx.metadata_store->Device().IsRegularFile();
-        if (record.unlink_outcome)
-        {
-            if (!legacy_fixture) return false;
-            const auto& outcome = *record.unlink_outcome;
-            const auto parent = ctx.metadata_store->LookupCommittedInodeByPath(
-                ParentOfNormalizedPath(NormalizePath(request.path)));
-            if (parent && (!parent->is_directory || parent->object_id != outcome.parent_object_id)) return false;
-            if (outcome.links_after != 0)
-            {
-                return object_inode && !object_inode->is_directory &&
-                    object_inode->xid == outcome.generation_after &&
-                    object_inode->link_count == outcome.links_after;
-            }
-            // Absence cannot prove an inode's earlier existence or its unlink.
-            // The accepted-prefix verifier supplies independently read history.
-            return !object_inode && legacy_fixture;
-        }
-        return !object_inode && legacy_fixture;
+        // Absence cannot prove an inode's earlier existence or its unlink. The
+        // accepted-prefix verifier supplies independently read history.
+        return false;
     }
     default:
         return false;
@@ -16755,23 +14976,12 @@ bool VerifyAcceptedReplayTransactionApplied(
     return true;
 }
 
-bool RebuildPayloadSpoolIndexFromAcceptedWalBestEffort(MountContext& ctx)
+bool RebuildPayloadSpoolIndexFromAcceptedWalBestEffort(MountContext& ctx,
+    const std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction>& accepted_transactions)
 {
     if (!ctx.payload_spool || !ctx.payload_spool->RecoveryRequired() || !ctx.tx_manager)
     {
         return true;
-    }
-
-    std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> accepted_transactions;
-    std::string load_failure;
-    if (!ctx.tx_manager->LoadAcceptedTransactionsSinceCleanup(accepted_transactions, &load_failure))
-    {
-        SetRuntimeRecoveryReason(ctx, L"AcceptedWritePayloadIndexRebuildWalInvalid");
-        std::wcerr << L"[FsHost] Payload-spool index rebuild could not load accepted WAL references: "
-            << Utf8ToWide(load_failure)
-            << L"."
-            << std::endl;
-        return false;
     }
 
     std::vector<apfsaccess::rw::PayloadSpool::PersistedRangeReference> references;
@@ -16787,8 +14997,7 @@ bool RebuildPayloadSpoolIndexFromAcceptedWalBestEffort(MountContext& ctx)
             if (record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::SetExtendedAttribute ||
                 record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::RemoveExtendedAttribute ||
                 record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::SetInodeMetadata ||
-                record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::RewriteCompressedContent ||
-                record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::CloneFile)
+                record.operation == apfsaccess::rw::WriteAheadLog::OperationKind::RewriteCompressedContent)
             {
                 // Inline metadata/proof envelopes are validated by their
                 // production decoder; only Write records reference the spool.
@@ -16904,96 +15113,6 @@ bool RefreshManifestCheckpointPinsAfterCleanup(MountContext& ctx)
     return true;
 }
 
-// Callers hold metadata_mutex; direct mode cannot certify sibling journals.
-bool GetDirectApplePreimageLocked(
-    const apfsaccess::rw::MetadataStore& store,
-    std::uint64_t& preimage,
-    std::string& error)
-{
-    preimage = 0;
-    const auto* view = store.AuthoritativeAppleCheckpointView();
-    if (!view) return true;
-    if (view->volumes.size() != 1 ||
-        view->volumes.front().superblock.object_id != store.Context().volume_object_id)
-    {
-        error = "DirectAppleVolumeRequiresContainerCoordinator";
-        return false;
-    }
-    preimage = view->container.superblock.xid;
-    if (preimage == 0 || store.CheckpointXid() != preimage)
-    {
-        error = "DirectAppleCheckpointIdentityMismatch";
-        return false;
-    }
-    return true;
-}
-
-#include "BackupImageMountRuntime.h"
-
-bool ValidateDirectNativeStartup(MountContext& ctx)
-{
-    if (!ctx.native_write_enabled || IsManifestSession(&ctx)) return true;
-    if (ctx.args.backup_held.enabled)
-        return ctx.backup_held && ctx.backup_held->startup_admitted && ctx.backup_held->source &&
-            ctx.backup_held->source->Current() && ctx.backup_held->census && ctx.backup_held->census->Ready();
-    std::uint64_t preimage = 0;
-    std::string error;
-    {
-        std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-        if (ctx.metadata_store &&
-            GetDirectApplePreimageLocked(*ctx.metadata_store, preimage, error) &&
-            ValidateBackupImageStartupLocked(ctx, error)) return true;
-    }
-    if (error.empty()) error = "DirectNativeMetadataUnavailable";
-    {
-        std::lock_guard<std::recursive_mutex> runtime_lock(ctx.runtime_state_mutex);
-        ctx.native_write_enabled = false;
-        ctx.overlay_write_enabled = false;
-        ctx.write_degraded = true;
-        ctx.runtime_recovery_reason = Utf8ToWide(error);
-        ctx.runtime_last_recovery_action = L"DirectNativeLaunchRejectedBeforeMount";
-    }
-    std::wcerr << L"[FsHost] Direct native launch refused before mount: "
-               << Utf8ToWide(error) << L". Use the complete container manifest." << std::endl;
-    (void)WriteHostStatusFile(ctx);
-    return false;
-}
-
-bool LoadDirectCheckpointPinsLocked(
-    MountContext& ctx, std::vector<std::uint64_t>& pins, std::string& error, bool admission = false)
-{
-    pins.clear();
-    std::uint64_t preimage = 0;
-    if (!GetDirectApplePreimageLocked(*ctx.metadata_store, preimage, error)) return false;
-    if (preimage == 0) return true;
-    std::lock_guard<std::mutex> tx_lock(ctx.tx_mutex);
-    if (!ctx.tx_manager || !ctx.tx_manager->RecoveryStateValid() ||
-        (ctx.tx_manager->CurrentState() != apfsaccess::rw::TransactionManager::State::Idle &&
-         !(admission && ctx.tx_manager->CurrentState() == apfsaccess::rw::TransactionManager::State::Active)))
-    {
-        error = "DirectAppleJournalNotAccepted";
-        return false;
-    }
-    const auto target = ctx.tx_manager->Watermarks().accepted_sequence;
-    // Admission observes the real retained WAL census without changing durability
-    // or cleanup ownership. The actual commit still requires durable acceptance.
-    if ((!admission && !ctx.tx_manager->FlushDeferredAcceptanceDurabilityNow(target)) ||
-        !ctx.tx_manager->LoadRequiredCheckpointXidsSinceCleanup(pins, &error))
-    {
-        if (error.empty()) error = "DirectAppleJournalDurabilityFailed";
-        return false;
-    }
-    if ((!pins.empty() && pins.back() > preimage) ||
-        (pins.empty() && ctx.metadata_store->PendingMutationCount() != 0 &&
-         !(admission && ctx.tx_manager->CurrentState() == apfsaccess::rw::TransactionManager::State::Active &&
-             ctx.tx_manager->PendingMutationCount() != 0)))
-    {
-        error = "DirectAppleJournalCheckpointCoverageMissing";
-        return false;
-    }
-    return true;
-}
-
 // Only an APFS-durable prefix may be retired here. This never finalizes newer
 // accepted work or clears the mount's dirty/recovery marker.
 bool CleanupDurableJournalPrefixWithoutPinRefresh(
@@ -17018,15 +15137,6 @@ bool CleanupDurableJournalPrefixWithoutPinRefresh(
         const auto watermarks = ctx.tx_manager->Watermarks();
         if (watermarks.cleanup_sequence >= watermarks.apfs_durable_sequence) return true;
         durable_sequence = watermarks.apfs_durable_sequence;
-    }
-    if (ctx.args.backup_image.enabled)
-    {
-        std::lock_guard journal(ctx.tx_mutex);
-        if (!ctx.tx_manager->MarkCleanedThrough(durable_sequence))
-        {
-            failure = L"BackupPrefixCleanupWatermarkFailed";
-            return false;
-        }
     }
     if (ctx.payload_spool && !ctx.payload_spool->CleanupThroughSequence(durable_sequence))
     {
@@ -17106,14 +15216,36 @@ bool BindAcceptedReplayToRetainedVolumeHistory(MountContext& ctx,
     return true;
 }
 
-#include "NativeCloneReplay.h"
-#include "NativeHardLinkNamespace.h"
-#include "NativeHardLinkReplay.h"
-#include "NativeSparseOwnerHost.h"
-#include "NativeCloneRangeOwnerHost.h"
 #include "NativeVolumeRenameHost.h"
+#include "NativeSnapshotRecoveryHost.h"
 
-std::optional<bool> ReplayIsolatedSnapshotAfterMetadataBootstrap(MountContext& ctx);
+// The journal notes each checkpoint just before the drive switches to it. Accepted work up to the
+// returned sequence is on the drive; zero when no note matches what the drive shows.
+std::uint64_t SequenceProvenOnDriveLocked(const MountContext& ctx)
+{
+    const auto& notes = ctx.tx_manager->PublicationNotes();
+    const auto note = std::find_if(notes.rbegin(), notes.rend(), [&](const auto& candidate) {
+        return ctx.metadata_store->CheckpointWasPublished(candidate.checkpoint_xid, candidate.superblock_sha256); });
+    return note == notes.rend() ? 0 : note->accepted_sequence;
+}
+
+// The power went out after a save had switched the drive over, but before the journal said so: say it now.
+// A rewrite of compressed contents is checked again by its own proof instead.
+bool FinishInterruptedPublication(MountContext& ctx)
+{
+    std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
+    std::lock_guard<std::mutex> journal_lock(ctx.tx_mutex);
+    const auto covered = SequenceProvenOnDriveLocked(ctx);
+    if (covered == 0) return true;
+    std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> transactions;
+    if (!ctx.tx_manager->LoadUnappliedAcceptedTransactions(transactions)) return false;
+    if (std::any_of(transactions.begin(), transactions.end(), [&](const auto& transaction) {
+            return transaction.accepted_sequence <= covered &&
+                apfsaccess::fshost::NativeCompressionReplay::ContainsRewrite(transaction); })) return true;
+    if (!ctx.tx_manager->MarkApfsDurableThrough(covered)) return false;
+    std::wcerr << L"[FsHost] The last save had already reached the drive." << std::endl;
+    return true;
+}
 
 bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
 {
@@ -17128,37 +15260,24 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
         return false;
     }
 
-    const auto backup_replay = RecoverPublishedBackupImage(ctx);
-    if (backup_replay.has_value()) return *backup_replay;
-    const auto snapshot_replay = ReplayIsolatedSnapshotAfterMetadataBootstrap(ctx);
-    if (snapshot_replay.has_value()) return *snapshot_replay;
-    // Clone acceptance drains and cleans all predecessors and blocks successors
-    // until cleanup. Its proof must never enter generic batched mutation replay.
-    const auto volume_rename_replay = ReplayIsolatedVolumeRename(ctx);
+    // Read once for all steps: after a crash the journal can hold many megabytes of file contents.
+    std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> transactions;
+    std::string load_failure;
+    if (!ctx.tx_manager->LoadAcceptedTransactionsSinceCleanup(transactions, &load_failure))
+    {
+        SetRuntimeRecoveryReason(ctx, L"AcceptedWriteReplayValidationFailed");
+        std::wcerr << L"[FsHost] Accepted-write replay validation failed: "
+            << Utf8ToWide(load_failure)
+            << L"."
+            << std::endl;
+        return false;
+    }
+    if (RefuseUnfinishedSnapshotChange(ctx, transactions)) return false;
+    const auto volume_rename_replay = ReplayIsolatedVolumeRename(ctx, transactions);
     if (volume_rename_replay.has_value()) return *volume_rename_replay;
-    const auto clone_replay = ReplayIsolatedNativeClone(ctx);
-    if (clone_replay.has_value()) return *clone_replay;
-    const auto hardlink_replay = ReplayIsolatedNativeHardLink(ctx);
-    if (hardlink_replay.has_value()) return *hardlink_replay;
-    const auto sparse_replay = ReplayIsolatedNativeSparse(ctx);
-    if (sparse_replay.has_value()) return *sparse_replay;
-#if APFSACCESS_ENABLE_STANDARD_CLONE_RANGE
-    const auto clone_range_replay = ReplayIsolatedNativeCloneRange(ctx);
-    if (clone_range_replay.has_value()) return *clone_range_replay;
-#endif
 
     std::vector<std::uint64_t> direct_checkpoint_pins;
-    if (!IsManifestSession(&ctx))
-    {
-        std::string error;
-        std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-        if (!LoadDirectCheckpointPinsLocked(ctx, direct_checkpoint_pins, error))
-        {
-            SetRuntimeRecoveryReason(ctx, L"AcceptedReplayCheckpointCensusFailed");
-            return false;
-        }
-    }
-    if (IsManifestSession(&ctx) && ctx.container_coordinator->CheckpointCensusRequired())
+    if (ctx.container_coordinator->CheckpointCensusRequired())
     {
         std::vector<std::uint64_t> pins;
         std::string error;
@@ -17171,7 +15290,7 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
         }
     }
 
-    if (IsManifestSession(&ctx) && ctx.tx_manager->HasUnappliedAcceptedWork())
+    if (ctx.tx_manager->HasUnappliedAcceptedWork())
     {
         std::string error;
         bool refreshed;
@@ -17187,26 +15306,21 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
         }
     }
 
-    if (!RebuildPayloadSpoolIndexFromAcceptedWalBestEffort(ctx))
+    if (!FinishInterruptedPublication(ctx))
+    {
+        SetRuntimeRecoveryReason(ctx, L"AcceptedPrefixDurabilityWatermarkFailed");
+        return false;
+    }
+    if (!RebuildPayloadSpoolIndexFromAcceptedWalBestEffort(ctx, transactions))
     {
         return false;
     }
-
-    std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> transactions;
-    std::string load_failure;
-    if (!ctx.tx_manager->LoadUnappliedAcceptedTransactions(transactions, &load_failure))
-    {
-        SetRuntimeRecoveryReason(ctx, L"AcceptedWriteReplayValidationFailed");
-        std::wcerr << L"[FsHost] Accepted-write replay validation failed: "
-            << Utf8ToWide(load_failure)
-            << L"."
-            << std::endl;
-        return false;
-    }
+    std::erase_if(transactions, [on_the_drive = ctx.tx_manager->Watermarks().apfs_durable_sequence](const auto& transaction) {
+        return transaction.accepted_sequence <= on_the_drive; });
 
     std::vector<apfsaccess::rw::TransactionManager::AcceptedTransaction> original_transactions;
     ScopeExit clear_original_records{[&]() { ctx.accepted_replay_original_records.clear(); }};
-    if (IsManifestSession(&ctx) && ctx.metadata_store->AuthoritativeAppleCheckpointView() && !transactions.empty())
+    if (ctx.metadata_store->AuthoritativeAppleCheckpointView() && !transactions.empty())
     {
         original_transactions = transactions;
         bool bound;
@@ -17219,18 +15333,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
             SetRuntimeRecoveryReason(ctx, L"AcceptedReplayVolumeHistoryUnproven");
             return false;
         }
-    }
-
-    std::vector<std::uint64_t> retained_applied_sequences;
-    std::string retained_publication_failure;
-    if (!IsManifestSession(&ctx) && ctx.payload_spool &&
-        std::any_of(transactions.begin(), transactions.end(), [&](const auto& transaction) {
-            return transaction.preimage_checkpoint_xid < ctx.metadata_store->CheckpointXid().value_or(0);
-        }))
-    {
-        std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-        std::lock_guard<std::mutex> journal_lock(ctx.tx_mutex);
-        (void)ProveSelectedRetainedPrefix(ctx, retained_applied_sequences, retained_publication_failure);
     }
 
     struct ReplayMutationPlan
@@ -17337,16 +15439,8 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
                     }
                 }
             }
-            const auto already_applied = std::find(retained_applied_sequences.begin(), retained_applied_sequences.end(),
-                transaction.accepted_sequence) != retained_applied_sequences.end() || VerifyAcceptedReplayTransactionApplied(
+            const auto already_applied = VerifyAcceptedReplayTransactionApplied(
                 ctx, transaction, &later_unlinks, plan.later_mutations, &proven_unlinks, &proven_data);
-            if (ctx.args.backup_image.enabled && already_applied &&
-                std::find(retained_applied_sequences.begin(), retained_applied_sequences.end(),
-                    transaction.accepted_sequence) == retained_applied_sequences.end())
-            {
-                SetRuntimeRecoveryReason(ctx, L"BackupAcceptedExactPublicationProofRequired");
-                return false;
-            }
             plan.already_applied = already_applied;
             if (already_applied)
             {
@@ -17358,8 +15452,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
                 transaction.preimage_checkpoint_xid != ctx.metadata_store->CheckpointXid())
             {
                 SetRuntimeRecoveryReason(ctx, L"AcceptedReplayPreimageCheckpointMismatch");
-                if (!retained_publication_failure.empty()) std::cerr << "[FsHost] Retained publication proof refused: "
-                    << retained_publication_failure << '\n';
                 return false;
             }
             for (const auto& mutation : plan.mutations)
@@ -17387,26 +15479,7 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
     {
         std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
         std::lock_guard<std::mutex> journal_lock(ctx.tx_mutex);
-        const auto& retained_source = ctx.metadata_store->Device();
-        std::optional<apfsaccess::rw::BlockDevice::WriteSourceObservation> retained_observation;
-        if (!retained_applied_sequences.empty())
-        {
-            // The store retains the same exclusive ordinary-image handle pair.
-            // These gates serialize its writers through MarkApfsDurableThrough;
-            // the observation binds the uncached repeat proof to that handoff.
-            retained_observation = retained_source.CaptureExclusiveWriteSourceObservation();
-            std::vector<std::uint64_t> fresh_sequences;
-            if (!retained_observation || !retained_source.IsRegularFile() ||
-                !ProveSelectedRetainedPrefix(ctx, fresh_sequences, retained_publication_failure) ||
-                fresh_sequences != retained_applied_sequences ||
-                !retained_source.IsExclusiveWriteSourceObservationCurrent(*retained_observation))
-            {
-                SetRuntimeRecoveryReason(ctx, L"AcceptedRetainedPrefixAuthorityChanged");
-                return false;
-            }
-        }
-        if ((ctx.args.backup_image.enabled && !ctx.metadata_store->FlushBackupImageRecoveryEvidence()) ||
-            !ctx.tx_manager->MarkApfsDurableThrough(verified_prefix_sequence))
+        if (!ctx.tx_manager->MarkApfsDurableThrough(verified_prefix_sequence))
         {
             SetRuntimeRecoveryReason(ctx, L"AcceptedPrefixDurabilityWatermarkFailed");
             return false;
@@ -17414,16 +15487,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
     }
     bool prefix_cleaned = false;
     if (!CleanupDurableJournalPrefixBestEffort(ctx, prefix_cleaned)) return false;
-    if (prefix_cleaned && !IsManifestSession(&ctx))
-    {
-        std::string error;
-        std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-        if (!LoadDirectCheckpointPinsLocked(ctx, direct_checkpoint_pins, error))
-        {
-            SetRuntimeRecoveryReason(ctx, L"AcceptedReplayCheckpointCensusFailed");
-            return false;
-        }
-    }
 
     const auto has_unapplied_transactions = std::any_of(
         replay_plans.begin(),
@@ -17468,47 +15531,9 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
 
                 {
                     std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-                    if (IsManifestSession(&ctx))
-                    {
-                        manifest_replay_requests.push_back(mutation.request);
-                        manifest_replay_records.push_back(mutation.record);
-                        continue;
-                    }
-                    apfsaccess::rw::MetadataStore::PayloadIdentity replay_identity{};
-                    const auto replay_status = ctx.metadata_store->StageMutation(
-                        mutation.request,
-                        &replay_identity);
-                    if (replay_status != apfsaccess::rw::MetadataStore::MutationStatus::Applied)
-                    {
-                        std::wcerr << L"[FsHost] Accepted-write replay staging failed (sequence="
-                            << mutation.record->sequence
-                            << L", operation="
-                            << static_cast<std::uint32_t>(mutation.record->operation)
-                            << L", path='"
-                            << mutation.request.path
-                            << L"', reason="
-                            << ctx.metadata_store->LastMutationFailureReason()
-                            << L")."
-                            << std::endl;
-                        replay_failure =
-                            mutation.request.object_id != 0 && mutation.request.generation != 0
-                                ? L"AcceptedWriteReplayIdentityMismatch"
-                                : L"AcceptedWriteReplayMutationFailed";
-                        break;
-                    }
-                    InvalidatePayloadIdentityCache(&ctx);
-                    if (mutation.request.operation == apfsaccess::rw::MetadataStore::MutationOperation::Write &&
-                        (replay_identity.object_id != mutation.record->object_id ||
-                         replay_identity.generation != mutation.record->parent_object_id ||
-                         (!ctx.metadata_store->AuthoritativeAppleCheckpointView() && !ctx.metadata_store->WritePreparedFileRange(
-                             mutation.request.path,
-                             mutation.request.offset,
-                             std::span<const std::byte>(
-                                 replay_payload.data(),
-                                 replay_payload.size())))))
-                    {
-                        replay_failure = L"AcceptedWriteReplayIdentityMismatch";
-                    }
+                    manifest_replay_requests.push_back(mutation.request);
+                    manifest_replay_records.push_back(mutation.record);
+                    continue;
                 }
                 if (!replay_failure.empty())
                 {
@@ -17539,7 +15564,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
                     { return ReadAppleReplayPayloadRange(ctx, replay_data_records, identity, offset, destination); };
             }
             ScopeExit reset_replay_reader{[&]() { ctx.accepted_replay_payload_reader = {}; }};
-            if (IsManifestSession(&ctx))
             {
                 // Startup has no FsHost namespace yet. Restore WAL bytes after
                 // their own stage, before a later rename/delete changes the path.
@@ -17570,13 +15594,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
                 commit_status = outcome.status;
                 replay_commit_xid = outcome.committed_xid;
             }
-            else
-            {
-                commit_status = RequiresCanonicalMutationGate(ctx.args)
-                    ? ctx.metadata_store->CommitCanonicalTransaction(direct_checkpoint_pins)
-                    : ctx.metadata_store->CommitTransaction(direct_checkpoint_pins);
-                replay_commit_xid = ctx.metadata_store->LastCommittedXid();
-            }
         }
         {
             std::lock_guard<std::recursive_mutex> runtime_lock(ctx.runtime_state_mutex);
@@ -17602,10 +15619,22 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
     // verification remains intentionally strict on recovery paths.
     {
         std::lock_guard<std::mutex> metadata_lock(ctx.metadata_mutex);
-        proven_unlinks = ProveAcceptedUnlinks(ctx, accepted_records);
-        proven_data = ProveAcceptedDataMutations(ctx, accepted_records);
+        std::uint64_t covered = 0;
+        {
+            std::lock_guard<std::mutex> journal_lock(ctx.tx_mutex);
+            covered = SequenceProvenOnDriveLocked(ctx);
+        }
+        const auto unproven = [&](const ReplayTransactionPlan& plan) {
+            return plan.transaction->accepted_sequence > covered ||
+                apfsaccess::fshost::NativeCompressionReplay::ContainsRewrite(*plan.transaction); };
+        if (std::any_of(replay_plans.begin(), replay_plans.end(), unproven))
+        {
+            proven_unlinks = ProveAcceptedUnlinks(ctx, accepted_records);
+            proven_data = ProveAcceptedDataMutations(ctx, accepted_records);
+        }
         for (const auto& plan : replay_plans)
         {
+            if (!unproven(plan)) continue;
             const auto later_unlinks = CollectAppliedLaterUnlinks(ctx, transactions, plan.transaction_index, proven_unlinks);
             if (!VerifyAcceptedReplayTransactionApplied(
                     ctx, *plan.transaction, &later_unlinks, plan.later_mutations, &proven_unlinks, &proven_data))
@@ -17616,19 +15645,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
         }
     }
 
-    if (ctx.args.backup_image.enabled && !transactions.empty())
-    {
-        std::lock_guard metadata(ctx.metadata_mutex);
-        std::lock_guard journal(ctx.tx_mutex);
-        std::vector<std::uint64_t> proven;
-        std::string error;
-        if (!ProveSelectedRetainedPrefix(ctx, proven, error) || proven.empty() ||
-            proven.back() != transactions.back().accepted_sequence || !ctx.metadata_store->FlushBackupImageRecoveryEvidence())
-        {
-            SetRuntimeRecoveryReason(ctx, L"BackupReplayPostimageUnproven");
-            return false;
-        }
-    }
     const auto durable_target_sequence = !replay_plans.empty()
         ? replay_plans.back().transaction->accepted_sequence
         : (transactions.empty()
@@ -17641,15 +15657,6 @@ bool ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(MountContext& ctx)
     }
 
     const auto durable_sequence = ctx.tx_manager->Watermarks().apfs_durable_sequence;
-    if (ctx.args.backup_image.enabled)
-    {
-        std::lock_guard journal(ctx.tx_mutex);
-        if (!ctx.tx_manager->MarkCleanedThrough(durable_sequence))
-        {
-            SetRuntimeRecoveryReason(ctx, L"BackupReplayCleanupWatermarkFailed");
-            return false;
-        }
-    }
     if (ctx.payload_spool && !ctx.payload_spool->CleanupThroughSequence(durable_sequence))
     {
         SetRuntimeRecoveryReason(ctx, L"AcceptedWriteReplayCleanupFailed");
@@ -17722,8 +15729,8 @@ void ReconcileWriteAheadLogRecoveryAfterMetadataBootstrap(
         ctx.native_write_enabled = false;
         ctx.overlay_write_enabled = false;
     }
-    std::wcerr << L"[FsHost] RW write-ahead log recovery is required; accepted writes are retained and RW stays blocked until replay completes."
-        << std::endl;
+    std::wcerr << L"[FsHost] RW write-ahead log recovery is required (" << ctx.runtime_recovery_reason
+        << L"); accepted writes are retained and RW stays blocked until replay completes." << std::endl;
 }
 
 void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
@@ -17744,17 +15751,19 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
     std::vector<StaleHydrationTarget> stale_files;
     {
         std::lock_guard<std::mutex> lock(c->mutex);
-        stale_files.reserve(c->stale_hydration_keys.size());
-        for (const auto& path_key : c->stale_hydration_keys)
+        stale_files.reserve(c->stale_hydration_files.size());
+        for (auto at = c->stale_hydration_files.begin(); at != c->stale_hydration_files.end();)
         {
-            auto node_it = c->nodes.find(path_key);
-            auto node = node_it == c->nodes.end()
-                ? std::shared_ptr<Node>{}
-                : node_it->second;
-            if (!node || node->is_directory || node->write_handle_count != 0)
+            const auto node_it = c->nodes.find(*at);
+            const auto node = node_it == c->nodes.end() ? std::shared_ptr<Node>{} : node_it->second;
+            if (node && !node->is_directory && node->write_handle_count != 0)
             {
+                ++at; // after the last writer has closed it
                 continue;
             }
+            const auto path_key = *at;
+            at = c->stale_hydration_files.erase(at);
+            if (!node || node->is_directory || !c->stale_hydration_keys.contains(path_key)) continue;
 
             const auto stream_bucket = c->named_stream_sizes.find(HydrationStateKey(c, *node));
             const bool has_named_streams = stream_bucket != c->named_stream_sizes.end() &&
@@ -17788,6 +15797,11 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
         }
         std::error_code ec;
         std::filesystem::remove(target.path, ec);
+        if (ec)
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            c->stale_hydration_files.insert(target.path_key);
+        }
         if (ec && IsHostCommitTraceEnabled())
         {
             std::wcerr << L"[FsHost] RW hydration-cache warning: failed to remove stale cache file '"
@@ -17795,21 +15809,6 @@ void RemoveStaleHydrationFilesAfterCheckpointBestEffort(MountContext* c)
                 << L"'."
                 << std::endl;
         }
-    }
-}
-
-void DiscardPayloadSpoolSequenceBestEffort(MountContext* c, std::uint64_t wal_sequence)
-{
-    if (!c || !c->payload_spool || wal_sequence == 0)
-    {
-        return;
-    }
-
-    if (!c->payload_spool->DiscardSequence(wal_sequence) &&
-        IsHostCommitTraceEnabled())
-    {
-        std::wcerr << L"[FsHost] RW payload-spool warning: failed to discard aborted dirty range."
-            << std::endl;
     }
 }
 
@@ -17832,9 +15831,6 @@ bool StageNativeDeleteSubtreeBestEffort(
             children.reserve(node->children.size());
             for (const auto& child_name : node->children)
             {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-                ++g_stage_delete_child_lookup_count_for_test;
-#endif
                 auto child = TryGetChildNodeLocked(c, node, child_name);
                 if (child)
                 {
@@ -17907,12 +15903,7 @@ bool StageNativeDeletePostorderBestEffort(
     std::size_t atomic_batch_limit = 0;
     if (postorder.size() > 1 || continue_callback_batch)
     {
-        if (IsManifestSession(c)) atomic_batch_limit = ManifestQueuedRequestCount(c) + postorder.size();
-        else if (c->metadata_store)
-        {
-            std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
-            atomic_batch_limit = c->metadata_store->PendingMutationCount() + postorder.size();
-        }
+        atomic_batch_limit = ManifestQueuedRequestCount(c) + postorder.size();
     }
     for (const auto& node : postorder)
     {
@@ -17946,8 +15937,13 @@ bool StageNativeDeletePostorderBestEffort(
             {
                 *failed_path = node->path;
             }
+            if (IsHostMoveTraceEnabled())
+                TraceMove(c, L"DeleteQueue refused path='" + node->path + L"' of " + std::to_wstring(postorder.size()));
             return false;
         }
+        if (IsHostMoveTraceEnabled())
+            TraceMove(c, L"DeleteQueue path='" + node->path + L"' dir=" + std::to_wstring(node->is_directory) +
+                L" of " + std::to_wstring(postorder.size()) + L" queued=" + std::to_wstring(ManifestQueuedRequestCount(c)));
         if (metadata_staged)
         {
             *metadata_staged = *metadata_staged || current_metadata_staged;
@@ -17993,7 +15989,6 @@ bool IsBenignStaleDeletedSetBasicInfoFailure(MountContext* c, const std::shared_
     }
 
     bool missing_from_native_metadata = false;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c->metadata_store)
     {
         std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
@@ -18003,7 +15998,6 @@ bool IsBenignStaleDeletedSetBasicInfoFailure(MountContext* c, const std::shared_
              (node->object_id != 0 && c->metadata_store->LookupCommittedInodeByObjectId(node->object_id))))
             return false;
     }
-#endif
 
     bool stale_node_removed = false;
     bool same_node_delete_pending = false;
@@ -18104,8 +16098,8 @@ NTSTATUS BlockNativeMutationAfterStagingFailure(
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
 
-    const auto preaccept_status = IsManifestSession(c) ? c->manifest_preaccept_failure_status.exchange(
-            STATUS_SUCCESS, std::memory_order_acq_rel) : STATUS_SUCCESS;
+    const auto preaccept_status = c->manifest_preaccept_failure_status.exchange(
+            STATUS_SUCCESS, std::memory_order_acq_rel);
     if (preaccept_status == STATUS_DEVICE_BUSY || preaccept_status == STATUS_DISK_FULL ||
         preaccept_status == STATUS_NOT_SUPPORTED)
     {
@@ -18172,9 +16166,109 @@ NTSTATUS BlockNativeMutationAfterStagingFailure(
     (void)WriteHostStatusFile(*c);
     return STATUS_MEDIA_WRITE_PROTECTED;
 }
-#endif
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
+// Writes one staged change, with the identity it was staged under, into the open journal batch.
+bool AddToJournalBatch(MountContext* c, apfsaccess::rw::TransactionManager::MutationIntent& mutation,
+    const void* payload = nullptr, std::uint32_t payload_bytes = 0)
+{
+    using State = apfsaccess::rw::TransactionManager::State;
+    ObservedMutexGuard lock(c->tx_mutex, &c->perf_tx_mutex_wait, &c->perf_tx_mutex_hold);
+    auto& tx = *c->tx_manager;
+    if (tx.CurrentState() == State::Failed) (void)tx.Abort();
+    if (tx.CurrentState() == State::Committing || (tx.CurrentState() == State::Idle && !tx.Begin()))
+    {
+        std::wcerr << L"[FsHost] RW journal warning: no batch could be opened for '" << mutation.path << L"'." << std::endl;
+        return false;
+    }
+    if (payload && payload_bytes != 0)
+    {
+        const std::span<const std::byte> bytes(static_cast<const std::byte*>(payload), payload_bytes);
+        mutation.wal_sequence = tx.NextMutationSequence();
+        ScopedPerfTimer payload_spool_scope(&c->perf_payload_spool_append);
+        apfsaccess::rw::PayloadSpool::AppendResult stored{};
+        if (c->payload_spool->AppendWithStatus({c->payload_spool_volume_identity, mutation.object_id, mutation.generation,
+                mutation.offset, mutation.wal_sequence, bytes}, &stored) != apfsaccess::rw::PayloadSpool::AppendStatus::Succeeded)
+        {
+            (void)tx.Abort();
+            return false;
+        }
+        mutation.object_id = stored.object_id;
+        mutation.generation = stored.generation;
+        mutation.offset = stored.logical_offset;
+        mutation.length = mutation.payload_length = stored.payload_length;
+        mutation.payload_spool_offset = stored.spool_offset;
+        mutation.payload_checksum = stored.payload_sha256;
+        if (tx.CanAddInlinePayload(payload_bytes)) mutation.inline_payload.assign(bytes.begin(), bytes.end());
+    }
+    if (!tx.RecordMutation(mutation))
+    {
+        if (mutation.wal_sequence != 0) (void)c->payload_spool->DiscardSequence(mutation.wal_sequence);
+        (void)tx.Abort();
+        std::wcerr << L"[FsHost] RW journal warning: RecordMutation() failed for path '" << mutation.path << L"'." << std::endl;
+        return false;
+    }
+    InvalidatePayloadIdentityCache(c);
+    return true;
+}
+
+bool JournalMutation(MountContext* c, apfsaccess::rw::TransactionManager::MutationKind kind,
+    const apfsaccess::rw::MetadataStore::MutationRequest& request, const apfsaccess::rw::MetadataStore::PayloadIdentity& identity)
+{
+    using Kind = apfsaccess::rw::TransactionManager::MutationKind;
+    LatencySpan latency(TraceFor(c), "journal.record", {static_cast<std::uint64_t>(kind)});
+    ScopedPerfTimer wal_append_scope(&c->perf_wal_append);
+    const std::span<const std::byte> bytes(request.inline_payload);
+    const bool attribute = kind == Kind::SetExtendedAttribute || kind == Kind::RemoveExtendedAttribute;
+    const bool inode_metadata = kind == Kind::SetInodeMetadata;
+    const bool compression_rewrite = kind == Kind::RewriteCompressedContent;
+    const bool carries_bytes = attribute || inode_metadata || compression_rewrite;
+    if (carries_bytes ? request.offset != 0 || request.replace_if_exists || request.length != bytes.size() ||
+            request.expected_unlink_outcome.has_value() : !bytes.empty()) return false;
+    if (attribute && (bytes.size() > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes ||
+            (kind == Kind::RemoveExtendedAttribute && !bytes.empty()))) return false;
+    if ((inode_metadata || compression_rewrite) && (request.timestamp_utc != 0 || !request.secondary_path.empty())) return false;
+    apfsaccess::rw::InodeMetadataPatch patch;
+    if (inode_metadata && !apfsaccess::rw::DecodeInodeMetadataPatch(bytes, patch)) return false;
+    apfsaccess::rw::CompressionRewrite source;
+    if (compression_rewrite && (!apfsaccess::rw::DecodeCompressionRewrite(bytes, source) ||
+            identity.object_id != source.object || identity.generation != source.generation)) return false;
+
+    apfsaccess::rw::TransactionManager::MutationIntent mutation{};
+    mutation.kind = kind;
+    mutation.path = request.path;
+    mutation.secondary_path = request.secondary_path;
+    mutation.offset = request.offset;
+    // Operation 12 retains its codec length; the WAL mapper clears its file range.
+    mutation.length = attribute ? 0 : request.length;
+    mutation.replace_if_exists = request.replace_if_exists;
+    mutation.timestamp_utc = request.timestamp_utc;
+    mutation.unlink_outcome = request.expected_unlink_outcome;
+    mutation.object_id = identity.object_id;
+    mutation.generation = identity.generation;
+    if (carries_bytes && kind != Kind::RemoveExtendedAttribute)
+    {
+        mutation.inline_payload = request.inline_payload;
+        mutation.payload_length = bytes.size();
+        if (!apfsaccess::rw::Sha256(bytes, std::span(mutation.payload_checksum))) return false;
+    }
+    return AddToJournalBatch(c, mutation);
+}
+
+bool JournalPayloadWrite(MountContext* c, const std::wstring& path, std::uint64_t offset, const void* payload,
+    std::uint32_t payload_bytes, const apfsaccess::rw::MetadataStore::PayloadIdentity& identity)
+{
+    ScopedPerfTimer wal_append_scope(&c->perf_wal_append);
+    if (c->payload_spool_volume_identity.empty()) return false;
+    apfsaccess::rw::TransactionManager::MutationIntent mutation{};
+    mutation.kind = apfsaccess::rw::TransactionManager::MutationKind::Write;
+    mutation.path = path;
+    mutation.offset = offset;
+    mutation.length = payload_bytes;
+    mutation.object_id = identity.object_id;
+    mutation.generation = identity.generation;
+    return AddToJournalBatch(c, mutation, payload, payload_bytes);
+}
+
 bool RecordMutationBestEffort(
     MountContext* c,
     apfsaccess::rw::TransactionManager::MutationKind kind,
@@ -18183,10 +16277,7 @@ bool RecordMutationBestEffort(
     std::uint64_t offset = 0,
     std::uint64_t length = 0,
     bool replace_if_exists = false,
-    std::uint64_t wal_sequence = 0,
     std::uint64_t timestamp_utc = 0,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity* identity = nullptr,
-    const std::optional<apfsaccess::rw::UnlinkOutcome>* unlink_outcome = nullptr,
     std::span<const std::byte> inline_payload = {},
     const wchar_t* manifest_origin = nullptr)
 {
@@ -18201,118 +16292,35 @@ bool RecordMutationBestEffort(
     using Kind = apfsaccess::rw::TransactionManager::MutationKind;
     const bool attribute = kind == Kind::SetExtendedAttribute || kind == Kind::RemoveExtendedAttribute;
     const bool inode_metadata = kind == Kind::SetInodeMetadata;
-    const bool compression_rewrite = kind == Kind::RewriteCompressedContent;
-    apfsaccess::rw::CompressionRewrite compression_source;
-    if (compression_rewrite && (offset != 0 || timestamp_utc != 0 || !secondary_path.empty() ||
-        replace_if_exists || (unlink_outcome && unlink_outcome->has_value()) || length != inline_payload.size() ||
-        !apfsaccess::rw::DecodeCompressionRewrite(inline_payload, compression_source) || !identity ||
-        identity->object_id != compression_source.object || identity->generation != compression_source.generation)) return false;
     apfsaccess::rw::InodeMetadataPatch patch;
     if (inode_metadata && (offset != 0 || timestamp_utc != 0 || !secondary_path.empty() ||
-        replace_if_exists || (unlink_outcome && unlink_outcome->has_value()) || length != inline_payload.size() ||
+        replace_if_exists || length != inline_payload.size() ||
         !apfsaccess::rw::DecodeInodeMetadataPatch(inline_payload, patch))) return false;
-    if (!inode_metadata && !compression_rewrite && (attribute ? (offset != 0 || length != inline_payload.size() || inline_payload.size() > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes ||
-            replace_if_exists || (unlink_outcome && unlink_outcome->has_value()) ||
+    if (!inode_metadata && (attribute ? (offset != 0 || length != inline_payload.size() || inline_payload.size() > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes ||
+            replace_if_exists ||
             (kind == Kind::RemoveExtendedAttribute && !inline_payload.empty())) :
         !inline_payload.empty())) return false;
 
-    if (IsManifestSession(c) &&
-        IsNativeWriteEnabled(c) &&
-        (!identity || identity->object_id == 0 || identity->generation == 0))
+    if (!IsNativeWriteEnabled(c)) return false;
+    ManifestJournalExpectation expectation{};
+    expectation.kind = kind;
+    expectation.path = path;
+    expectation.secondary_path = secondary_path;
+    expectation.offset = offset;
+    expectation.length = length;
+    expectation.replace_if_exists = replace_if_exists;
+    expectation.timestamp_utc = timestamp_utc;
+    if (attribute || inode_metadata)
     {
-        ManifestJournalExpectation expectation{};
-        expectation.kind = kind;
-        expectation.path = path;
-        expectation.secondary_path = secondary_path;
-        expectation.offset = offset;
-        expectation.length = length;
-        expectation.replace_if_exists = replace_if_exists;
-        expectation.timestamp_utc = timestamp_utc;
-        if (attribute || inode_metadata)
-        {
-            expectation.payload = inline_payload.data();
-            expectation.payload_bytes = static_cast<std::uint32_t>(inline_payload.size());
-            expectation.has_payload = true;
-        }
-        const auto* resolved_origin = (manifest_origin && manifest_origin[0] != L'\0')
-            ? manifest_origin
-            : (c->draining_access_times ? L"ManifestAtime" : L"ManifestMetadata");
-        return CommitQueuedManifestMutationWithWalBestEffort(
-            c, expectation, resolved_origin);
+        expectation.payload = inline_payload.data();
+        expectation.payload_bytes = static_cast<std::uint32_t>(inline_payload.size());
+        expectation.has_payload = true;
     }
-
-    if (IsNativeWriteEnabled(c) &&
-        (!identity || identity->object_id == 0 || identity->generation == 0))
-    {
-        // Native records without identity cannot be replayed safely after a
-        // restart. Keep the mutation out of the recovery journal rather than
-        // allowing a path-reused object to be changed later.
-        return false;
-    }
-
-    apfsaccess::rw::TransactionManager::MutationIntent mutation{};
-    mutation.kind = kind;
-    mutation.path = path;
-    mutation.secondary_path = secondary_path;
-    mutation.offset = offset;
-    // Operation 12 retains its codec length; the WAL mapper clears its file range.
-    mutation.length = attribute ? 0 : length;
-    mutation.wal_sequence = wal_sequence;
-    mutation.replace_if_exists = replace_if_exists;
-    mutation.timestamp_utc = timestamp_utc;
-    if (unlink_outcome) mutation.unlink_outcome = *unlink_outcome;
-    if (kind == Kind::SetExtendedAttribute || inode_metadata || compression_rewrite)
-    {
-        mutation.inline_payload.assign(inline_payload.begin(), inline_payload.end());
-        mutation.payload_length = inline_payload.size();
-        BCRYPT_ALG_HANDLE algorithm = nullptr;
-        if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-        const auto status = BCryptHash(algorithm, nullptr, 0,
-            reinterpret_cast<PUCHAR>(const_cast<std::byte*>(inline_payload.data())),
-            static_cast<ULONG>(inline_payload.size()), mutation.payload_checksum.data(),
-            static_cast<ULONG>(mutation.payload_checksum.size()));
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-        if (status < 0) return false;
-    }
-    if (identity && identity->object_id != 0 && identity->generation != 0)
-    {
-        mutation.object_id = identity->object_id;
-        mutation.generation = identity->generation;
-    }
-
-    std::lock_guard<std::mutex> lock(c->tx_mutex);
-    auto& tx = *c->tx_manager;
-
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Committing)
-    {
-        std::wcerr << L"[FsHost] RW journal warning: transaction is already committing; mutation was deferred for path '" << path << L"'." << std::endl;
-        return false;
-    }
-
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Failed)
-    {
-        (void)tx.Abort();
-    }
-
-    if (c->args.backup_held.enabled)
-    {
-        std::string capacity_error;
-        if (!tx.ProtectedBackupMutationCapacityAvailable(mutation, capacity_error)) return false;
-    }
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle && !tx.Begin())
-    {
-        std::wcerr << L"[FsHost] RW journal warning: Begin() failed for mutation path '" << path << L"'." << std::endl;
-        return false;
-    }
-    if (!tx.RecordMutation(mutation))
-    {
-        (void)tx.Abort();
-        std::wcerr << L"[FsHost] RW journal warning: RecordMutation() failed for path '" << path << L"'." << std::endl;
-        return false;
-    }
-
-    InvalidatePayloadIdentityCache(c);
-    return true;
+    const auto* resolved_origin = (manifest_origin && manifest_origin[0] != L'\0')
+        ? manifest_origin
+        : (c->draining_access_times ? L"ManifestAtime" : L"ManifestMetadata");
+    return CommitQueuedManifestMutationWithWalBestEffort(
+        c, expectation, resolved_origin);
 }
 
 bool RecordPayloadWriteMutationBestEffort(
@@ -18321,7 +16329,7 @@ bool RecordPayloadWriteMutationBestEffort(
     std::uint64_t offset,
     const void* payload,
     std::uint32_t payload_bytes,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity* staged_identity = nullptr)
+    const apfsaccess::rw::MetadataStore::PayloadIdentity* = nullptr)
 {
     if (!c || !c->tx_manager)
     {
@@ -18330,152 +16338,32 @@ bool RecordPayloadWriteMutationBestEffort(
 
     ScopedPerfTimer wal_append_scope(&c->perf_wal_append);
 
-    if (IsManifestSession(c) &&
-        IsNativeWriteEnabled(c) &&
-        (!staged_identity || staged_identity->object_id == 0 ||
-            staged_identity->generation == 0))
+    if (!IsNativeWriteEnabled(c)) return false;
+    if (payload != nullptr &&
+        payload_bytes <= apfsaccess::rw::WriteAheadLog::MaxInlinePayloadBytes)
     {
-        if (IsManifestWriteBatchingEnabled() &&
-            payload != nullptr &&
-            payload_bytes <= apfsaccess::rw::WriteAheadLog::MaxInlinePayloadBytes)
+        const auto batched = AcceptQueuedManifestWritesWithWalBestEffort(
+            c, path, offset, payload, payload_bytes, L"ManifestWriteDeferred");
+        if (batched == ManifestWriteBatchResult::Accepted)
         {
-            const auto batched = AcceptQueuedManifestWritesWithWalBestEffort(
-                c, path, offset, payload, payload_bytes, L"ManifestWriteDeferred");
-            if (batched == ManifestWriteBatchResult::Accepted)
-            {
-                return true;
-            }
-            if (batched == ManifestWriteBatchResult::Failed)
-            {
-                return false;
-            }
+            return true;
         }
-        ManifestJournalExpectation expectation{};
-        expectation.kind =
-            apfsaccess::rw::TransactionManager::MutationKind::Write;
-        expectation.path = path;
-        expectation.offset = offset;
-        expectation.length = payload_bytes;
-        expectation.payload = payload;
-        expectation.payload_bytes = payload_bytes;
-        expectation.has_payload = true;
-        return CommitQueuedManifestMutationWithWalBestEffort(
-            c, expectation, L"ManifestWrite");
-    }
-
-    std::optional<apfsaccess::rw::MetadataStore::PayloadIdentity> identity;
-    if (staged_identity && staged_identity->object_id != 0)
-    {
-        identity = *staged_identity;
-    }
-    else
-    {
-        identity = ResolvePayloadSpoolIdentity(c, path);
-    }
-    if (c->payload_spool && c->payload_spool_volume_identity.empty())
-    {
-        return !IsNativeWriteEnabled(c);
-    }
-    if (c->payload_spool && !identity.has_value())
-    {
-        return !IsNativeWriteEnabled(c);
-    }
-
-    apfsaccess::rw::TransactionManager::MutationIntent mutation{};
-    mutation.kind = apfsaccess::rw::TransactionManager::MutationKind::Write;
-    mutation.path = path;
-    mutation.offset = offset;
-    mutation.length = payload_bytes;
-
-    ObservedMutexGuard lock(
-        c->tx_mutex,
-        &c->perf_tx_mutex_wait,
-        &c->perf_tx_mutex_hold);
-    auto& tx = *c->tx_manager;
-
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Committing)
-    {
-        std::wcerr << L"[FsHost] RW journal warning: transaction is already committing; write mutation was deferred for path '" << path << L"'." << std::endl;
-        return false;
-    }
-
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Failed)
-    {
-        (void)tx.Abort();
-    }
-
-    if (c->args.backup_held.enabled && identity)
-    {
-        auto preview = mutation;
-        preview.object_id = identity->object_id; preview.generation = identity->generation;
-        preview.wal_sequence = tx.NextMutationSequence(); preview.payload_length = payload_bytes;
-        if (IsDeferCloseCommitsEnabled() && IsInlineAcceptancePayloadEnabled() && payload &&
-            payload_bytes <= backup_held_mount::InlinePayloadLimitBytes && tx.CanAddInlinePayload(payload_bytes))
+        if (batched == ManifestWriteBatchResult::Failed)
         {
-            const auto* begin = static_cast<const std::byte*>(payload);
-            preview.inline_payload.assign(begin, begin + payload_bytes);
+            return false;
         }
-        BCRYPT_ALG_HANDLE algorithm = nullptr;
-        if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
-        const auto hashed = BCryptHash(algorithm, nullptr, 0, static_cast<PUCHAR>(const_cast<void*>(payload)),
-            payload_bytes, preview.payload_checksum.data(), static_cast<ULONG>(preview.payload_checksum.size()));
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-        std::string capacity_error;
-        if (hashed < 0 || !tx.ProtectedBackupMutationCapacityAvailable(preview, capacity_error)) return false;
     }
-    if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle && !tx.Begin())
-    {
-        std::wcerr << L"[FsHost] RW journal warning: Begin() failed for write mutation path '" << path << L"'." << std::endl;
-        return false;
-    }
-
-    mutation.wal_sequence = tx.NextMutationSequence();
-    apfsaccess::rw::PayloadSpool::AppendResult spool_reference{};
-    if (c->payload_spool && identity.has_value() &&
-        !AppendPayloadSpoolForIdentityBestEffort(
-            c,
-            path,
-            *identity,
-            offset,
-            payload,
-            payload_bytes,
-            mutation.wal_sequence,
-            &spool_reference))
-    {
-        (void)tx.Abort();
-        return false;
-    }
-
-    if (c->payload_spool && identity.has_value())
-    {
-        mutation.object_id = spool_reference.object_id;
-        mutation.generation = spool_reference.generation;
-        mutation.offset = spool_reference.logical_offset;
-        mutation.length = spool_reference.payload_length;
-        mutation.payload_spool_offset = spool_reference.spool_offset;
-        mutation.payload_length = spool_reference.payload_length;
-        mutation.payload_checksum = spool_reference.payload_sha256;
-    }
-    if (IsDeferCloseCommitsEnabled() &&
-        IsInlineAcceptancePayloadEnabled() &&
-        (!c->args.backup_held.enabled || payload_bytes <= backup_held_mount::InlinePayloadLimitBytes) &&
-        payload != nullptr &&
-        tx.CanAddInlinePayload(payload_bytes))
-    {
-        const auto* payload_begin = static_cast<const std::byte*>(payload);
-        mutation.inline_payload.assign(payload_begin, payload_begin + payload_bytes);
-    }
-
-    if (!tx.RecordMutation(mutation))
-    {
-        DiscardPayloadSpoolSequenceBestEffort(c, mutation.wal_sequence);
-        (void)tx.Abort();
-        std::wcerr << L"[FsHost] RW journal warning: RecordMutation() failed for write path '" << path << L"'." << std::endl;
-        return false;
-    }
-
-    InvalidatePayloadIdentityCache(c);
-    return true;
+    ManifestJournalExpectation expectation{};
+    expectation.kind =
+        apfsaccess::rw::TransactionManager::MutationKind::Write;
+    expectation.path = path;
+    expectation.offset = offset;
+    expectation.length = payload_bytes;
+    expectation.payload = payload;
+    expectation.payload_bytes = payload_bytes;
+    expectation.has_payload = true;
+    return CommitQueuedManifestMutationWithWalBestEffort(
+        c, expectation, L"ManifestWrite");
 }
 
 std::optional<apfsaccess::rw::TransactionManager::MutationKind>
@@ -18518,8 +16406,6 @@ ManifestJournalKindForOperation(
         return JournalKind::RemoveExtendedAttribute;
     case MetadataOperation::RewriteCompressedContent:
         return JournalKind::RewriteCompressedContent;
-    case MetadataOperation::CloneFile:
-        return JournalKind::CloneFile;
     default:
         return std::nullopt;
     }
@@ -18534,10 +16420,11 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
     bool defer_finalization,
     ManifestCommitOutcome* manifest_result,
     bool preserve_unaccepted_manifest_queue,
-    const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal)
+    const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal,
+    bool may_save_first)
 {
     if (manifest_result) *manifest_result = {};
-    if (!IsManifestSession(c) || !c->tx_manager || !c->payload_spool)
+    if (!c->tx_manager || !c->payload_spool)
     {
         return false;
     }
@@ -18545,7 +16432,7 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
     bool hook_called = false;
     bool journal_accepted = false;
     c->manifest_preaccept_failure_status.store(STATUS_SUCCESS, std::memory_order_release);
-    const auto sibling_status = DrainManifestSiblingAcceptedWrites(c);
+    const auto sibling_status = PrepareManifestAcceptance(c);
     if (!NT_SUCCESS(sibling_status))
     {
         c->manifest_preaccept_failure_status.store(sibling_status, std::memory_order_release);
@@ -18635,13 +16522,11 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
                         error = "ManifestWritePayloadBindingMismatch";
                         return false;
                     }
-                    recorded = RecordPayloadWriteMutationBestEffort(
-                        c,
-                        request.path,
-                        request.offset,
+                    recorded = JournalPayloadWrite(
+                        c, request.path, request.offset,
                         expectation.payload,
                         expectation.payload_bytes,
-                        &identity);
+                        identity);
                     payload_consumed = recorded;
                 }
                 else
@@ -18661,19 +16546,7 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
                         }
                         journal_identity = {source.object, source.generation};
                     }
-                    recorded = RecordMutationBestEffort(
-                        c,
-                        kind.value(),
-                        request.path,
-                        request.secondary_path,
-                        request.offset,
-                        request.length,
-                        request.replace_if_exists,
-                        0,
-                        request.timestamp_utc,
-                        &journal_identity,
-                        &request.expected_unlink_outcome,
-                        request.inline_payload);
+                    recorded = JournalMutation(c, kind.value(), request, journal_identity);
                 }
                 if (!recorded)
                 {
@@ -18694,8 +16567,6 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
                     c,
                     origin,
                     &accepted_sequence,
-                    nullptr,
-                    nullptr,
                     true,
                     preimage_checkpoint_xid) ||
                 accepted_sequence == 0)
@@ -18723,6 +16594,18 @@ bool CommitQueuedManifestMutationWithWalBestEffort(
     const auto status = CommitNativeMutationsBestEffort(
         c, origin, bind_wal, {}, preparation_hook, verification_hook,
         &result, preserve_unaccepted_manifest_queue, {}, preparation_refusal);
+    if (result.save_accepted_work_first && !hook_called && may_save_first)
+    {
+        if (const auto saved = SaveAcceptedWork(c); !NT_SUCCESS(saved))
+        {
+            // The caller reports a failed change, so it must not be saved later.
+            if (!preserve_unaccepted_manifest_queue) (void)DrainManifestRequests(c);
+            c->manifest_preaccept_failure_status.store(saved, std::memory_order_release);
+            return false;
+        }
+        return CommitQueuedManifestMutationWithWalBestEffort(c, expectation, origin, preparation_hook, verification_hook,
+            defer_finalization, manifest_result, preserve_unaccepted_manifest_queue, preparation_refusal, false);
+    }
     if (!NT_SUCCESS(status) || !hook_called || !journal_accepted)
     {
         if ((status == STATUS_DEVICE_BUSY || status == STATUS_DISK_FULL ||
@@ -18768,14 +16651,14 @@ ManifestWriteBatchResult AcceptQueuedManifestWritesWithWalBestEffort(
     std::uint32_t payload_bytes,
     const wchar_t* origin)
 {
-    if (!IsManifestSession(c) || !c->tx_manager || !c->payload_spool ||
+    if (!c->tx_manager || !c->payload_spool ||
         payload == nullptr || payload_bytes == 0)
     {
         return ManifestWriteBatchResult::NotEligible;
     }
 
     const auto payload_begin = static_cast<const std::byte*>(payload);
-    const auto sibling_status = DrainManifestSiblingAcceptedWrites(c);
+    const auto sibling_status = PrepareManifestAcceptance(c);
     if (!NT_SUCCESS(sibling_status))
     {
         c->manifest_preaccept_failure_status.store(sibling_status, std::memory_order_release);
@@ -18846,6 +16729,7 @@ ManifestWriteBatchResult AcceptManifestBatchWithWalBestEffort(
             std::string& error)
         {
             hook_called = true;
+            ScopedPerfTimer hook_scope(&c->perf_manifest_accept_hook);
             if (staged_requests.empty() || staged_requests.size() != identities.size())
             {
                 error = "ManifestBatchIdentityCardinalityMismatch";
@@ -18901,30 +16785,15 @@ ManifestWriteBatchResult AcceptManifestBatchWithWalBestEffort(
                         error = "ManifestBatchWritePayloadMissing";
                         return false;
                     }
-                    recorded = RecordPayloadWriteMutationBestEffort(
-                        c,
-                        request.path,
-                        request.offset,
+                    recorded = JournalPayloadWrite(
+                        c, request.path, request.offset,
                         request.deferred_payload.data(),
                         static_cast<std::uint32_t>(request.deferred_payload.size()),
-                        &identity);
+                        identity);
                 }
                 else
                 {
-                    auto journal_identity = identity;
-                    recorded = RecordMutationBestEffort(
-                        c,
-                        kind.value(),
-                        request.path,
-                        request.secondary_path,
-                        request.offset,
-                        request.length,
-                        request.replace_if_exists,
-                        0,
-                        request.timestamp_utc,
-                        &journal_identity,
-                        &request.expected_unlink_outcome,
-                        request.inline_payload);
+                    recorded = JournalMutation(c, kind.value(), request, identity);
                 }
                 if (!recorded)
                 {
@@ -18934,7 +16803,7 @@ ManifestWriteBatchResult AcceptManifestBatchWithWalBestEffort(
             }
 
             if (!AcceptMutationJournalForDeferredCommitBestEffort(
-                    c, origin, &accepted_sequence, nullptr, nullptr, true,
+                    c, origin, &accepted_sequence, false,
                     preimage_checkpoint_xid) || accepted_sequence == 0)
             {
                 error = "ManifestBatchWalAcceptanceFailed";
@@ -18955,17 +16824,30 @@ ManifestWriteBatchResult AcceptManifestBatchWithWalBestEffort(
         };
 
     ManifestCommitOutcome outcome;
+    for (bool tried_again = false;; tried_again = true)
     {
-        // Staging mutates the borrowed store just as publication does. Keep
-        // readers and status snapshots out until the WAL-bound view is stable.
-        ObservedMutexGuard commit_lock(c->commit_mutex,
-            &c->perf_commit_mutex_wait, &c->perf_commit_mutex_hold);
-        std::unique_lock<std::shared_mutex> committed_write_gate(c->committed_read_gate);
-        auto metadata_lock = AcquireObservedMutex(c->metadata_mutex, &c->perf_metadata_mutex_wait);
-        ArmCommitDeadline(c, payload_bytes, GetTickCount64(), static_cast<std::uint64_t>(requests.size()));
-        ScopeExit clear_deadline{[&] { ClearCommitDeadline(c); }};
-        outcome = CommitManifestMutations(
-            c, requests, bind_wal, {}, false, std::nullopt, {}, {}, true);
+        {
+            // Staging mutates the borrowed store just as publication does. Keep
+            // readers and status snapshots out until the WAL-bound view is stable.
+            ObservedMutexGuard commit_lock(c->commit_mutex,
+                &c->perf_commit_mutex_wait, &c->perf_commit_mutex_hold);
+            std::unique_lock<std::shared_mutex> committed_write_gate(c->committed_read_gate);
+            auto metadata_lock = AcquireObservedMutex(c->metadata_mutex, &c->perf_metadata_mutex_wait);
+            ArmCommitDeadline(c, payload_bytes, GetTickCount64(), static_cast<std::uint64_t>(requests.size()));
+            ScopeExit clear_deadline{[&] { ClearCommitDeadline(c); }};
+            ScopedPerfTimer accept_scope(&c->perf_manifest_accept_total);
+            outcome = CommitManifestMutations(
+                c, requests, bind_wal, {}, false, std::nullopt, {}, {}, true);
+        }
+        if (!outcome.save_accepted_work_first || hook_called) break;
+        const auto saved = SaveAcceptedWork(c);
+        if (!NT_SUCCESS(saved) || tried_again || continuation || (fresh_file && !fresh_file->creating))
+        {
+            // The last two are bound to the state before the save; the program may try again.
+            RecordManifestMutationStagingFailure(*c, outcome);
+            c->manifest_preaccept_failure_status.store(NT_SUCCESS(saved) ? STATUS_DISK_FULL : saved, std::memory_order_release);
+            return ManifestWriteBatchResult::Failed;
+        }
     }
     RecordManifestMutationStagingFailure(*c, outcome);
     if (outcome.accepted_without_publication && journal_accepted && accepted_sequence != 0)
@@ -19002,7 +16884,7 @@ ManifestWriteBatchResult AcceptQueuedManifestTimestampWithWalBestEffort(
 {
     using Store = apfsaccess::rw::MetadataStore;
     using Tx = apfsaccess::rw::TransactionManager;
-    if (!IsManifestSession(c) || !IsManifestWriteBatchingEnabled() || !c->metadata_store ||
+    if (!c->metadata_store ||
         !c->tx_manager || !c->payload_spool) return ManifestWriteBatchResult::NotEligible;
     std::uint64_t object_id = 0;
     {
@@ -19030,7 +16912,7 @@ ManifestWriteBatchResult AcceptQueuedManifestTimestampWithWalBestEffort(
             !apfsaccess::rw::DecodeInodeMetadataPatch(payload, patch) || (patch.mask & ~time_fields) != 0)
             return ManifestWriteBatchResult::NotEligible;
     }
-    const auto sibling_status = DrainManifestSiblingAcceptedWrites(c);
+    const auto sibling_status = PrepareManifestAcceptance(c);
     if (!NT_SUCCESS(sibling_status))
     {
         c->manifest_preaccept_failure_status.store(sibling_status, std::memory_order_release);
@@ -19075,14 +16957,9 @@ ManifestWriteBatchResult AcceptQueuedManifestTimestampWithWalBestEffort(
 
 bool CommitMutationJournalBestEffort(
     MountContext* c,
-    std::uint64_t* committed_sequence = nullptr,
-    std::uint64_t* transaction_id = nullptr)
+    std::uint64_t* committed_sequence = nullptr)
 {
     if (c && c->compression_verification_pending.load(std::memory_order_acquire)) return false;
-    if (transaction_id)
-    {
-        *transaction_id = 0;
-    }
     if (!c || !c->tx_manager)
     {
         return true;
@@ -19093,14 +16970,9 @@ bool CommitMutationJournalBestEffort(
         &c->perf_tx_mutex_wait,
         &c->perf_tx_mutex_hold);
     auto& tx = *c->tx_manager;
-    if (transaction_id && tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Active)
-    {
-        *transaction_id = tx.CurrentTransactionId();
-    }
     const auto should_use_durable_acceptance =
         tx.HasUnappliedAcceptedWork() ||
-        (IsDeferCloseCommitsEnabled() &&
-         tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Active);
+        (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Active);
     if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle &&
         !tx.HasUnappliedAcceptedWork())
     {
@@ -19157,8 +17029,6 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
     MountContext* c,
     const wchar_t* origin,
     std::uint64_t* accepted_sequence,
-    GroupedDeferredAcceptanceFailureReason* failure_reason,
-    MutationCallbackScope* callback_scope,
     bool wait_for_durability,
     std::uint64_t preimage_checkpoint_xid)
 {
@@ -19166,54 +17036,27 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
     {
         *accepted_sequence = 0;
     }
-    if (failure_reason)
-    {
-        *failure_reason = GroupedDeferredAcceptanceFailureReason::None;
-    }
     if (!c || !c->tx_manager)
     {
         return true;
     }
 
-    std::unique_lock<std::mutex> direct_preimage_lock;
-    if (!IsManifestSession(c) && c->metadata_store)
-    {
-        direct_preimage_lock = std::unique_lock<std::mutex>(c->metadata_mutex);
-        std::uint64_t actual_preimage = 0;
-        std::string error;
-        if (!GetDirectApplePreimageLocked(*c->metadata_store, actual_preimage, error) ||
-            (actual_preimage != 0 && preimage_checkpoint_xid != 0 &&
-             preimage_checkpoint_xid != actual_preimage))
-        {
-            if (failure_reason) *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-            return false;
-        }
-        if (actual_preimage != 0) preimage_checkpoint_xid = actual_preimage;
-        else direct_preimage_lock.unlock();
-    }
-    const auto release_preimage_lock = [&]()
-    {
-        if (direct_preimage_lock.owns_lock()) direct_preimage_lock.unlock();
-    };
     const auto accept_and_wait_locked =
         [&](ObservedMutexGuard& lock,
             apfsaccess::rw::TransactionManager& tx,
             bool require_durability) -> bool
     {
         std::uint64_t deferred_sequence = 0;
-        if (!tx.AcceptForDeferredCommit(&deferred_sequence, preimage_checkpoint_xid))
+        // The payload of a big write stays outside the journal. Its record is written only after that payload
+        // is on the disk; the journal holds it for a moment, so that several writes share the flush.
+        const bool hold = !tx.CanAcceptWithoutPayloadSpoolFlush();
+        if (hold) tx.SetPayloadFlush([c] { return FlushPayloadSpoolForAcceptedBoundaryBestEffort(c, L"journal"); });
+        if (!tx.AcceptForDeferredCommit(&deferred_sequence, preimage_checkpoint_xid, hold))
         {
-            if (failure_reason)
-            {
-                *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-            }
             return false;
         }
 
-        // Acceptance now names the protected source. Do not keep metadata
-        // locked while a durability waiter releases/reacquires callback scope.
-        release_preimage_lock();
-        if (!require_durability)
+        if (!require_durability && tx.OldestUnflushedAcceptanceAge() < c->journal_write_behind_limit)
         {
             if (accepted_sequence)
             {
@@ -19226,25 +17069,13 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
         // Let the next Explorer callback append into the same bounded flush
         // cohort while this caller waits for the shared durability barrier.
         lock.unlock();
-        if (callback_scope)
-        {
-            callback_scope->Unlock();
-        }
         ScopedPerfTimer acceptance_wait_scope(&c->perf_acceptance_wait);
         const bool durable =
             tx.WaitForDeferredAcceptanceDurability(deferred_sequence);
-        if (callback_scope)
-        {
-            callback_scope->Lock();
-        }
         LockObserved(lock, &c->perf_tx_mutex_wait);
         if (!durable)
         {
             tx.MarkDeferredAcceptanceDurabilityFailure();
-            if (failure_reason)
-            {
-                *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-            }
             return false;
         }
         if (accepted_sequence)
@@ -19254,72 +17085,6 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
         return true;
     };
 
-    {
-        ObservedMutexGuard lock(
-            c->tx_mutex,
-            &c->perf_tx_mutex_wait,
-            &c->perf_tx_mutex_hold);
-        auto& tx = *c->tx_manager;
-        if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle)
-        {
-            release_preimage_lock();
-            const auto existing_sequence = tx.Watermarks().accepted_sequence;
-            if (wait_for_durability && existing_sequence != 0)
-            {
-                lock.unlock();
-                if (callback_scope)
-                {
-                    callback_scope->Unlock();
-                }
-                ScopedPerfTimer acceptance_wait_scope(&c->perf_acceptance_wait);
-                const bool durable =
-                    tx.WaitForDeferredAcceptanceDurability(existing_sequence);
-                if (callback_scope)
-                {
-                    callback_scope->Lock();
-                }
-                LockObserved(lock, &c->perf_tx_mutex_wait);
-                if (!durable)
-                {
-                    tx.MarkDeferredAcceptanceDurabilityFailure();
-                    if (failure_reason)
-                    {
-                        *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-                    }
-                    return false;
-                }
-            }
-            if (accepted_sequence)
-            {
-                *accepted_sequence = existing_sequence;
-            }
-            return true;
-        }
-        if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Failed)
-        {
-            (void)tx.Abort();
-            if (failure_reason)
-            {
-                *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-            }
-            return false;
-        }
-        if (IsInlineAcceptancePayloadEnabled() &&
-            tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Active &&
-            tx.CanAcceptWithoutPayloadSpoolFlush())
-        {
-            return accept_and_wait_locked(lock, tx, wait_for_durability);
-        }
-    }
-    if (!FlushPayloadSpoolForAcceptedBoundaryBestEffort(c, origin))
-    {
-        if (failure_reason)
-        {
-            *failure_reason = GroupedDeferredAcceptanceFailureReason::PayloadFlushFailed;
-        }
-        return false;
-    }
-
     ObservedMutexGuard lock(
         c->tx_mutex,
         &c->perf_tx_mutex_wait,
@@ -19327,95 +17092,37 @@ bool AcceptMutationJournalForDeferredCommitBestEffort(
     auto& tx = *c->tx_manager;
     if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Idle)
     {
+        const auto existing_sequence = tx.Watermarks().accepted_sequence;
+        if (wait_for_durability && existing_sequence != 0)
+        {
+            lock.unlock();
+            ScopedPerfTimer acceptance_wait_scope(&c->perf_acceptance_wait);
+            const bool durable =
+                tx.WaitForDeferredAcceptanceDurability(existing_sequence);
+            LockObserved(lock, &c->perf_tx_mutex_wait);
+            if (!durable)
+            {
+                tx.MarkDeferredAcceptanceDurabilityFailure();
+                return false;
+            }
+        }
         if (accepted_sequence)
         {
-            *accepted_sequence = tx.Watermarks().accepted_sequence;
+            *accepted_sequence = existing_sequence;
         }
         return true;
     }
     if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Failed)
     {
         (void)tx.Abort();
-        if (failure_reason)
-        {
-            *failure_reason = GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed;
-        }
         return false;
     }
-    // Queue-only acceptance is reserved for the positively proven inline
-    // branch above. Spool-backed or otherwise incomplete recovery proof must
-    // cross the existing synchronous WAL durability barrier before return.
-    return accept_and_wait_locked(lock, tx, true);
-}
-
-NativeCommitUrgency ClassifyNativeCommitRequest(
-    MountContext* c,
-    const wchar_t* origin,
-    bool has_delete_plans,
-    bool namespace_boundary)
-{
-    if (!c || !IsNativeWriteEnabled(c))
-    {
-        return NativeCommitUrgency::None;
-    }
-    bool has_pending_mutations = false;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c->test_force_native_mutation_staging_success &&
-        c->test_forced_native_commit_status.has_value())
-    {
-        has_pending_mutations = true;
-    }
-    else
-#endif
-    {
-        has_pending_mutations = SnapshotNativeDirtyStatus(*c).has_any_dirty_work;
-    }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    return apfsaccess::rw::WritePipeline::RequestBarrier({
-        true,
-        has_pending_mutations,
-        has_delete_plans,
-        namespace_boundary,
-        origin ? std::wstring_view(origin) : std::wstring_view(),
-    }).urgency;
-#else
-    if (!has_pending_mutations)
-    {
-        return NativeCommitUrgency::None;
-    }
-    if (has_delete_plans)
-    {
-        return NativeCommitUrgency::DeleteBoundaryMustCommit;
-    }
-    if (namespace_boundary)
-    {
-        return NativeCommitUrgency::NamespaceBoundaryMustCommit;
-    }
-    if (origin && !_wcsicmp(origin, L"Flush"))
-    {
-        return NativeCommitUrgency::UserFlushMustCommit;
-    }
-    if (origin && !_wcsicmp(origin, L"Shutdown"))
-    {
-        return NativeCommitUrgency::ShutdownMustCommit;
-    }
-    if (origin && !_wcsicmp(origin, L"DirtyLimit"))
-    {
-        return NativeCommitUrgency::DirtyLimitMustCommit;
-    }
-    if (origin && !_wcsicmp(origin, L"Close"))
-    {
-        return NativeCommitUrgency::FileContentCloseCanDelay;
-    }
-    return NativeCommitUrgency::MetadataOnlyCanDelay;
-#endif
+    return accept_and_wait_locked(lock, tx, wait_for_durability);
 }
 
 NTSTATUS CommitNativeMutationsBestEffort(
     MountContext* c,
     const wchar_t* origin
-#ifdef APFSACCESS_HAS_RW_ENGINE
     , const apfsaccess::catalog::ContainerPrepublicationHook&
         manifest_prepublication_hook
     , const std::function<bool(const apfsaccess::rw::MetadataStore&, std::string&)>&
@@ -19426,13 +17133,11 @@ NTSTATUS CommitNativeMutationsBestEffort(
     , bool preserve_unaccepted_manifest_queue
     , const std::function<bool()>& namespace_publication
     , const std::optional<apfsaccess::rw::MetadataStore::MutationStatus>* preparation_refusal
-#endif
 )
 {
     LatencySpan latency(TraceFor(c), "native.commit");
     ScopedPerfTimer perf_scope(c ? &c->perf_commit_native : nullptr);
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (manifest_result) *manifest_result = {};
     if (c && c->compression_verification_pending.load(std::memory_order_acquire) &&
         !direct_postpublication_hook && !manifest_verification_hook)
@@ -19440,7 +17145,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
         CompleteDeferredCommitBarrier(c, false, STATUS_MEDIA_WRITE_PROTECTED);
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
-#endif
 
     if (!c)
     {
@@ -19478,9 +17182,7 @@ NTSTATUS CommitNativeMutationsBestEffort(
         c->commit_mutex,
         &c->perf_commit_mutex_wait,
         &c->perf_commit_mutex_hold);
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::unique_lock<std::shared_mutex> committed_write_gate(c->committed_read_gate);
-#endif
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
     ++c->test_native_commit_attempt_count;
 #endif
@@ -19491,14 +17193,12 @@ NTSTATUS CommitNativeMutationsBestEffort(
     std::wstring metadata_commit_failure_detail;
     bool metadata_recovery_required = false;
     bool canonical_ready_before_commit = false;
-    bool require_canonical_gate = false;
     std::string final_commit_stage;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     ManifestCommitOutcome manifest_outcome;
-#endif
     std::uint64_t commit_timeout_budget_seconds = 0;
     std::uint64_t pending_mutations_before = 0;
     std::uint64_t pending_payload_bytes_before = 0;
+    std::uint64_t dirty_bytes_before = 0;
     const auto commit_started_tick = static_cast<std::uint64_t>(GetTickCount64());
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
     c->test_native_commit_started_tick_ms = commit_started_tick;
@@ -19509,6 +17209,7 @@ NTSTATUS CommitNativeMutationsBestEffort(
             ? c->metadata_store->PendingPayloadByteEstimate()
             : 0;
         pending_payload_bytes_before = pending_payload_bytes;
+        dirty_bytes_before = c->metadata_store ? c->metadata_store->PendingPayloadDirtyByteEstimate() : 0;
         pending_mutations_before = c->metadata_store
             ? static_cast<std::uint64_t>(c->metadata_store->PendingMutationCount())
             : 0;
@@ -19528,8 +17229,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
         else
 #endif
         {
-#ifdef APFSACCESS_HAS_RW_ENGINE
-            if (IsManifestSession(c))
             {
                 if (manifest_preparation_hook)
                 {
@@ -19594,6 +17293,8 @@ NTSTATUS CommitNativeMutationsBestEffort(
                         return !manifest_prepublication_hook || manifest_prepublication_hook(
                             staged_requests, identities, preimage_xid, pins, error);
                     };
+                    c->metadata_store->LetOthersReadWhileSaving(&c->committed_read_gate, &c->metadata_mutex);
+                    const ScopeExit saved{[&] { c->metadata_store->LetOthersReadWhileSaving(nullptr, nullptr); }};
                     manifest_outcome = CommitManifestMutations(
                         c,
                         queued_manifest_requests,
@@ -19607,6 +17308,14 @@ NTSTATUS CommitNativeMutationsBestEffort(
                         RestoreManifestRequests(c, std::move(queued_manifest_requests));
                     }
                     if (manifest_result) *manifest_result = manifest_outcome;
+                    if (manifest_outcome.save_accepted_work_first)
+                    {
+                        if (manifest_result) RestoreManifestRequests(c, std::move(queued_manifest_requests));
+                        ClearCommitDeadline(c);
+                        metadata_lock.unlock();
+                        RecordManifestMutationStagingFailure(*c, manifest_outcome);
+                        return STATUS_DEVICE_BUSY;
+                    }
                     if (manifest_outcome.clean_prepublication_refusal && !manifest_outcome.recovery_required &&
                         !manifest_outcome.accepted_without_publication && CanClearNativeRecoveryStateBestEffort(c))
                     {
@@ -19633,83 +17342,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
                     metadata_recovery_required = manifest_outcome.recovery_required;
                 }
             }
-            else
-            {
-#endif
-            require_canonical_gate = RequiresCanonicalMutationGate(c->args);
-            canonical_ready_before_commit = c->metadata_store->IsCanonicalCommitReady();
-            std::vector<std::uint64_t> required_checkpoint_xids;
-            std::string census_error;
-            if (!LoadDirectCheckpointPinsLocked(*c, required_checkpoint_xids, census_error))
-            {
-                commit_status = apfsaccess::rw::MetadataStore::CommitStatus::InvariantFailed;
-                final_commit_stage = "direct-checkpoint-census-failed";
-                metadata_recovery_reason = Utf8ToWide(census_error);
-                metadata_recovery_required = true;
-            }
-            else if (c->args.backup_held.enabled)
-            {
-                const bool settled = !direct_postpublication_hook && IsBackupHeldCommitSettled(*c);
-                auto published = settled ? nullptr :
-                    PublishBackupHeldForHost(*c, census_error, direct_postpublication_hook);
-                if (settled)
-                {
-                    commit_status = apfsaccess::rw::MetadataStore::CommitStatus::NothingToCommit;
-                    final_commit_stage = "backup-held-no-pending";
-                    committed_xid = c->metadata_store->CheckpointXid();
-                    metadata_recovery_required = false;
-                }
-                else if (!published)
-                {
-                    commit_status = apfsaccess::rw::MetadataStore::CommitStatus::InvariantFailed;
-                    final_commit_stage = "backup-held-original-publication-failed";
-                    metadata_recovery_reason = Utf8ToWide(census_error);
-                    metadata_recovery_required = true;
-                }
-                else
-                {
-                    c->owned_metadata_store = std::move(published);
-                    c->metadata_store = c->owned_metadata_store.get();
-                    ConfigureBackupHeldProviders(*c);
-                    commit_status = apfsaccess::rw::MetadataStore::CommitStatus::Committed;
-                    final_commit_stage = "backup-held-original-published";
-                    committed_xid = c->metadata_store->CheckpointXid();
-                    metadata_recovery_required = false;
-                }
-            }
-            else
-            {
-                commit_status = require_canonical_gate
-                    ? c->metadata_store->CommitCanonicalTransaction(required_checkpoint_xids)
-                    : c->metadata_store->CommitTransaction(required_checkpoint_xids);
-                final_commit_stage = c->metadata_store->LastCommitStage();
-                committed_xid = c->metadata_store->LastCommittedXid();
-                metadata_recovery_reason = c->metadata_store->RecoveryReason();
-                metadata_commit_failure_detail = c->metadata_store->LastCommitFailureDetail();
-                metadata_recovery_required = c->metadata_store->IsRecoveryRequired();
-                if (commit_status == apfsaccess::rw::MetadataStore::CommitStatus::Committed &&
-                    direct_postpublication_hook)
-                {
-                    std::string proof_error;
-                    bool verified = false;
-                    try { verified = direct_postpublication_hook(*c->metadata_store, proof_error); }
-                    catch (const std::exception&) { proof_error = "PublicationVerifierException"; }
-                    catch (...) { proof_error = "PublicationVerifierException"; }
-                    if (!verified || !proof_error.empty())
-                    {
-                        // The checkpoint already exists. Retain its identity and
-                        // recovery evidence; a failed proof is not a rollback.
-                        commit_status = apfsaccess::rw::MetadataStore::CommitStatus::InvariantFailed;
-                        final_commit_stage = "direct-postpublication-verification";
-                        metadata_recovery_reason = Utf8ToWide(proof_error.empty()
-                            ? "PublicationVerifierRefused" : proof_error);
-                        metadata_recovery_required = true;
-                    }
-                }
-            }
-#ifdef APFSACCESS_HAS_RW_ENGINE
-            }
-#endif
         }
         if (c->metadata_store)
         {
@@ -19740,7 +17372,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
             }
         }
         if (metadata_recovery_reason.empty() &&
-            require_canonical_gate &&
             !canonical_ready_before_commit &&
             commit_status == apfsaccess::rw::MetadataStore::CommitStatus::NotWritable)
         {
@@ -19748,13 +17379,13 @@ NTSTATUS CommitNativeMutationsBestEffort(
         }
         ClearCommitDeadline(c);
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     RecordManifestMutationStagingFailure(*c, manifest_outcome);
-#endif
     const auto commit_finished_tick = static_cast<std::uint64_t>(GetTickCount64());
     const auto commit_duration_ms = commit_finished_tick >= commit_started_tick
         ? commit_finished_tick - commit_started_tick
         : 0;
+    if (commit_status == apfsaccess::rw::MetadataStore::CommitStatus::Committed)
+        c->save_part_bytes.store(NextSavePart(c->save_part_bytes.load(), dirty_bytes_before, commit_duration_ms));
     if (IsPerfCountersEnabled())
     {
         ResolveNativeCommitOriginCounter(*c, origin).Observe(
@@ -19785,7 +17416,6 @@ NTSTATUS CommitNativeMutationsBestEffort(
                    << L" status=" << static_cast<int>(commit_status)
                    << L" durationMs=" << commit_duration_ms
                    << L" timeoutSec=" << commit_timeout_budget_seconds
-                   << L" canonicalGate=" << (require_canonical_gate ? L"true" : L"false")
                    << L" finalStage=" << Utf8ToWide(final_commit_stage)
                    << L" recoveryReason=" << metadata_recovery_reason
                    << L" failureDetail=" << metadata_commit_failure_detail
@@ -19815,14 +17445,12 @@ NTSTATUS CommitNativeMutationsBestEffort(
             c->test_forced_native_mutations_pending = false;
         }
 #endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (namespace_publication)
         {
             if (!namespace_publication()) return STATUS_INSUFFICIENT_RESOURCES;
         }
         else
-#endif
-        if (!(c->args.backup_held.enabled ? MergeCommittedInodeStateIntoNodeIndex(c) : MergeLastCommittedInodeChangesIntoNodeIndex(c)))
+        if (!MergeLastCommittedInodeChangesIntoNodeIndex(c))
         {
             (void)MergeCommittedInodeStateIntoNodeIndex(c);
         }
@@ -19842,6 +17470,8 @@ NTSTATUS CommitNativeMutationsBestEffort(
             }
         }
         (void)UpdateRecoveryMarkerBestEffort(c, !can_clear_recovery_state);
+        // Windows asks for free/used space from this cache; a commit changes both.
+        RefreshReportedVolumeInfoFromMetadata(*c);
         (void)WriteHostStatusFile(*c);
         return STATUS_SUCCESS;
     }
@@ -19955,7 +17585,6 @@ bool HasPendingNativeMutations(MountContext* c)
 
 bool HasUnappliedAcceptedWorkBestEffort(MountContext* c)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || !c->tx_manager)
     {
         return false;
@@ -19963,15 +17592,10 @@ bool HasUnappliedAcceptedWorkBestEffort(MountContext* c)
 
     std::lock_guard<std::mutex> lock(c->tx_mutex);
     return c->tx_manager->HasUnappliedAcceptedWork();
-#else
-    (void)c;
-    return false;
-#endif
 }
 
 bool CanClearNativeRecoveryStateBestEffort(MountContext* c)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || !c->tx_manager)
     {
         return true;
@@ -19979,10 +17603,6 @@ bool CanClearNativeRecoveryStateBestEffort(MountContext* c)
 
     std::lock_guard<std::mutex> lock(c->tx_mutex);
     return c->tx_manager->CanClearRecoveryState();
-#else
-    (void)c;
-    return true;
-#endif
 }
 
 bool PendingNativeMutationsCanDelayClose(MountContext* c)
@@ -20182,7 +17802,49 @@ bool ClearStaleNativeDirtyMarkerIfClean(MountContext* c)
     return true;
 }
 
-bool DeferredCommitPressureReached(MountContext* c)
+// 2.0: the grouped worker used to publish as soon as 32 payload objects or
+// 2.5 s of work were pending, at the first gap between two files of a running
+// copy, stalling every callback for the whole O(volume) publication. That is
+// now soft pressure: the worker waits for the copy to go quiet. Publication
+// is forced at the next gap only under hard pressure (kDeferredCloseCommitHard*).
+// Accepted work is WAL-durable either way. Kill switch:
+// APFSACCESS_DISABLE_SOFT_COMMIT_PRESSURE=1 (unit tests opt in with ENABLE).
+constexpr std::uint64_t kDeferredCloseCommitHardObjectThreshold = 1024;
+constexpr std::chrono::milliseconds kDeferredCloseCommitHardAge{30'000};
+
+bool DeferredCommitPressureReachedWithThresholds(
+    MountContext* c, std::uint64_t byte_threshold, std::uint64_t object_threshold);
+
+std::optional<std::uint64_t> DeferredCommitJournalBytes(MountContext* c)
+{
+    if (!c || !c->tx_manager || c->tx_manager->JournalPath().empty()) return std::nullopt;
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(c->tx_manager->JournalPath(), ec);
+    return ec ? std::nullopt : std::optional<std::uint64_t>(size);
+}
+
+// Unpublished accepted work keeps its WAL records (inline payloads included)
+// until cleanup, and the journal compacts only when an append no longer fits,
+// so its size is not the unpublished amount: the growth since the deferred
+// window opened is. A compaction inside the window keeps only retained
+// records, so then the size itself counts. Publish before that reaches a
+// quarter of the limit; a full journal refuses acceptance and degrades the mount.
+bool DeferredCommitJournalPressureReached(MountContext* c, std::uint64_t window_start_bytes, std::uint64_t journal_bytes)
+{
+    if (!c || !c->tx_manager || c->tx_manager->JournalMaxBytes() == 0) return false;
+    const auto unpublished = journal_bytes >= window_start_bytes ? journal_bytes - window_start_bytes : journal_bytes;
+    return unpublished >= c->tx_manager->JournalMaxBytes() / 4;
+}
+
+// Pressure that publishes at the next gap even while a copy is running.
+bool DeferredCommitForcePressureReached(MountContext* c)
+{
+    return DeferredCommitPressureReachedWithThresholds(
+            c, kDeferredCloseCommitPayloadBytesThreshold, kDeferredCloseCommitHardObjectThreshold);
+}
+
+bool DeferredCommitPressureReachedWithThresholds(
+    MountContext* c, std::uint64_t byte_threshold, std::uint64_t object_threshold)
 {
     if (!c)
     {
@@ -20215,8 +17877,8 @@ bool DeferredCommitPressureReached(MountContext* c)
         pending_payload_files = (std::max)(pending_payload_files, counters.dirty_object_count);
     }
 
-    return pending_payload_bytes >= kDeferredCloseCommitPayloadBytesThreshold ||
-        pending_payload_files >= kDeferredCloseCommitBurstThreshold;
+    return pending_payload_bytes >= byte_threshold ||
+        pending_payload_files >= object_threshold;
 }
 
 bool BeginDeferredCommitBarrier(
@@ -20379,7 +18041,8 @@ void RequestDeferredCloseCommit(MountContext* c, std::uint64_t accepted_target)
         c->active_foreground_mutation_callbacks.load(std::memory_order_acquire) > 0 ||
         MutationAdmissionCount(c->mutation_admission_state.load(std::memory_order_acquire)) > 0;
     const auto now_tick_ms = static_cast<std::uint64_t>(GetTickCount64());
-    const auto pressure_reached = DeferredCommitPressureReached(c);
+    const auto pressure_reached = DeferredCommitForcePressureReached(c);
+    const auto journal_bytes = DeferredCommitJournalBytes(c);
     c->close_commit_deferred.store(true, std::memory_order_release);
     c->deferred_close_commit_count.fetch_add(1, std::memory_order_relaxed);
     {
@@ -20395,12 +18058,22 @@ void RequestDeferredCloseCommit(MountContext* c, std::uint64_t accepted_target)
         if (!c->deferred_commit_requested)
         {
             c->deferred_commit_first_request_tick_ms = now_tick_ms;
+            c->deferred_wal_window_start_bytes = journal_bytes.value_or(0);
         }
         c->deferred_commit_requested_target = (std::max)(
             c->deferred_commit_requested_target,
             accepted_target);
         c->deferred_commit_requested = true;
-        c->deferred_commit_force_now = c->deferred_commit_force_now || pressure_reached;
+        // Soft pressure only bounds staleness if the hard age can fire while
+        // requests keep moving the deadline: once reached, force every later
+        // request to sample the gap after it, as hard pressure does.
+        const bool hard_age_reached = c->deferred_commit_first_request_tick_ms != 0 &&
+            now_tick_ms >= c->deferred_commit_first_request_tick_ms &&
+            now_tick_ms - c->deferred_commit_first_request_tick_ms >=
+                static_cast<std::uint64_t>(kDeferredCloseCommitHardAge.count());
+        const bool journal_pressure = journal_bytes &&
+            DeferredCommitJournalPressureReached(c, c->deferred_wal_window_start_bytes, *journal_bytes);
+        c->deferred_commit_force_now = c->deferred_commit_force_now || pressure_reached || hard_age_reached || journal_pressure;
         if (c->deferred_commit_force_now)
         {
             c->deferred_commit_deadline = std::chrono::steady_clock::now();
@@ -20547,97 +18220,6 @@ void RestoreDeferredRenameRollbackPlans(MountContext* c)
     }
 }
 
-bool CollectDeferredDirectoryRenameReadPathsLocked(
-    MountContext* c,
-    const std::shared_ptr<Node>& root,
-    const OpenContext* current_open,
-    std::vector<RenameDescendantReadPathSnapshot>& snapshots)
-{
-    snapshots.clear();
-    if (!c || !root || !root->is_directory || !root->loaded)
-    {
-        return false;
-    }
-    if (!c->deferred_rename_rollback_plans.empty())
-    {
-        return false;
-    }
-
-    const auto allowed_open_handles = [&](const std::shared_ptr<Node>& node) -> std::uint32_t
-    {
-        return current_open && current_open->node == node ? 1u : 0u;
-    };
-
-    const std::function<bool(const std::shared_ptr<Node>&)> collect =
-        [&](const std::shared_ptr<Node>& directory) -> bool
-    {
-        if (!directory ||
-            !directory->is_directory ||
-            !directory->loaded ||
-            IsDeleteBlockedStateLocked(directory) ||
-            directory->delete_requested_after_children ||
-            directory->open_handle_count > allowed_open_handles(directory))
-        {
-            return false;
-        }
-
-        for (const auto& child_name : directory->children)
-        {
-            auto child = TryGetChildNodeLocked(c, directory, child_name);
-            if (!child ||
-                IsDeleteBlockedStateLocked(child) ||
-                child->delete_requested_after_children ||
-                child->open_handle_count > allowed_open_handles(child))
-            {
-                return false;
-            }
-
-            if (!child->committed_read_path.empty())
-            {
-                return false;
-            }
-
-            snapshots.push_back(RenameDescendantReadPathSnapshot{
-                child,
-                child->path,
-                child->committed_read_path,
-            });
-
-            if (child->is_directory && !collect(child))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    };
-
-    return collect(root);
-}
-
-bool RenameDescendantReadPathSnapshotsEqual(
-    const MountContext* c,
-    const std::vector<RenameDescendantReadPathSnapshot>& lhs,
-    const std::vector<RenameDescendantReadPathSnapshot>& rhs)
-{
-    if (lhs.size() != rhs.size())
-    {
-        return false;
-    }
-
-    for (std::size_t index = 0; index < lhs.size(); ++index)
-    {
-        if (lhs[index].node != rhs[index].node ||
-            !IsSameNormalizedPath(c, lhs[index].old_path, rhs[index].old_path) ||
-            !IsSameNormalizedPath(c, lhs[index].old_committed_read_path, rhs[index].old_committed_read_path))
-        {
-            return false;
-        }
-    }
-
-    return true;
-}
-
 bool TryCoalesceDeferredRenameRollbackPlanLocked(
     MountContext* c,
     const RenameLocalSnapshot& snapshot)
@@ -20726,16 +18308,7 @@ bool FlushPayloadSpoolForAcceptedBoundaryBestEffort(MountContext* c, const wchar
         return true;
     }
 
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c->test_force_grouped_acceptance_flush_failure)
-    {
-        return false;
-    }
-#endif
-
-    const auto flushed = IsDeferredPayloadIndexPersistenceEnabled()
-        ? c->payload_spool->FlushPayloadBytes()
-        : c->payload_spool->FlushDirtyState();
+    const auto flushed = c->payload_spool->FlushPayloadBytes();
     if (flushed)
     {
         return true;
@@ -20746,857 +18319,6 @@ bool FlushPayloadSpoolForAcceptedBoundaryBestEffort(MountContext* c, const wchar
         << L"."
         << std::endl;
     return false;
-}
-
-void RequestGroupedDeferredAcceptanceFinish(MountContext* c)
-{
-    if (!c)
-    {
-        return;
-    }
-
-    std::shared_ptr<GroupedDeferredAcceptanceBatch> batch;
-    {
-        std::lock_guard<std::mutex> lock(c->grouped_acceptance_mutex);
-        batch = c->grouped_acceptance_batch;
-    }
-    if (!batch)
-    {
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(batch->mutex);
-        if (!batch->completed)
-        {
-            batch->finish_requested = true;
-        }
-    }
-    batch->cv.notify_all();
-}
-
-bool SnapshotGroupedAcceptanceRequirement(
-    MountContext* c,
-    std::uint64_t* transaction_id,
-    std::uint64_t* required_sequence,
-    std::uint64_t* accepted_sequence)
-{
-    if (transaction_id)
-    {
-        *transaction_id = 0;
-    }
-    if (required_sequence)
-    {
-        *required_sequence = 0;
-    }
-    if (accepted_sequence)
-    {
-        *accepted_sequence = 0;
-    }
-    if (!c || !c->tx_manager)
-    {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lock(c->tx_mutex);
-    auto& tx = *c->tx_manager;
-    if (tx.CurrentState() != apfsaccess::rw::TransactionManager::State::Active ||
-        tx.PendingMutationCount() == 0 ||
-        tx.NextMutationSequence() == 0)
-    {
-        return false;
-    }
-
-    if (required_sequence)
-    {
-        *required_sequence = tx.NextMutationSequence() - 1;
-    }
-    if (transaction_id)
-    {
-        *transaction_id = tx.CurrentTransactionId();
-    }
-    if (accepted_sequence)
-    {
-        *accepted_sequence = tx.Watermarks().accepted_sequence;
-    }
-    return (transaction_id == nullptr || *transaction_id != 0) &&
-        (required_sequence == nullptr || *required_sequence != 0);
-}
-
-void UpdateAtomicMaximum(std::atomic<std::uint64_t>& target, std::uint64_t value)
-{
-    auto current = target.load(std::memory_order_relaxed);
-    while (current < value &&
-           !target.compare_exchange_weak(
-               current,
-               value,
-               std::memory_order_relaxed,
-               std::memory_order_relaxed))
-    {
-    }
-}
-
-bool PublishGroupedDeferredAcceptanceResult(
-    MountContext* c,
-    const std::shared_ptr<GroupedDeferredAcceptanceBatch>& batch,
-    std::uint64_t transaction_id,
-    bool success,
-    bool absorbed_by_boundary,
-    bool deferred_request_scheduled,
-    bool failure_handled,
-    std::uint64_t accepted_sequence,
-    NTSTATUS status)
-{
-    if (!c || !batch || transaction_id == 0)
-    {
-        return false;
-    }
-
-    std::uint64_t participant_count = 0;
-    {
-        std::lock_guard<std::mutex> lock(batch->mutex);
-        if (batch->completed || batch->transaction_id != transaction_id)
-        {
-            return false;
-        }
-        participant_count = batch->participant_count;
-        batch->success = success;
-        batch->absorbed_by_boundary = success && absorbed_by_boundary;
-        batch->deferred_request_scheduled = success && deferred_request_scheduled;
-        batch->failure_handled = !success && failure_handled;
-        batch->accepted_sequence = accepted_sequence;
-        batch->status = success ? STATUS_SUCCESS : status;
-        batch->completed = true;
-    }
-
-    c->grouped_acceptance_batch_count.fetch_add(1, std::memory_order_relaxed);
-    c->grouped_acceptance_participant_count.store(participant_count, std::memory_order_release);
-    UpdateAtomicMaximum(c->grouped_acceptance_max_cohort_size, participant_count);
-    c->grouped_acceptance_last_target.store(accepted_sequence, std::memory_order_release);
-    batch->cv.notify_all();
-    return true;
-}
-
-void LatchGroupedDeferredAcceptanceFailure(
-    MountContext* c,
-    const wchar_t* origin,
-    GroupedDeferredAcceptanceFailureReason reason =
-        GroupedDeferredAcceptanceFailureReason::WalAcceptanceFailed,
-    std::uint64_t transaction_id = 0,
-    std::uint64_t required_sequence = 0,
-    std::uint64_t batch_required_sequence = 0,
-    std::uint64_t result_sequence = 0,
-    std::uint64_t observed_transaction_id = 0,
-    std::uint64_t observed_accepted_sequence = 0,
-    std::uint64_t batch_generation = 0,
-    bool batch_sealed = false)
-{
-    if (!c)
-    {
-        return;
-    }
-
-    std::lock_guard<std::recursive_mutex> runtime_lock(c->runtime_state_mutex);
-
-    c->grouped_acceptance_last_failure_reason.store(
-        static_cast<std::uint32_t>(reason),
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_transaction_id.store(
-        transaction_id,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_required_sequence.store(
-        required_sequence,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_batch_required_sequence.store(
-        batch_required_sequence,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_result_sequence.store(
-        result_sequence,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_observed_transaction_id.store(
-        observed_transaction_id,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_observed_accepted_sequence.store(
-        observed_accepted_sequence,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_batch_generation.store(
-        batch_generation,
-        std::memory_order_release);
-    c->grouped_acceptance_last_failure_batch_sealed.store(
-        batch_sealed,
-        std::memory_order_release);
-
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++c->test_grouped_acceptance_failure_recovery_count;
-#endif
-    c->recovery_active = true;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c->test_pause_runtime_transition.load(std::memory_order_acquire))
-    {
-        c->test_runtime_transition_paused.store(true, std::memory_order_release);
-        while (!c->test_release_runtime_transition.load(std::memory_order_acquire))
-        {
-            std::this_thread::yield();
-        }
-    }
-#endif
-    c->runtime_recovery_reason = L"DeferredAcceptanceFailed";
-    c->runtime_last_recovery_action = L"RetainedAfterDeferredAcceptanceFailure";
-    if (IsRecoveryPolicyFailClosed(c->args.write_recovery_policy))
-    {
-        c->write_degraded = true;
-        c->native_write_enabled = false;
-        c->overlay_write_enabled = false;
-    }
-    std::wcerr << L"[FsHost] RW deferred-acceptance warning: durable payload/WAL acceptance failed during "
-        << (origin ? origin : L"CloseDeferredAccept")
-        << L" (reason="
-        << GroupedDeferredAcceptanceFailureReasonName(reason)
-        << L", transaction="
-        << transaction_id
-        << L", required="
-        << required_sequence
-        << L", batchRequired="
-        << batch_required_sequence
-        << L", result="
-        << result_sequence
-        << L", observedTransaction="
-        << observed_transaction_id
-        << L", observedAccepted="
-        << observed_accepted_sequence
-        << L", batchGeneration="
-        << batch_generation
-        << L", batchSealed="
-        << (batch_sealed ? L"true" : L"false")
-        << L"); retained evidence and blocked further writes."
-        << std::endl;
-    (void)UpdateRecoveryMarkerBestEffort(c, true);
-    (void)WriteHostStatusFile(*c);
-}
-
-std::shared_ptr<GroupedDeferredAcceptanceBatch> CaptureGroupedDeferredAcceptanceBatch(
-    MountContext* c)
-{
-    if (!c)
-    {
-        return nullptr;
-    }
-
-    std::lock_guard<std::mutex> lock(c->grouped_acceptance_mutex);
-    return c->grouped_acceptance_batch;
-}
-
-void CompleteGroupedDeferredAcceptanceAfterBoundary(
-    MountContext* c,
-    const std::shared_ptr<GroupedDeferredAcceptanceBatch>& batch,
-    std::uint64_t transaction_id,
-    std::uint64_t accepted_sequence,
-    bool success)
-{
-    if (!c || transaction_id == 0)
-    {
-        return;
-    }
-
-    (void)PublishGroupedDeferredAcceptanceResult(
-        c,
-        batch,
-        transaction_id,
-        success,
-        success,
-        false,
-        !success,
-        accepted_sequence,
-        success ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL);
-}
-
-bool FinishGroupedDeferredAcceptanceBatchLocked(
-    MountContext* c,
-    const std::shared_ptr<GroupedDeferredAcceptanceBatch>& batch,
-    const wchar_t* origin,
-    bool schedule_deferred_worker,
-    MutationCallbackScope& mutation_scope)
-{
-    if (!c || !batch)
-    {
-        return false;
-    }
-
-    std::uint64_t transaction_id = 0;
-    std::uint64_t required_sequence = 0;
-    {
-        std::lock_guard<std::mutex> lock(batch->mutex);
-        if (batch->completed)
-        {
-            return batch->success;
-        }
-        batch->finishing = true;
-        transaction_id = batch->transaction_id;
-        required_sequence = batch->required_sequence;
-    }
-
-    bool success = false;
-    std::uint64_t accepted_sequence = 0;
-    NTSTATUS status = STATUS_SUCCESS;
-    bool transaction_active = false;
-    std::uint64_t observed_transaction_id = 0;
-    std::uint64_t observed_accepted_sequence = 0;
-    auto failure_reason = GroupedDeferredAcceptanceFailureReason::None;
-    {
-        std::lock_guard<std::mutex> lock(c->tx_mutex);
-        if (!c->tx_manager)
-        {
-            status = STATUS_UNSUCCESSFUL;
-            failure_reason = GroupedDeferredAcceptanceFailureReason::TransactionInactiveOrChanged;
-        }
-        else
-        {
-            auto& tx = *c->tx_manager;
-            const auto state = tx.CurrentState();
-            observed_transaction_id = tx.CurrentTransactionId();
-            observed_accepted_sequence = tx.Watermarks().accepted_sequence;
-            if (state == apfsaccess::rw::TransactionManager::State::Active &&
-                observed_transaction_id == transaction_id)
-            {
-                transaction_active = true;
-            }
-            else if (state == apfsaccess::rw::TransactionManager::State::Idle)
-            {
-                const auto exact_accepted_sequence =
-                    tx.AcceptedSequenceForTransaction(transaction_id);
-                if (exact_accepted_sequence.has_value() &&
-                    (required_sequence == 0 || *exact_accepted_sequence >= required_sequence))
-                {
-                    accepted_sequence = *exact_accepted_sequence;
-                    success = true;
-                }
-                else
-                {
-                    status = STATUS_UNSUCCESSFUL;
-                    failure_reason = GroupedDeferredAcceptanceFailureReason::TransactionInactiveOrChanged;
-                }
-            }
-            else
-            {
-                status = STATUS_UNSUCCESSFUL;
-                failure_reason = GroupedDeferredAcceptanceFailureReason::TransactionInactiveOrChanged;
-            }
-        }
-    }
-
-    if (transaction_active)
-    {
-        success = AcceptMutationJournalForDeferredCommitBestEffort(
-            c,
-            origin,
-            &accepted_sequence,
-            &failure_reason,
-            &mutation_scope);
-        {
-            std::lock_guard<std::mutex> lock(c->tx_mutex);
-            if (c->tx_manager)
-            {
-                observed_transaction_id = c->tx_manager->CurrentTransactionId();
-                observed_accepted_sequence = c->tx_manager->Watermarks().accepted_sequence;
-            }
-        }
-        if (success && (required_sequence == 0 || accepted_sequence < required_sequence))
-        {
-            success = false;
-            status = STATUS_UNSUCCESSFUL;
-            failure_reason =
-                GroupedDeferredAcceptanceFailureReason::AcceptedSequenceBelowBatchRequirement;
-        }
-        if (!success)
-        {
-            status = STATUS_UNSUCCESSFUL;
-        }
-    }
-
-    if (!success)
-    {
-        LatchGroupedDeferredAcceptanceFailure(
-            c,
-            origin,
-            failure_reason,
-            transaction_id,
-            required_sequence,
-            required_sequence,
-            accepted_sequence,
-            observed_transaction_id,
-            observed_accepted_sequence,
-            batch->generation,
-            true);
-        if (transaction_active)
-        {
-            AbortMutationJournalBestEffort(c, origin);
-        }
-        (void)PublishGroupedDeferredAcceptanceResult(
-            c,
-            batch,
-            transaction_id,
-            false,
-            false,
-            false,
-            true,
-            0,
-            status);
-        return false;
-    }
-
-    bool deferred_request_scheduled = false;
-    bool absorbed_by_boundary = false;
-    if (c->tx_manager)
-    {
-        std::lock_guard<std::mutex> lock(c->tx_mutex);
-        const auto watermarks = c->tx_manager->Watermarks();
-        absorbed_by_boundary = absorbed_by_boundary ||
-            watermarks.apfs_durable_sequence >= accepted_sequence;
-        deferred_request_scheduled = schedule_deferred_worker &&
-            accepted_sequence != 0 &&
-            watermarks.apfs_durable_sequence < accepted_sequence;
-    }
-    if (deferred_request_scheduled)
-    {
-        RequestDeferredCloseCommit(c, accepted_sequence);
-    }
-
-    (void)PublishGroupedDeferredAcceptanceResult(
-        c,
-        batch,
-        transaction_id,
-        true,
-        absorbed_by_boundary,
-        deferred_request_scheduled,
-        false,
-        accepted_sequence,
-        STATUS_SUCCESS);
-    return true;
-}
-
-bool AcceptMutationJournalForGroupedDeferredCommitBestEffort(
-    MountContext* c,
-    MutationCallbackScope& mutation_scope,
-    const wchar_t* origin,
-    std::uint64_t* accepted_sequence,
-    bool* grouped_attempted,
-    bool* grouped_failure_handled)
-{
-    if (accepted_sequence)
-    {
-        *accepted_sequence = 0;
-    }
-    if (grouped_attempted)
-    {
-        *grouped_attempted = false;
-    }
-    if (grouped_failure_handled)
-    {
-        *grouped_failure_handled = false;
-    }
-    if (!c || !mutation_scope.OwnsLock() || !IsGroupedDeferredAcceptanceEnabled())
-    {
-        return AcceptMutationJournalForDeferredCommitBestEffort(c, origin, accepted_sequence);
-    }
-
-    // A lone close should retain the low-latency path. Grouping is useful only
-    // while another write handle can contribute a participant to this window.
-    // The deferred commit worker still coalesces already-accepted serial work.
-    bool has_active_grouped_batch = false;
-    {
-        std::lock_guard<std::mutex> coordinator_lock(c->grouped_acceptance_mutex);
-        const auto batch = c->grouped_acceptance_batch;
-        if (batch)
-        {
-            std::lock_guard<std::mutex> batch_lock(batch->mutex);
-            has_active_grouped_batch = !batch->completed;
-        }
-    }
-    if (!HasOpenWriteHandles(c) &&
-        !has_active_grouped_batch &&
-        PendingNativeMutationsCanDelayClose(c))
-    {
-        return AcceptMutationJournalForDeferredCommitBestEffort(
-            c,
-            origin,
-            accepted_sequence,
-            nullptr,
-            nullptr,
-            false);
-    }
-
-    std::uint64_t transaction_id = 0;
-    std::uint64_t required_sequence = 0;
-    std::uint64_t initial_accepted_sequence = 0;
-    if (!SnapshotGroupedAcceptanceRequirement(
-            c,
-            &transaction_id,
-            &required_sequence,
-            &initial_accepted_sequence))
-    {
-        return AcceptMutationJournalForDeferredCommitBestEffort(c, origin, accepted_sequence);
-    }
-
-    bool proof_retained = false;
-    {
-        std::lock_guard<std::mutex> lock(c->tx_mutex);
-        proof_retained = c->tx_manager &&
-            c->tx_manager->RetainAcceptedSequenceProof(transaction_id);
-    }
-    if (!proof_retained)
-    {
-        return AcceptMutationJournalForDeferredCommitBestEffort(c, origin, accepted_sequence);
-    }
-    ScopeExit release_acceptance_proof{[c, transaction_id]()
-    {
-        std::lock_guard<std::mutex> lock(c->tx_mutex);
-        if (c->tx_manager)
-        {
-            c->tx_manager->ReleaseAcceptedSequenceProof(transaction_id);
-        }
-    }};
-
-    bool success = false;
-    std::uint64_t result_sequence = 0;
-    bool request_handled = false;
-    bool failure_handled = false;
-    bool waiting_participant_registered = false;
-    for (;;)
-    {
-        std::shared_ptr<GroupedDeferredAcceptanceBatch> batch;
-        bool joined_batch = false;
-        for (;;)
-        {
-            bool retry = false;
-            {
-                std::lock_guard<std::mutex> coordinator_lock(c->grouped_acceptance_mutex);
-                batch = c->grouped_acceptance_batch;
-                if (!batch)
-                {
-                    batch = std::make_shared<GroupedDeferredAcceptanceBatch>();
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-                    const auto window_ms = c->test_grouped_acceptance_window_ms == 0
-                        ? kGroupedDeferredAcceptanceWindowMs
-                        : c->test_grouped_acceptance_window_ms;
-#else
-                    constexpr std::uint32_t window_ms = kGroupedDeferredAcceptanceWindowMs;
-#endif
-                    batch->deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(window_ms);
-                    batch->generation = c->grouped_acceptance_next_generation.fetch_add(
-                        1,
-                        std::memory_order_relaxed);
-                    batch->transaction_id = transaction_id;
-                    c->grouped_acceptance_batch = batch;
-                }
-
-                std::lock_guard<std::mutex> batch_lock(batch->mutex);
-                if (batch->completed || batch->transaction_id != transaction_id)
-                {
-                    if (c->grouped_acceptance_batch == batch)
-                    {
-                        c->grouped_acceptance_batch.reset();
-                    }
-                    retry = true;
-                }
-                else
-                {
-                    if (!batch->finish_requested &&
-                        !batch->finishing &&
-                        batch->participant_count < kGroupedDeferredAcceptanceMaxParticipants)
-                    {
-                        batch->required_sequence = (std::max)(batch->required_sequence, required_sequence);
-                        ++batch->participant_count;
-                        joined_batch = true;
-                        if (batch->participant_count == 1)
-                        {
-                            batch->initial_accepted_sequence = initial_accepted_sequence;
-                        }
-                    }
-                    if (batch->participant_count >= kGroupedDeferredAcceptanceMaxParticipants)
-                    {
-                        batch->finish_requested = true;
-                    }
-                }
-            }
-            if (!retry)
-            {
-                break;
-            }
-        }
-
-        if (!waiting_participant_registered)
-        {
-            c->grouped_acceptance_waiting_participants.fetch_add(1, std::memory_order_acq_rel);
-            waiting_participant_registered = true;
-        }
-        mutation_scope.Unlock();
-        batch->cv.notify_all();
-
-        bool is_finisher = false;
-        {
-            std::unique_lock<std::mutex> lock(batch->mutex);
-            for (;;)
-            {
-                if (batch->completed)
-                {
-                    break;
-                }
-                const auto deadline_reached = std::chrono::steady_clock::now() >= batch->deadline;
-                if (!batch->finishing && (batch->finish_requested || deadline_reached))
-                {
-                    batch->finishing = true;
-                    is_finisher = true;
-                    break;
-                }
-                if (batch->finishing)
-                {
-                    batch->cv.wait(lock, [&]() { return batch->completed; });
-                    break;
-                }
-                batch->cv.wait_until(lock, batch->deadline, [&]()
-                {
-                    return batch->completed || batch->finishing || batch->finish_requested;
-                });
-            }
-        }
-
-        if (is_finisher)
-        {
-            // The first finisher must reacquire the mutation queue before the
-            // payload and WAL barriers, so no new write can land between them.
-            mutation_scope.Lock();
-            (void)FinishGroupedDeferredAcceptanceBatchLocked(
-                c,
-                batch,
-                origin,
-                true,
-                mutation_scope);
-        }
-
-        std::uint64_t batch_required_sequence = 0;
-        std::uint64_t batch_generation = 0;
-        bool batch_sealed = false;
-        {
-            std::unique_lock<std::mutex> lock(batch->mutex);
-            batch->cv.wait(lock, [&]() { return batch->completed; });
-            success = batch->success;
-            result_sequence = batch->accepted_sequence;
-            request_handled = batch->deferred_request_scheduled || batch->absorbed_by_boundary;
-            failure_handled = batch->failure_handled;
-            batch_required_sequence = batch->required_sequence;
-            batch_generation = batch->generation;
-            batch_sealed = batch->finish_requested || batch->finishing;
-        }
-        mutation_scope.Lock();
-
-        if (!success || result_sequence >= required_sequence)
-        {
-            break;
-        }
-
-        if (joined_batch)
-        {
-            LatchGroupedDeferredAcceptanceFailure(
-                c,
-                origin,
-                GroupedDeferredAcceptanceFailureReason::AcceptedSequenceBelowBatchRequirement,
-                transaction_id,
-                required_sequence,
-                batch_required_sequence,
-                result_sequence,
-                transaction_id,
-                initial_accepted_sequence,
-                batch_generation,
-                batch_sealed);
-            success = false;
-            request_handled = false;
-            failure_handled = true;
-            break;
-        }
-
-        std::uint64_t observed_transaction_id = 0;
-        std::uint64_t observed_required_sequence = 0;
-        std::uint64_t observed_accepted_sequence = 0;
-        bool can_roll_over = false;
-        {
-            std::lock_guard<std::mutex> lock(c->tx_mutex);
-            if (c->tx_manager)
-            {
-                auto& tx = *c->tx_manager;
-                observed_transaction_id = tx.CurrentTransactionId();
-                observed_accepted_sequence = tx.Watermarks().accepted_sequence;
-                if (tx.CurrentState() == apfsaccess::rw::TransactionManager::State::Active &&
-                    observed_transaction_id == transaction_id &&
-                    tx.PendingMutationCount() > 0 &&
-                    tx.NextMutationSequence() > 0)
-                {
-                    observed_required_sequence = tx.NextMutationSequence() - 1;
-                    can_roll_over = observed_required_sequence >= required_sequence;
-                }
-            }
-        }
-        if (!can_roll_over)
-        {
-            LatchGroupedDeferredAcceptanceFailure(
-                c,
-                origin,
-                GroupedDeferredAcceptanceFailureReason::SealedFollowerUncovered,
-                transaction_id,
-                required_sequence,
-                batch_required_sequence,
-                result_sequence,
-                observed_transaction_id,
-                observed_accepted_sequence,
-                batch_generation,
-                batch_sealed);
-            success = false;
-            request_handled = false;
-            failure_handled = true;
-            break;
-        }
-
-        c->grouped_acceptance_rollover_count.fetch_add(1, std::memory_order_relaxed);
-        c->grouped_acceptance_last_rollover_required_sequence.store(
-            required_sequence,
-            std::memory_order_release);
-        c->grouped_acceptance_last_rollover_result_sequence.store(
-            result_sequence,
-            std::memory_order_release);
-        required_sequence = observed_required_sequence;
-        initial_accepted_sequence = observed_accepted_sequence;
-    }
-    if (waiting_participant_registered)
-    {
-        c->grouped_acceptance_waiting_participants.fetch_sub(1, std::memory_order_acq_rel);
-    }
-    if (accepted_sequence)
-    {
-        *accepted_sequence = result_sequence;
-    }
-    if (grouped_attempted)
-    {
-        *grouped_attempted = success && request_handled;
-    }
-    if (grouped_failure_handled)
-    {
-        *grouped_failure_handled = !success && failure_handled;
-    }
-    return success;
-}
-
-bool NodePathCommittedForExperimentalRename(MountContext* c, const std::wstring& path, bool require_directory)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c && c->test_force_native_mutation_staging_success && !c->metadata_store)
-    {
-        std::lock_guard<std::mutex> lock(c->mutex);
-        const auto node = TryGetNodeLockedNormalized(c, path);
-        return node &&
-               node->is_directory == require_directory &&
-               node->committed_read_path.empty();
-    }
-#endif
-    if (!c || !c->metadata_store)
-    {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
-    const auto inode = c->metadata_store->LookupCommittedInodeByPath(path);
-    return inode.has_value() && inode->is_directory == require_directory;
-#else
-    (void)c;
-    (void)path;
-    (void)require_directory;
-    return false;
-#endif
-}
-
-bool DeferredDirectoryRenameDescendantsCommitted(
-    MountContext* c,
-    const std::vector<RenameDescendantReadPathSnapshot>& snapshots)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c && c->test_force_native_mutation_staging_success && !c->metadata_store)
-    {
-        return true;
-    }
-#endif
-    if (!c || !c->metadata_store)
-    {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
-    for (const auto& entry : snapshots)
-    {
-        if (!entry.node || !entry.old_committed_read_path.empty())
-        {
-            return false;
-        }
-
-        const auto inode = c->metadata_store->LookupCommittedInodeByPath(entry.old_path);
-        if (!inode.has_value() || inode->is_directory != entry.node->is_directory)
-        {
-            return false;
-        }
-    }
-
-    return true;
-#else
-    (void)c;
-    (void)snapshots;
-    return false;
-#endif
-}
-
-bool SourcePathCommittedForExperimentalRename(MountContext* c, const std::wstring& path)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_experimental_rename_committed_source_probe_count_for_test;
-#endif
-    return NodePathCommittedForExperimentalRename(c, path, false);
-#else
-    (void)c;
-    (void)path;
-    return false;
-#endif
-}
-
-bool SourceNodeCarriesCommittedReadPathForExperimentalRename(
-    MountContext* c,
-    const std::shared_ptr<Node>& node,
-    const std::wstring& source_path)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!c || !node || node->is_directory || node->committed_read_path.empty())
-    {
-        return false;
-    }
-
-    if (NodePathKey(c, *node) != LowerPathKey(c, source_path))
-    {
-        return false;
-    }
-
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (c->test_force_native_mutation_staging_success && !c->metadata_store)
-    {
-        return true;
-    }
-#endif
-
-    return SourcePathCommittedForExperimentalRename(c, node->committed_read_path);
-#else
-    (void)c;
-    (void)node;
-    (void)source_path;
-    return false;
-#endif
 }
 
 void DeferredCommitWorkerLoop(MountContext* c)
@@ -21612,6 +18334,17 @@ void DeferredCommitWorkerLoop(MountContext* c)
         if (c->deferred_commit_thread_stop) break;
         // Automatic atime has its own bounded deadline. Do not let data-close
         // quiescence or an open write handle indefinitely postpone this queue.
+        if (c->deferred_access_time_requested && c->deferred_commit_requested &&
+            !c->deferred_commit_thread_stop && !c->deferred_access_time_overflow &&
+            std::chrono::steady_clock::now() >= c->deferred_access_time_deadline &&
+            c->deferred_commit_deadline > c->deferred_access_time_deadline)
+        {
+            // A grouped publication is already scheduled. Draining atime now
+            // would first publish that pending work on its own and then the
+            // atime batch separately (two checkpoints). Let the scheduled
+            // publication run first; its preclaim step drains atime with it.
+            c->deferred_access_time_deadline = c->deferred_commit_deadline;
+        }
         if (c->deferred_access_time_requested &&
             std::chrono::steady_clock::now() >= c->deferred_access_time_deadline &&
             !c->deferred_commit_thread_stop)
@@ -21736,52 +18469,17 @@ void DeferredCommitWorkerLoop(MountContext* c)
         {
             continue;
         }
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        if (c->test_pause_deferred_worker_after_wal_flush.load(std::memory_order_acquire))
-        {
-            c->test_deferred_worker_paused_after_wal_flush.store(true, std::memory_order_release);
-            lock.unlock();
-            // Keep the fault-injection pause cancellable. The old spin loop
-            // ignored the production stop signal and could make a test or
-            // shutdown worker appear orphaned until the harness released it.
-            for (;;)
-            {
-                std::unique_lock<std::mutex> pause_lock(c->deferred_commit_mutex);
-                c->deferred_commit_cv.wait_for(
-                    pause_lock,
-                    std::chrono::milliseconds(25),
-                    [&]()
-                    {
-                        return c->test_release_deferred_worker_after_wal_flush.load(std::memory_order_acquire) ||
-                            c->deferred_commit_thread_stop;
-                    });
-                if (c->test_release_deferred_worker_after_wal_flush.load(std::memory_order_acquire) ||
-                    c->deferred_commit_thread_stop)
-                {
-                    break;
-                }
-            }
-            lock.lock();
-            c->test_deferred_worker_paused_after_wal_flush.store(false, std::memory_order_release);
-            if (c->deferred_commit_thread_stop)
-            {
-                break;
-            }
-            if (!c->deferred_commit_requested || c->deferred_commit_deadline != deadline)
-            {
-                continue;
-            }
-        }
-#endif
         if (c->deferred_commit_first_request_tick_ms == 0)
         {
             c->deferred_commit_first_request_tick_ms = now_tick_ms;
         }
+        // Under soft pressure only the hard age publishes during a running copy.
+        const auto maximum_age = kDeferredCloseCommitHardAge;
         const bool age_expired =
             c->deferred_commit_first_request_tick_ms != 0 &&
             now_tick_ms >= c->deferred_commit_first_request_tick_ms &&
             now_tick_ms - c->deferred_commit_first_request_tick_ms >=
-                static_cast<std::uint64_t>(kDeferredCloseCommitBurstQuietPeriod.count());
+                static_cast<std::uint64_t>(maximum_age.count());
         const bool active_or_recent_foreground =
             HasActiveOrRecentForegroundMutationsAfter(c, deadline_tick_ms);
         if (active_write_handles ||
@@ -21956,35 +18654,6 @@ void HandleDeferredCommitWorkerException(MountContext* c, const char* detail) no
 
     try
     {
-        const auto batch = CaptureGroupedDeferredAcceptanceBatch(c);
-        std::uint64_t transaction_id = 0;
-        std::uint64_t accepted_sequence = 0;
-        if (batch)
-        {
-            std::lock_guard<std::mutex> batch_lock(batch->mutex);
-            transaction_id = batch->transaction_id;
-            accepted_sequence = batch->initial_accepted_sequence;
-        }
-        if (transaction_id != 0)
-        {
-            (void)PublishGroupedDeferredAcceptanceResult(
-                c,
-                batch,
-                transaction_id,
-                false,
-                false,
-                false,
-                true,
-                accepted_sequence,
-                STATUS_UNSUCCESSFUL);
-        }
-    }
-    catch (...)
-    {
-    }
-
-    try
-    {
         (void)UpdateRecoveryMarkerBestEffort(c, true);
     }
     catch (...)
@@ -22069,9 +18738,11 @@ void DeferredCommitWorkerMain(MountContext* c) noexcept
     }
 }
 
+bool HandOverWrittenFiles(MountContext* c, const WrittenFiles<std::shared_ptr<Node>>::Files& files);
+
 void StartDeferredCommitWorker(MountContext* c)
 {
-    if (!c || !IsDeferCloseCommitsEnabled())
+    if (!c)
     {
         return;
     }
@@ -22082,10 +18753,12 @@ void StartDeferredCommitWorker(MountContext* c)
         c->deferred_commit_worker_done = false;
     }
     c->deferred_commit_thread = std::thread(DeferredCommitWorkerMain, c);
+    if (c->api.Notify) c->written_files.Start([c](const auto& files) { return HandOverWrittenFiles(c, files); });
 }
 
 bool StopDeferredCommitWorker(MountContext* c)
 {
+    if (c) c->written_files.Stop();
     if (!c)
     {
         return true;
@@ -22190,11 +18863,7 @@ bool EnsureDeferredWalAcceptanceDurableBeforeApfsCommitBestEffort(
     const auto target_sequence = tx.Watermarks().accepted_sequence;
     if (tx.FlushDeferredAcceptanceDurabilityNow(target_sequence))
     {
-        if (!c->args.backup_image.enabled && !c->args.backup_held.enabled) return true;
-        const auto marks = tx.Watermarks();
-        if (marks.cleanup_sequence == target_sequence)
-            return !target_sequence || tx.FlushRetainedOriginalEvidenceDurability();
-        return tx.FlushAcceptedEvidenceDurability(target_sequence);
+        return true;
     }
 
     tx.MarkDeferredAcceptanceDurabilityFailure();
@@ -22246,12 +18915,11 @@ bool HasUncommittedNativeMetadataWork(MountContext* c)
         return true;
     }
 #endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (c->args.backup_held.enabled || c->recovery_active)
+    if (c->recovery_active)
     {
         return true;
     }
-    if (IsManifestSession(c) && ManifestQueuedRequestCount(c) != 0)
+    if (ManifestQueuedRequestCount(c) != 0)
     {
         return true;
     }
@@ -22278,9 +18946,6 @@ bool HasUncommittedNativeMetadataWork(MountContext* c)
         return true;
     }
     return false;
-#else
-    return true;
-#endif
 }
 
 NTSTATUS DrainNativeMutationsByPolicy(
@@ -22298,13 +18963,12 @@ NTSTATUS DrainNativeMutationsByPolicy(
          !_wcsicmp(origin, L"SetSecurity"));
     if (!preserve_unrelated_deferred_access_times)
     {
-        // Caller owns mutation_callback_mutex (or has drained callbacks and stopped
+        // Caller owns the shared change lock (or has drained callbacks and stopped
         // the worker during lifecycle teardown). Recursion is only the atime batch's
         // own existing staging/acceptance/publication path.
         const auto atime_status = DrainDeferredAccessTimes(c);
         if (!NT_SUCCESS(atime_status)) return atime_status;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const bool native_write_enabled = c && IsNativeWriteEnabled(c);
     if (c &&
         (c->unjournaled_native_mutation.load(std::memory_order_acquire) ||
@@ -22340,10 +19004,6 @@ NTSTATUS DrainNativeMutationsByPolicy(
         origin ? std::wstring_view(origin) : std::wstring_view(),
     });
     const auto drain = apfsaccess::rw::WritePipeline::DrainNow(barrier);
-    if (drain.should_commit_now && c)
-    {
-        RequestGroupedDeferredAcceptanceFinish(c);
-    }
     if (drain.clear_stale_dirty_marker)
     {
         (void)ClearStaleNativeDirtyMarkerIfClean(c);
@@ -22369,29 +19029,6 @@ NTSTATUS DrainNativeMutationsByPolicy(
             c->close_commit_deferred.store(false, std::memory_order_release);
         }
     }
-#else
-    const auto urgency = ClassifyNativeCommitRequest(c, origin, has_delete_plans, namespace_boundary);
-    if (urgency == NativeCommitUrgency::None)
-    {
-        (void)ClearStaleNativeDirtyMarkerIfClean(c);
-        return STATUS_SUCCESS;
-    }
-    const auto should_cancel_deferred_close =
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        apfsaccess::rw::WritePipeline::ShouldCancelDeferredCloseBeforeDrain(urgency);
-#else
-        urgency != NativeCommitUrgency::None &&
-        urgency != NativeCommitUrgency::FileContentCloseCanDelay;
-#endif
-    if (should_cancel_deferred_close)
-    {
-        std::lock_guard<std::mutex> lock(c->deferred_commit_mutex);
-        c->deferred_commit_requested = false;
-        c->deferred_commit_burst_count = 0;
-        c->deferred_commit_deadline_tick_ms = 0;
-        c->close_commit_deferred.store(false, std::memory_order_release);
-    }
-#endif
 
     if (!EnsureDeferredWalAcceptanceDurableBeforeApfsCommitBestEffort(c, origin))
     {
@@ -22432,19 +19069,20 @@ NTSTATUS DrainNativeMutationsByPolicy(
     return status;
 }
 
+// FlushFileBuffers keeps its full meaning: everything pending is published
+// to the APFS drive before Flush returns.
 NTSTATUS CommitNativeMutationsOnFlushBestEffort(MountContext* c)
 {
     return DrainNativeMutationsByPolicy(c, L"Flush");
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 void RetainJournalFinalizationFailureState(MountContext* c);
 
 NTSTATUS DrainManifestSiblingAcceptedWrites(MountContext* c)
 {
-    if (!IsManifestSession(c) || c->container_session_contexts.empty()) return STATUS_SUCCESS;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    for (;;)
+    if (c->container_session_contexts.empty()) return STATUS_SUCCESS;
+    // The caller holds the gate all volumes of the drive share, so none of them is in the middle of a change.
+    for (std::size_t attempt = 0; attempt != c->container_session_contexts.size() * 2; ++attempt)
     {
         const auto census = c->container_coordinator->CheckpointCensusSnapshot();
         const auto checkpoint = c->container_coordinator->CheckpointXid();
@@ -22459,83 +19097,116 @@ NTSTATUS DrainManifestSiblingAcceptedWrites(MountContext* c)
         if (found == c->container_session_contexts.end()) return STATUS_DEVICE_BUSY;
         auto* sibling = *found;
         if (!IsMutationWriteEnabled(sibling) || HasBlockedRecoveryEvidence(*sibling)) return STATUS_DEVICE_BUSY;
-        bool drained = false;
+        if (sibling->mutation_gate != c->mutation_gate) return STATUS_DEVICE_BUSY;
+        const bool accepted = HasUnappliedAcceptedWorkBestEffort(sibling);
+        if (!accepted)
         {
-            // Do not take a sibling's locks while holding the caller's metadata,
-            // read or commit locks. A passive file handle is safe to flush, but
-            // a callback admitted to mutate must first leave its ownership gate.
-            ExternalMutationRequestScope admission(sibling, false);
-            if (admission.Acquired() &&
-                sibling->active_foreground_mutation_callbacks.load(std::memory_order_acquire) == 0 &&
-                MutationAdmissionCount(sibling->mutation_admission_state.load(std::memory_order_acquire)) == 1)
+            // Only the live journal owner can prove that an old pin
+            // is cleanup-only. Never accept an unaccepted transaction
+            // or infer cleanliness from absent recovery evidence.
+            if (!sibling->tx_manager || sibling->unjournaled_native_mutation.load(std::memory_order_acquire))
+                return STATUS_DEVICE_BUSY;
             {
-                MutationCallbackScope mutation(sibling, false, true);
-                if (mutation.OwnsLock() &&
-                    sibling->active_foreground_mutation_callbacks.load(std::memory_order_acquire) == 0 &&
-                    MutationAdmissionCount(sibling->mutation_admission_state.load(std::memory_order_acquire)) == 1)
+                std::lock_guard<std::mutex> tx_lock(sibling->tx_mutex);
+                const auto& tx = *sibling->tx_manager;
+                const auto marks = tx.Watermarks();
+                std::vector<std::uint64_t> pins;
+                std::string error;
+                if (!tx.RecoveryStateValid() || tx.CurrentState() != apfsaccess::rw::TransactionManager::State::Idle ||
+                    marks.apfs_durable_sequence == 0 || marks.accepted_sequence != marks.apfs_durable_sequence ||
+                    marks.cleanup_sequence > marks.apfs_durable_sequence ||
+                    !sibling->tx_manager->LoadRequiredCheckpointXidsSinceCleanup(pins, &error))
+                    return STATUS_DEVICE_BUSY;
+            }
+            bool cleaned = false;
+            std::wstring failure;
+            // Refresh even if cleanup was already durable. Both
+            // helpers release journal/spool locks before failure
+            // retention writes the owner's recovery marker/status.
+            if (!CleanupDurableJournalPrefixWithoutPinRefresh(*sibling, cleaned, failure) ||
+                !RefreshManifestCheckpointPinsAfterCleanup(*sibling))
+            {
+                if (failure.empty())
                 {
-                    if (!IsMutationWriteEnabled(sibling) || HasBlockedRecoveryEvidence(*sibling))
-                        return STATUS_DEVICE_BUSY;
-                    const bool accepted = HasUnappliedAcceptedWorkBestEffort(sibling);
-                    if (!accepted)
-                    {
-                        // Only the live journal owner can prove that an old pin
-                        // is cleanup-only. Never accept an unaccepted transaction
-                        // or infer cleanliness from absent recovery evidence.
-                        if (!sibling->tx_manager || sibling->unjournaled_native_mutation.load(std::memory_order_acquire))
-                            return STATUS_DEVICE_BUSY;
-                        {
-                            std::lock_guard<std::mutex> tx_lock(sibling->tx_mutex);
-                            const auto& tx = *sibling->tx_manager;
-                            const auto marks = tx.Watermarks();
-                            std::vector<std::uint64_t> pins;
-                            std::string error;
-                            if (!tx.RecoveryStateValid() || tx.CurrentState() != apfsaccess::rw::TransactionManager::State::Idle ||
-                                marks.apfs_durable_sequence == 0 || marks.accepted_sequence != marks.apfs_durable_sequence ||
-                                marks.cleanup_sequence > marks.apfs_durable_sequence ||
-                                !sibling->tx_manager->LoadRequiredCheckpointXidsSinceCleanup(pins, &error))
-                                return STATUS_DEVICE_BUSY;
-                        }
-                        bool cleaned = false;
-                        std::wstring failure;
-                        // Refresh even if cleanup was already durable. Both
-                        // helpers release journal/spool locks before failure
-                        // retention writes the owner's recovery marker/status.
-                        if (!CleanupDurableJournalPrefixWithoutPinRefresh(*sibling, cleaned, failure) ||
-                            !RefreshManifestCheckpointPinsAfterCleanup(*sibling))
-                        {
-                            if (failure.empty())
-                            {
-                                std::lock_guard<std::recursive_mutex> runtime_lock(sibling->runtime_state_mutex);
-                                failure = sibling->runtime_recovery_reason;
-                            }
-                            RetainJournalFinalizationFailureState(sibling);
-                            if (!failure.empty()) SetRuntimeRecoveryReason(*sibling, std::move(failure));
-                            (void)WriteHostStatusFile(*sibling);
-                            return STATUS_DEVICE_BUSY;
-                        }
-                    }
-                    else
-                    {
-                        // Accepted writes retain their existing publication and
-                        // finalization owner, including deferred metadata.
-                        const auto status = CommitNativeMutationsOnFlushBestEffort(sibling);
-                        if (!NT_SUCCESS(status) || !FinalizeMutationJournalBestEffort(sibling, L"SiblingWritePressure"))
-                            return STATUS_DEVICE_BUSY;
-                    }
-                    drained = true;
+                    std::lock_guard<std::recursive_mutex> runtime_lock(sibling->runtime_state_mutex);
+                    failure = sibling->runtime_recovery_reason;
                 }
+                RetainJournalFinalizationFailureState(sibling);
+                if (!failure.empty()) SetRuntimeRecoveryReason(*sibling, std::move(failure));
+                (void)WriteHostStatusFile(*sibling);
+                return STATUS_DEVICE_BUSY;
             }
         }
-        if (std::chrono::steady_clock::now() >= deadline) return STATUS_DEVICE_BUSY;
-        if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        else
+        {
+            // Accepted writes retain their existing publication and
+            // finalization owner, including deferred metadata.
+            const auto status = CommitNativeMutationsOnFlushBestEffort(sibling);
+            if (!NT_SUCCESS(status) || !FinalizeMutationJournalBestEffort(sibling, L"SiblingWritePressure"))
+                return STATUS_DEVICE_BUSY;
+        }
     }
+    return STATUS_DEVICE_BUSY;
 }
+
+// Run before the queued requests are accepted. When space is short, this
+// volume's earlier accepted writes are published first, so that a request that
+// does not fit is a plain "disk full" and nothing else is affected.
+// Work that is accepted but not on the drive yet stays in the journal, and a full journal refuses
+// everything. So the drive is saved before that happens, even while a file is being written: a
+// program that writes in small pieces would otherwise fail after about 60 MB.
+bool JournalLeavesRoomFor(MountContext* c, const std::vector<apfsaccess::rw::MetadataStore::MutationRequest>& requests)
+{
+    std::lock_guard<std::mutex> lock(c->tx_mutex);
+    const auto limit = c->tx_manager ? c->tx_manager->JournalMaxBytes() : 0;
+    if (limit == 0) return true;
+    auto wanted = c->tx_manager->UnsavedJournalBytes();
+    if (wanted == 0) return true;
+    for (const auto& request : requests)
+        wanted += 4096 + request.inline_payload.size() + (std::max<std::uint64_t>)(request.deferred_payload.size(),
+            request.operation == apfsaccess::rw::MetadataStore::MutationOperation::Write
+                ? (std::min<std::uint64_t>)(request.length, apfsaccess::rw::WriteAheadLog::MaxInlinePayloadBytes) : 0);
+    return wanted <= limit / 4 * 3;
+}
+
+bool AcceptedWorkLeavesRoomFor(MountContext* c, const std::vector<apfsaccess::rw::MetadataStore::MutationRequest>& requests)
+{
+    std::unique_lock<std::mutex> commit(c->commit_mutex);
+    std::unique_lock<std::shared_mutex> gate(c->committed_read_gate);
+    std::lock_guard<std::mutex> metadata(c->metadata_mutex);
+    // A long copy is saved in parts: no pause gets long, and what is on the drive is safe.
+    return c->metadata_store->PendingPayloadDirtyByteEstimate() < c->save_part_bytes.load() &&
+        JournalLeavesRoomFor(c, requests) &&
+        c->container_coordinator->AcceptedWorkLeavesRoomFor(c->container_volume_oid, requests);
+}
+
+// The best moment for a save that is due: it is this change's turn, and it has not touched anything yet.
+void SaveBeforeChangeIfDue(MountContext* c)
+{
+    if (!IsManifestSession(c) || !c->tx_manager || !c->metadata_store || !c->container_coordinator ||
+        !IsNativeWriteEnabled(c) || !IsMutationWriteEnabled(c) || !HasPendingNativeMutations(c) ||
+        ManifestQueuedRequestCount(c) != 0) return;
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+    if (c->test_only_late_saves) return;
 #endif
+    if (!AcceptedWorkLeavesRoomFor(c, {})) (void)SaveAcceptedWork(c); // the change itself reports a failure
+}
+
+NTSTATUS PrepareManifestAcceptance(MountContext* c)
+{
+    if (c->saving_accepted_work) return STATUS_SUCCESS;
+    const auto sibling = DrainManifestSiblingAcceptedWrites(c);
+    if (!NT_SUCCESS(sibling)) return sibling;
+    std::vector<apfsaccess::rw::MetadataStore::MutationRequest> requests;
+    {
+        std::lock_guard<std::mutex> lock(c->manifest_queue_mutex);
+        requests = c->manifest_queued_requests;
+    }
+    return AcceptedWorkLeavesRoomFor(c, requests) ? STATUS_SUCCESS : SaveAcceptedWork(c);
+}
 
 NTSTATUS DrainDeferredNativeMutationsBeforePayloadOpen(MountContext* c, const OpenContext* open_ctx)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c ||
         !open_ctx ||
         open_ctx->named_stream ||
@@ -22564,7 +19235,6 @@ NTSTATUS DrainDeferredNativeMutationsBeforePayloadOpen(MountContext* c, const Op
     {
         return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
     }
-#endif
     return STATUS_SUCCESS;
 }
 
@@ -22573,7 +19243,6 @@ NTSTATUS DrainDeferredNativeMutationsBeforePayloadOpen(MountContext* c, const Op
 // Call without either host mutex held; the store owns compression interpretation.
 bool HasUnsupportedDefaultContentTransform(MountContext* c, const std::shared_ptr<Node>& node, bool named_stream)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || !c->metadata_store || !node || named_stream || node->node_kind != NodeKind::RegularFile)
         return false;
     std::uint64_t object_id = 0;
@@ -22583,9 +19252,30 @@ bool HasUnsupportedDefaultContentTransform(MountContext* c, const std::shared_pt
     }
     std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
     return c->metadata_store->HasUnsupportedContentTransform(object_id);
-#else
-    return false;
-#endif
+}
+
+// The drive and the journal's storage together hold this file, so it needs no copy on this PC.
+bool PayloadNeedsNoCacheFile(MountContext* c, const OpenContext* o)
+{
+    if (!c || !o || !o->node || o->named_stream || o->node->node_kind != NodeKind::RegularFile || !IsNativeWriteEnabled(c) || !c->metadata_store || !c->tx_manager || !c->payload_spool ||
+        c->payload_spool_volume_identity.empty()) return false;
+    std::lock_guard<std::mutex> lock(c->mutex);
+    return !o->node->shared_payload && !o->node->namespace_detached;
+}
+
+// A handle opened without a copy can go on without one. A copy that exists would no longer match
+// after the change, unless it is known to be outdated already.
+bool WorksWithoutCacheFile(MountContext* c, const OpenContext* o)
+{
+    if (!o || o->file != INVALID_HANDLE_VALUE || !o->metadata_read_fallback || !PayloadNeedsNoCacheFile(c, o)) return false;
+    std::filesystem::path path;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (HasUnrestoredHydrationLocked(c, o->node)) return false;
+        if (IsHydrationStaleLocked(c, o->node)) return true;
+        path = HydrationPath(c, *o->node);
+    }
+    return CacheFileIsMissing(path);
 }
 
 NTSTATUS EnsurePayloadHandleReadyForMutation(MountContext* c, OpenContext* open_ctx, bool overwrite_authorized = false)
@@ -22594,8 +19284,6 @@ NTSTATUS EnsurePayloadHandleReadyForMutation(MountContext* c, OpenContext* open_
     {
         return STATUS_INVALID_PARAMETER;
     }
-    NativeHardLinkPayloadOpenScope opening(c);
-    if (!opening.Acquired()) return STATUS_DEVICE_BUSY;
     if (open_ctx->file != INVALID_HANDLE_VALUE)
     {
         return STATUS_SUCCESS;
@@ -22607,7 +19295,6 @@ NTSTATUS EnsurePayloadHandleReadyForMutation(MountContext* c, OpenContext* open_
         return STATUS_INVALID_PARAMETER;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     std::uint64_t payload_epoch = 0;
     bool detached_payload = false;
     bool shared_open_payload = false;
@@ -22622,8 +19309,6 @@ NTSTATUS EnsurePayloadHandleReadyForMutation(MountContext* c, OpenContext* open_
         }
         payload_epoch = c->payload_identity_cache_epoch.load(std::memory_order_acquire);
         shared_open_payload = open_ctx->node->shared_payload && SharedPayloadHasOpenHandles(*open_ctx->node);
-        if (shared_open_payload && open_ctx->node->shared_payload->hardlink_cold_promotion &&
-            !NativeHardLinkHasMaterializedHandlesLocked(*c, *open_ctx->node)) shared_open_payload = false;
         logical_size = open_ctx->node->file_size;
         if (shared_open_payload && IsHydrationStaleLocked(c, open_ctx->node)) return STATUS_IO_DEVICE_ERROR;
     }
@@ -22681,14 +19366,10 @@ NTSTATUS EnsurePayloadHandleReadyForMutation(MountContext* c, OpenContext* open_
 #endif
     open_ctx->metadata_read_fallback.store(false, std::memory_order_release);
     return STATUS_SUCCESS;
-#else
-    return STATUS_IO_DEVICE_ERROR;
-#endif
 }
 
 NTSTATUS DrainDeferredDeleteRollbackBeforePathReuse(MountContext* c, const std::wstring& normalized_path, const wchar_t* origin)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || !IsNativeWriteEnabled(c))
     {
         return STATUS_SUCCESS;
@@ -22718,52 +19399,6 @@ NTSTATUS DrainDeferredDeleteRollbackBeforePathReuse(MountContext* c, const std::
     {
         return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
     }
-#else
-    (void)c;
-    (void)normalized_path;
-    (void)origin;
-#endif
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS DrainDeferredDeleteRollbackBeforeNamespaceMutation(
-    MountContext* c,
-    const wchar_t* origin)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!c || !IsNativeWriteEnabled(c))
-    {
-        return STATUS_SUCCESS;
-    }
-
-    bool has_deferred_delete_plans = false;
-    {
-        std::lock_guard<std::mutex> lock(c->mutex);
-        has_deferred_delete_plans = !c->deferred_delete_rollback_plans.empty();
-    }
-    if (!has_deferred_delete_plans)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    const auto drain_origin = origin && *origin ? origin : L"NamespaceMutation";
-    const auto status = DrainNativeMutationsByPolicy(c, drain_origin, true, true);
-    if (!NT_SUCCESS(status))
-    {
-        RestoreDeferredDeleteRollbackPlans(c);
-        RestoreDeferredRenameRollbackPlans(c);
-        AbortMutationJournalBestEffort(c, drain_origin);
-        return status;
-    }
-
-    if (!FinalizeMutationJournalBestEffort(c, drain_origin))
-    {
-        return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
-    }
-#else
-    (void)c;
-    (void)origin;
-#endif
     return STATUS_SUCCESS;
 }
 
@@ -22806,14 +19441,13 @@ bool FinalizeMutationJournalBestEffort(MountContext* c, const wchar_t* origin)
     }
 
     std::uint64_t committed_sequence = 0;
-    std::uint64_t transaction_id = 0;
     bool can_skip_payload_spool_flush = false;
     bool finalization_coverage_valid = true;
-    if (c && c->tx_manager && IsInlineAcceptancePayloadEnabled())
+    if (c && c->tx_manager)
     {
         std::lock_guard<std::mutex> lock(c->tx_mutex);
         can_skip_payload_spool_flush = c->tx_manager->CanFinalizeWithoutPayloadSpoolFlush(
-            IsFinalizationCoverageCacheEnabled());
+            true);
         finalization_coverage_valid = c->tx_manager->RecoveryStateValid();
     }
     if (!finalization_coverage_valid)
@@ -22842,11 +19476,7 @@ bool FinalizeMutationJournalBestEffort(MountContext* c, const wchar_t* origin)
         CompleteDeferredCommitBarrier(c, false, STATUS_UNSUCCESSFUL);
         return false;
     }
-    const auto grouped_acceptance_batch = CaptureGroupedDeferredAcceptanceBatch(c);
-    const auto finalized = CommitMutationJournalBestEffort(
-        c,
-        &committed_sequence,
-        &transaction_id);
+    const auto finalized = CommitMutationJournalBestEffort(c, &committed_sequence);
     bool cleaned = finalized;
     bool cleanup_marked = finalized;
     if (!finalized)
@@ -22927,12 +19557,6 @@ bool FinalizeMutationJournalBestEffort(MountContext* c, const wchar_t* origin)
         (void)UpdateRecoveryMarkerBestEffort(c, true);
         (void)WriteHostStatusFile(*c);
     }
-    CompleteGroupedDeferredAcceptanceAfterBoundary(
-        c,
-        grouped_acceptance_batch,
-        transaction_id,
-        committed_sequence,
-        finalization_success);
     if (c && finalization_success)
     {
         (void)ClearStaleNativeDirtyMarkerIfClean(c);
@@ -22954,15 +19578,12 @@ void AbortMutationJournalBestEffort(MountContext* c, const wchar_t* origin)
 
     InvalidatePayloadIdentityCache(c);
 
-    const auto grouped_acceptance_batch = CaptureGroupedDeferredAcceptanceBatch(c);
     bool aborted = false;
-    std::uint64_t transaction_id = 0;
     {
         std::lock_guard<std::mutex> lock(c->tx_mutex);
         const auto state = c->tx_manager->CurrentState();
         if (state != apfsaccess::rw::TransactionManager::State::Idle)
         {
-            transaction_id = c->tx_manager->CurrentTransactionId();
             aborted = c->tx_manager->Abort();
         }
     }
@@ -22971,14 +19592,33 @@ void AbortMutationJournalBestEffort(MountContext* c, const wchar_t* origin)
     {
         std::wcerr << L"[FsHost] RW journal warning: failed to abort transaction journal during " << origin << L"." << std::endl;
     }
-    if (transaction_id != 0)
+}
+
+// Everything is saved by now. A failure here leaves the drive as valid as it was, so the eject
+// still succeeds; other APFS tools may then report that it was not ejected cleanly.
+void MarkDriveCleanlyEjected(MountContext* c)
+{
+    std::lock_guard<std::mutex> metadata_lock(c->metadata_mutex);
+    std::string error;
+    if (c->metadata_store && !c->metadata_store->RefreshCheckpointAnchor(error))
+        std::wcerr << L"[FsHost] The drive was saved, but its clean-eject mark was not updated: "
+                   << std::wstring(error.begin(), error.end()) << std::endl;
+}
+
+enum class ChangesStopped { Yes, FilesInUse, CallbacksRunning };
+
+// Closed files whose contents Windows still holds come first; afterwards nothing is taken any more.
+// A file closed just in between would leave its contents behind, so then it starts over.
+ChangesStopped StopTakingChanges(MountContext* c)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    for (;;)
     {
-        CompleteGroupedDeferredAcceptanceAfterBoundary(
-            c,
-            grouped_acceptance_batch,
-            transaction_id,
-            0,
-            false);
+        const auto left = std::chrono::duration_cast<std::chrono::seconds>(until - std::chrono::steady_clock::now());
+        if (!c->written_files.WaitUntilEmpty((std::max)(left, std::chrono::seconds(0)))) return ChangesStopped::FilesInUse;
+        if (!BeginMutationShutdownDrain(c)) return ChangesStopped::CallbacksRunning;
+        if (c->written_files.WaitUntilEmpty(std::chrono::seconds(0))) return ChangesStopped::Yes;
+        c->mutation_admission_state.fetch_and(~kMutationAdmissionDrainFlag);
     }
 }
 
@@ -22990,15 +19630,14 @@ int RunFsHostShutdownDrain(std::unique_ptr<MountContext>& owner)
         return ResolveFsHostShutdownExitCode(false, STATUS_UNSUCCESSFUL, false);
     }
 
-    if (c->system_data) c->system_data->Cancel();
-    if (c->fusion) c->fusion->Cancel();
     if (c->encrypted) c->encrypted->Cancel();
     WriteShutdownStageFile(*c, "begin-callback-drain");
-    const auto callback_drain_ok = BeginMutationShutdownDrain(c);
+    const auto stopped = StopTakingChanges(c);
+    if (stopped == ChangesStopped::FilesInUse) (void)BeginMutationShutdownDrain(c);
+    const auto callback_drain_ok = stopped == ChangesStopped::Yes;
     WriteShutdownStageFile(*c, callback_drain_ok
         ? "callback-drain-complete"
         : "callback-drain-timeout");
-#ifdef APFSACCESS_HAS_RW_ENGINE
     WriteShutdownStageFile(*c, "begin-deferred-worker-stop");
     const auto deferred_worker_stop_ok = StopDeferredCommitWorker(c);
     if (!deferred_worker_stop_ok)
@@ -23009,12 +19648,11 @@ int RunFsHostShutdownDrain(std::unique_ptr<MountContext>& owner)
         AwaitExternalGuardianTermination();
     }
     WriteShutdownStageFile(*c, "deferred-worker-stop-complete");
-#endif
     NTSTATUS shutdown_commit_status = STATUS_SUCCESS;
     bool journal_finalize_ok = true;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (callback_drain_ok && ShouldRunNativeShutdownFinalDrain(*c))
     {
+        const std::lock_guard<std::mutex> gate(c->mutation_gate->mutex);
         shutdown_commit_status = DrainNativeMutationsByPolicy(c, L"Shutdown");
         if (!NT_SUCCESS(shutdown_commit_status))
         {
@@ -23024,31 +19662,30 @@ int RunFsHostShutdownDrain(std::unique_ptr<MountContext>& owner)
         if (NT_SUCCESS(shutdown_commit_status))
         {
             journal_finalize_ok = FinalizeMutationJournalBestEffort(c, L"Shutdown");
+            if (journal_finalize_ok)
+            {
+                MarkDriveCleanlyEjected(c);
+                if (c->tx_manager) (void)c->tx_manager->RemoveCompactionLeftovers();
+            }
         }
         else
         {
             AbortMutationJournalBestEffort(c, L"Shutdown");
         }
     }
-#endif
     c->mount_ready.store(false, std::memory_order_release);
     const auto terminal_status_ok = WriteTerminalMountNotReadyStatusFile(*c);
     WriteShutdownStageFile(*c, "begin-winfsp-stop");
     TeardownWinFspFileSystemOwned(owner);
-    if (c->system_data) c->system_data->Close();
-    if (c->fusion) c->fusion->Close();
     if (c->encrypted) c->encrypted->Close();
 
     const auto shutdown_exit = ResolveFsHostShutdownExitCode(
         callback_drain_ok,
         shutdown_commit_status,
         journal_finalize_ok);
-    if (c->system_data && c->system_data->failed.load() && shutdown_exit == 0) return 27;
-    if (c->fusion && c->fusion->failed.load() && shutdown_exit == 0) return 26;
     if (c->encrypted && c->encrypted->failed.load() && shutdown_exit == 0) return 24;
     return !terminal_status_ok && shutdown_exit == 0 ? 12 : shutdown_exit;
 }
-#endif
 
 NTSTATUS HandleMutationWriteDisabled(MountContext* c, const wchar_t* operation)
 {
@@ -23072,7 +19709,6 @@ NTSTATUS HandleMutationWriteDisabled(MountContext* c, const wchar_t* operation)
         return STATUS_MEDIA_WRITE_PROTECTED;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto native_backend_selected = c->native_write_enabled && !c->overlay_write_enabled;
     if (native_backend_selected)
     {
@@ -23095,8 +19731,7 @@ NTSTATUS HandleMutationWriteDisabled(MountContext* c, const wchar_t* operation)
             {
                 reason = L"CommitNotReady";
             }
-            else if (RequiresCanonicalMutationGate(c->args) &&
-                     !c->metadata_store->IsCanonicalCommitReady())
+            else if (!c->metadata_store->IsCanonicalCommitReady())
             {
                 reason = L"CommitModelNotCanonical";
             }
@@ -23136,9 +19771,6 @@ NTSTATUS HandleMutationWriteDisabled(MountContext* c, const wchar_t* operation)
         (void)UpdateRecoveryMarkerBestEffort(c, true);
         (void)WriteHostStatusFile(*c);
     }
-#else
-    (void)operation;
-#endif
 
     return STATUS_MEDIA_WRITE_PROTECTED;
 }
@@ -23167,16 +19799,9 @@ bool EnsureParentDirectoryLoadedNormalized(MountContext* c, const std::wstring& 
     return static_cast<bool>(EnsureParentDirectoryLoadedNodeNormalized(c, path));
 }
 
-bool EnsureParentDirectoryLoaded(MountContext* c, const std::wstring& path)
-{
-    return EnsureParentDirectoryLoadedNormalized(c, NormalizePath(path));
-}
-
 bool CanRemoveNodeRecursiveLocked(MountContext* c, const std::shared_ptr<Node>& node, bool allow_open_file_node = false)
 {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_can_remove_node_visit_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_can_remove_node_visit_count_for_test, 1);
     if (!c || !node)
     {
         return false;
@@ -23206,9 +19831,7 @@ bool CollectRemovableNodePostorderLocked(
     std::vector<std::shared_ptr<Node>>& postorder,
     bool allow_open_file_node = false)
 {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    ++g_can_remove_node_visit_count_for_test;
-#endif
+    COUNT_FOR_TEST(g_can_remove_node_visit_count_for_test, 1);
     if (!c || !node)
     {
         return false;
@@ -23219,6 +19842,7 @@ bool CollectRemovableNodePostorderLocked(
     }
     if (node->is_directory)
     {
+        if (HasChildBeingDeletedLocked(c, node)) return false;
         for (const auto& child_name : node->children)
         {
             auto child = TryGetChildNodeLocked(c, node, child_name);
@@ -23283,9 +19907,7 @@ bool RemoveNodeRecursiveValidatedLocked(MountContext* c, const std::shared_ptr<N
     {
         for (const auto& child_name : node->children)
         {
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-            ++g_remove_node_child_lookup_count_for_test;
-#endif
+            COUNT_FOR_TEST(g_remove_node_child_lookup_count_for_test, 1);
             auto child = TryGetChildNodeLocked(c, node, child_name);
             if (child)
             {
@@ -23399,11 +20021,6 @@ std::shared_ptr<Node> FindRemovableDeferredDirectoryDeleteLockedNormalized(Mount
     }
 
     return {};
-}
-
-std::shared_ptr<Node> FindRemovableDeferredDirectoryDeleteLocked(MountContext* c, const std::wstring& child_path)
-{
-    return FindRemovableDeferredDirectoryDeleteLockedNormalized(c, NormalizePath(child_path));
 }
 
 std::shared_ptr<Node> FindRemovableDeferredDirectoryDeletePostorderLocked(
@@ -23606,6 +20223,7 @@ bool ReindexNodePathsLocked(MountContext* c, const std::shared_ptr<Node>& node, 
         {
             c->stale_hydration_keys.erase(stale);
             c->stale_hydration_keys.insert(new_key);
+            if (c->stale_hydration_files.erase(old_key)) c->stale_hydration_files.insert(new_key);
         }
     }
 
@@ -23726,6 +20344,60 @@ NTSTATUS CB_GetVolumeInfo(FSP_FILE_SYSTEM* fs, FSP_FSCTL_VOLUME_INFO* v)
     return STATUS_SUCCESS;
 }
 
+// One change to the volume's own record (name or size limit), on images and drives
+// alike: saves what is pending, then plans, accepts and publishes the change as one
+// checkpoint. The caller holds mutation admission. `error` names a refusal.
+template<class Prepare, class Apply>
+NTSTATUS ChangeVolumeRecord(MountContext* c, Prepare prepare, Apply apply, std::string& error)
+{
+    std::optional<LatencySpan> stage;
+    const auto mark = [&](const char* name) { stage.reset(); stage.emplace(TraceFor(c), name); };
+    if (!IsManifestSession(c) || !IsNativeWriteEnabled(c) || !IsMutationWriteEnabled(c) ||
+        !c->metadata_store || !c->tx_manager || HasBlockedRecoveryEvidence(*c) || c->recovery_active || c->write_degraded)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    mark("rename.prior-drain");
+    const auto drained = DrainNativeMutationsByPolicy(c, L"VolumeRename", false, true);
+    if (!NT_SUCCESS(drained)) return drained;
+    mark("rename.prior-finalize");
+    if (!FinalizeMutationJournalBestEffort(c, L"VolumeRename")) return STATUS_UNSUCCESSFUL;
+    {
+        auto commit = LatencyLock(c, c->commit_mutex, "rename.commit-lock");
+        auto reads = LatencyLock(c, c->committed_read_gate, "rename.read-gate");
+        auto metadata = LatencyLock(c, c->metadata_mutex, "rename.metadata-lock");
+        auto journal = LatencyLock(c, c->tx_mutex, "rename.journal-lock");
+        mark("rename.refresh-session");
+        if (!c->container_coordinator->RefreshSessionForRecovery(c->container_volume_oid, error)) return STATUS_DEVICE_BUSY;
+        mark("rename.prepare");
+        apfsaccess::rw::VolumeRenamePlan plan;
+        if (!prepare(plan, error)) return STATUS_NOT_SUPPORTED;
+        mark("rename.apply");
+        std::pair<LatencyTrace*, std::optional<LatencySpan>*> observation{TraceFor(c), &stage};
+        const apfsaccess::rw::VolumeRenameObserver observer{&observation, [](void* cookie, const char* name) noexcept {
+            auto& current = *static_cast<decltype(observation)*>(cookie);
+            current.second->reset(); current.second->emplace(current.first, name);
+        }};
+        const auto result = apply(plan, observer);
+        mark("rename.refresh-label");
+        if (!result.committed || result.commit_recovery_required ||
+            result.commit_status_code != static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::Committed))
+        {
+            error = result.error;
+            std::wcerr << L"[FsHost] Changing the volume record failed: " << Utf8ToWide(error) << std::endl;
+            if (result.commit_recovery_required) return BlockUntilRecovery(*c, L"VolumeRenameRequiresRecovery");
+            return result.commit_status_code == static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::CapacityBlocked)
+                ? STATUS_DISK_FULL : STATUS_DEVICE_BUSY;
+        }
+        if (!RefreshNativeVolumeLabel(*c)) return BlockUntilRecovery(*c, L"VolumeRenameLabelRefreshFailed");
+    }
+    mark("rename.merge-inodes");
+    if (!MergeCommittedInodeStateIntoNodeIndex(c)) return BlockUntilRecovery(*c, L"VolumeRenameMetadataRefreshFailed");
+    mark("rename.invalidate-payload");
+    InvalidatePayloadIdentityCache(c);
+    mark("rename.marker");
+    if (!UpdateRecoveryMarkerBestEffort(c, false)) return BlockUntilRecovery(*c, L"VolumeRenameMarkerRefreshFailed");
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS CB_SetVolumeLabel(FSP_FILE_SYSTEM* fs, PWSTR requested_label, FSP_FSCTL_VOLUME_INFO* info)
 {
     auto* c = Ctx(fs);
@@ -23736,91 +20408,26 @@ NTSTATUS CB_SetVolumeLabel(FSP_FILE_SYSTEM* fs, PWSTR requested_label, FSP_FSCTL
     ExternalMutationRequestScope admission(c);
     if (!admission.Acquired()) return STATUS_VOLUME_DISMOUNTED;
     MutationCallbackScope mutation(c);
-    std::optional<LatencySpan> stage;
-    const auto mark = [&](const char* name) { stage.reset(); stage.emplace(TraceFor(c), name); };
-    mark("rename.admission");
-#ifdef APFSACCESS_HAS_RW_ENGINE
     try
     {
-        // Physical management stays disabled until its independent acceptance
-        // matrix passes. Image sessions execute the complete durable operation.
-        if (!IsManifestSession(c) || !IsNativeWriteEnabled(c) || !IsMutationWriteEnabled(c) ||
-            !c->metadata_store || !c->tx_manager || !c->metadata_store->Device().IsRegularFile() ||
-            HasBlockedRecoveryEvidence(*c) || c->recovery_active || c->write_degraded)
-            return STATUS_MEDIA_WRITE_PROTECTED;
         const auto length = wcsnlen_s(requested_label, 256);
         if (!length || length == 256) return STATUS_OBJECT_NAME_INVALID;
         const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
             requested_label, static_cast<int>(length), nullptr, 0, nullptr, nullptr);
         if (!bytes || bytes > 255) return STATUS_OBJECT_NAME_INVALID;
-        std::string label(static_cast<std::size_t>(bytes), '\0');
+        std::string label(static_cast<std::size_t>(bytes), '\0'), error;
         if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, requested_label,
             static_cast<int>(length), label.data(), bytes, nullptr, nullptr) ||
             !apfsaccess::rw::ValidNativeVolumeLabel(label)) return STATUS_OBJECT_NAME_INVALID;
-        mark("rename.prior-drain");
-        const auto drained = DrainNativeMutationsByPolicy(c, L"VolumeRename", false, true);
-        if (!NT_SUCCESS(drained)) return drained;
-        mark("rename.prior-finalize");
-        if (!FinalizeMutationJournalBestEffort(c, L"VolumeRename")) return STATUS_UNSUCCESSFUL;
-        apfsaccess::catalog::ContainerCommitResult result;
-        {
-            auto commit = LatencyLock(c, c->commit_mutex, "rename.commit-lock");
-            auto reads = LatencyLock(c, c->committed_read_gate, "rename.read-gate");
-            auto metadata = LatencyLock(c, c->metadata_mutex, "rename.metadata-lock");
-            auto journal = LatencyLock(c, c->tx_mutex, "rename.journal-lock");
-            mark("rename.refresh-session");
-            std::string error;
-            if (!c->container_coordinator->RefreshSessionForRecovery(c->container_volume_oid, error))
-                return STATUS_DEVICE_BUSY;
-            mark("rename.prepare");
-            apfsaccess::rw::VolumeRenamePlan plan;
-            if (!apfsaccess::rw::PrepareVolumeRename(*c->container_coordinator, c->container_volume_oid, label, plan, error))
-                return STATUS_NOT_SUPPORTED;
-            mark("rename.apply");
-            std::pair<LatencyTrace*, std::optional<LatencySpan>*> observation{TraceFor(c), &stage};
-            const apfsaccess::rw::VolumeRenameObserver observer{&observation, [](void* cookie, const char* name) noexcept {
-                auto& current = *static_cast<decltype(observation)*>(cookie);
-                current.second->reset(); current.second->emplace(current.first, name);
-            }};
-            result = apfsaccess::rw::ApplyVolumeRename(*c->container_coordinator, *c->tx_manager, plan, observer);
-            mark("rename.refresh-label");
-            if (result.committed && !result.commit_recovery_required &&
-                result.commit_status_code == static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::Committed))
-            {
-                if (!RefreshNativeVolumeLabel(*c)) return BlockNativeCloneRecovery(*c, L"VolumeRenameLabelRefreshFailed");
-            }
-            else
-            {
-                if (result.commit_recovery_required) return BlockNativeCloneRecovery(*c, L"VolumeRenameRequiresRecovery");
-                if (result.commit_status_code == static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::CapacityBlocked))
-                    return STATUS_DISK_FULL;
-                return STATUS_DEVICE_BUSY;
-            }
-        }
-        mark("rename.merge-inodes");
-        if (!MergeCommittedInodeStateIntoNodeIndex(c)) return BlockNativeCloneRecovery(*c, L"VolumeRenameMetadataRefreshFailed");
-        mark("rename.invalidate-payload");
-        InvalidatePayloadIdentityCache(c);
-        mark("rename.marker");
-        if (!UpdateRecoveryMarkerBestEffort(c, false)) return BlockNativeCloneRecovery(*c, L"VolumeRenameMarkerRefreshFailed");
-        mark("rename.volume-info");
-        return CB_GetVolumeInfo(fs, info);
+        const auto status = ChangeVolumeRecord(c,
+            [&](auto& plan, std::string& why) { return apfsaccess::rw::PrepareVolumeRename(*c->container_coordinator, c->container_volume_oid, label, plan, why); },
+            [&](auto& plan, const auto& observer) { return apfsaccess::rw::ApplyVolumeRename(*c->container_coordinator, *c->tx_manager, plan, observer); }, error);
+        return NT_SUCCESS(status) ? CB_GetVolumeInfo(fs, info) : status;
     }
-    catch (...) { return BlockNativeCloneRecovery(*c, L"VolumeRenameCallbackException"); }
-#else
-    return STATUS_MEDIA_WRITE_PROTECTED;
-#endif
+    catch (...) { return BlockUntilRecovery(*c, L"VolumeRenameCallbackException"); }
 }
 
 #include "NativeCapacityAdmission.h"
-#ifdef APFSACCESS_HAS_RW_ENGINE
-NTSTATUS PreflightDirectCallbackObserved(MountContext* c,
-    std::span<const apfsaccess::rw::MetadataStore::MutationRequest> requests)
-{
-    ScopedPerfTimer perf_scope(c ? &c->perf_preflight_direct : nullptr);
-    return PreflightDirectCallback(c, requests);
-}
-#endif
 #include "NativeXattrStreams.h"
 
 NTSTATUS CB_GetStreamInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buffer, ULONG length, PULONG transferred)
@@ -23847,7 +20454,6 @@ NTSTATUS CB_GetStreamInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buffer, ULONG le
 
     MutationCallbackScope mutation(c);
     std::vector<std::pair<std::wstring, std::uint64_t>> native_streams;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c->metadata_store && o->node->object_id)
     {
         if (NativeXattrVisibilityUnresolved(c)) return STATUS_IO_DEVICE_ERROR;
@@ -23890,7 +20496,6 @@ NTSTATUS CB_GetStreamInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buffer, ULONG le
             native_streams.emplace_back(name, size);
         }
     }
-#endif
     std::lock_guard<std::mutex> stream_lock(c->mutex);
     if (HasUnrestoredHydrationLocked(c, o->node)) return STATUS_IO_DEVICE_ERROR;
 
@@ -24014,49 +20619,36 @@ void ConfigureVolumeParamsForExplorer(MountContext& ctx, const FILETIME& now, FS
     vp.UnicodeOnDisk = 1;
     vp.ReparsePoints = 1;
     vp.PersistentAcls = 0;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     {
         std::lock_guard<std::mutex> lock(ctx.metadata_mutex);
         vp.PersistentAcls = !ctx.overlay_write_enabled && ctx.metadata_store &&
             (ctx.metadata_store->AuthoritativeAppleCheckpointView() != nullptr ||
              ctx.metadata_store->IsImmutableSnapshotView());
     }
-#endif
     vp.NamedStreams = 1;
     vp.SupportsPosixUnlinkRename = 1;
     vp.ReadOnlyVolume = IsMutationWriteEnabled(&ctx) ? 0 : 1;
-    if (ctx.args.system_data.enabled)
-    {
-        vp.ReadOnlyVolume = 1; vp.ReparsePoints = 0; vp.NamedStreams = 0;
-        vp.PersistentAcls = 0; vp.SupportsPosixUnlinkRename = 0;
-        vp.MaxComponentLength = 1024; vp.FileInfoTimeout = 0;
-        vp.DirInfoTimeout = 0; vp.SecurityTimeout = 0;
-    }
-    if (ctx.args.encrypted.enabled || ctx.args.fusion.enabled)
+    if (ctx.args.encrypted.enabled)
     {
         vp.ReadOnlyVolume = ctx.encrypted && ctx.encrypted->writer && ctx.encrypted->Writable() ? 0 : 1;
         vp.ReparsePoints = 0; vp.PersistentAcls = 0;
         vp.SupportsPosixUnlinkRename = 0; vp.MaxComponentLength = 1024;
         vp.FileInfoTimeout = 0; vp.DirInfoTimeout = 0; vp.SecurityTimeout = 0;
     }
+    // Exact-name queries go to CB_GetDirInfoByName (MAX_PATH-sized buffer).
+    vp.PassQueryDirectoryFileName = true && vp.MaxComponentLength <= 255 ? 1 : 0;
     vp.PostCleanupWhenModifiedOnly = 0;
-    if(ctx.fusion) {vp.ReadOnlyVolume=ctx.fusion->Writable()?0:1;vp.VolumeInfoTimeout=0;
-        vp.SupportsPosixUnlinkRename=ctx.fusion->Writable()?1:0;}
-    vp.FlushAndPurgeOnCleanup = 1;
+    // WrittenFiles does this for the files that need it; nothing decrypted stays in memory.
+    vp.FlushAndPurgeOnCleanup = ctx.args.encrypted.enabled ? 1 : 0;
     vp.PostDispositionWhenNecessaryOnly = 0;
     vp.UmFileContextIsUserContext2 = 1;
-#if defined(APFSACCESS_HAS_RW_ENGINE)
-    // WinFsp must route private buffered IOCTLs before CB_Control can admit them.
-    vp.DeviceControl = (IsNativeWriteEnabled(&ctx) && IsMutationWriteEnabled(&ctx)) ||
-        CanExposeNativeAllocatedRangesControl(ctx);
-#endif
     wcscpy_s(vp.FileSystemName, sizeof(vp.FileSystemName) / sizeof(WCHAR), L"APFS");
 }
 
 NTSTATUS PrepareWindowsAttributeUpdate(MountContext* c, const std::shared_ptr<Node>& node,
     UINT32 requested, bool replace, UINT32& value, bool& changed)
 {
-    constexpr UINT32 accepted = kPersistedWindowsAttributeMask | FILE_ATTRIBUTE_NORMAL |
+    constexpr UINT32 accepted = kPersistedWindowsAttributeMask | kForgottenWindowsAttributeMask | FILE_ATTRIBUTE_NORMAL |
         FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
     if ((requested & ~accepted) != 0) return STATUS_NOT_SUPPORTED;
     {
@@ -24066,7 +20658,6 @@ NTSTATUS PrepareWindowsAttributeUpdate(MountContext* c, const std::shared_ptr<No
         if (!replace) value |= current;
         changed = current != value;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (changed && IsNativeWriteEnabled(c) && c->metadata_store && node->object_id != 0)
     {
         std::lock_guard<std::mutex> lock(c->metadata_mutex);
@@ -24074,11 +20665,9 @@ NTSTATUS PrepareWindowsAttributeUpdate(MountContext* c, const std::shared_ptr<No
         if (!ReadWindowsAttributes(c->metadata_store->LookupWorkingExtendedAttribute(
                 node->object_id, kWindowsAttributesName), previous)) return STATUS_NOT_SUPPORTED;
     }
-#endif
     return STATUS_SUCCESS;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 std::array<std::byte, 8> EncodeWindowsAttributes(UINT32 value)
 {
     std::array<std::byte, 8> bytes{std::byte{'D'}, std::byte{'O'}, std::byte{'S'}, std::byte{1}};
@@ -24088,9 +20677,7 @@ std::array<std::byte, 8> EncodeWindowsAttributes(UINT32 value)
 
 std::size_t WindowsAttributeBatchLimit(MountContext* c, std::size_t added)
 {
-    if (IsManifestSession(c)) return ManifestQueuedRequestCount(c) + added;
-    std::lock_guard<std::mutex> lock(c->metadata_mutex);
-    return (c->metadata_store ? c->metadata_store->PendingMutationCount() : 0) + added;
+    return ManifestQueuedRequestCount(c) + added;
 }
 
 bool StageWindowsAttributes(MountContext* c, const std::wstring& path, UINT32 value,
@@ -24111,7 +20698,7 @@ bool JournalWindowsAttributes(MountContext* c, const std::wstring& path, UINT32 
     const auto payload = EncodeWindowsAttributes(value);
     return RecordMutationBestEffort(c,
         apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
-        path, kWindowsAttributesNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload,
+        path, kWindowsAttributesNameWide, 0, payload.size(), false, 0, payload,
         manifest_origin);
 }
 
@@ -24161,19 +20748,7 @@ std::vector<apfsaccess::rw::MetadataStore::MutationRequest> NativeContentCallbac
     return requests;
 }
 
-bool JournalContentTimes(MountContext* c, const std::wstring& path, FILETIME timestamp,
-    const apfsaccess::rw::MetadataStore::PayloadIdentity& identity)
-{
-    const auto payload = EncodeContentTimes(timestamp);
-    return RecordMutationBestEffort(c,
-        apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-        path, L"", 0, payload.size(), false, 0, 0, &identity, nullptr, payload);
-}
-#endif
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
 #include "FreshFileCohortAcceptance.h"
-#endif
 
 bool ValidRequestedInodeTimes(const InodeTimes& times)
 {
@@ -24196,7 +20771,6 @@ NTSTATUS DrainDeferredAccessTimesIfNeeded(
     const Node* target,
     bool force_all)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || c->draining_access_times)
     {
         return STATUS_SUCCESS;
@@ -24234,10 +20808,6 @@ NTSTATUS DrainDeferredAccessTimesIfNeeded(
     {
         return STATUS_SUCCESS;
     }
-#else
-    (void)target;
-    (void)force_all;
-#endif
     return DrainDeferredAccessTimes(c);
 }
 
@@ -24287,7 +20857,6 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
     if (path.empty() && !detached) return STATUS_FILE_DELETED;
     std::uint64_t generation = 0;
     bool deferred_write_timestamps = false;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     using Patch = apfsaccess::rw::InodeMetadataPatch;
     Patch patch;
     patch.create_time_utc = changes.create_time_utc;
@@ -24304,9 +20873,9 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
     apfsaccess::rw::MetadataStore::InodeRecord accepted_time_inode;
     if (!detached && IsNativeWriteEnabled(c))
     {
-        bool legacy_modification_time = false;
-        if (has_times && c->metadata_store && !ShouldCaptureNativeContentTimes(c))
+        if (has_times && c->metadata_store)
         {
+            // Explorer may still show an item that is gone from the drive: nothing to change, no failure.
             bool absent_clean_target = false;
             {
                 std::lock_guard<std::mutex> lock(c->metadata_mutex);
@@ -24321,42 +20890,19 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
                 fill_info();
                 return STATUS_SUCCESS;
             }
-            legacy_modification_time = !attributes_changed && patch.mask == Patch::ModificationTime &&
-                c->metadata_store->IsFixtureCompatibilityPathActive();
-            if (!legacy_modification_time) return STATUS_NOT_SUPPORTED;
+            if (!ShouldCaptureNativeContentTimes(c)) return STATUS_NOT_SUPPORTED;
         }
-        const auto time_length = legacy_modification_time ? 0 : payload.size();
-        const auto scalar_time = legacy_modification_time ? changes.modification_time_utc : 0;
-        if (legacy_modification_time) payload.clear();
-        if (!IsManifestSession(c))
-        {
-            auto requests = NativeContentCallbackRequests(path, attributes_changed, windows_attributes, false, {});
-            if (has_times)
-            {
-                auto request = NativeCallbackRequest(legacy_modification_time ?
-                    apfsaccess::rw::MetadataStore::MutationOperation::SetBasicInfo :
-                    apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata,
-                    path, time_length, 0, L"", payload);
-                request.timestamp_utc = scalar_time;
-                requests.push_back(std::move(request));
-            }
-            const auto status = PreflightDirectCallbackObserved(c, requests);
-            if (!NT_SUCCESS(status)) return status;
-        }
+        const auto time_length = payload.size();
         const auto batch_limit = WindowsAttributeBatchLimit(c, (attributes_changed ? 1 : 0) + (has_times ? 1 : 0));
         bool attribute_staged = false, time_staged = false;
         bool recorded = !attributes_changed || StageWindowsAttributes(c, path, windows_attributes,
             batch_limit, attribute_identity, attribute_staged);
         if (has_times)
             recorded = recorded && RecordNativeMutationBestEffort(c,
-                legacy_modification_time ? apfsaccess::rw::MetadataStore::MutationOperation::SetBasicInfo :
-                    apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata,
-                path, L"", 0, time_length, false, scalar_time, &time_identity, &time_staged,
+                apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata,
+                path, L"", 0, time_length, false, 0, &time_identity, &time_staged,
                 nullptr, batch_limit, payload, !attributes_changed);
-        if (recorded && attributes_changed && (!has_times || !IsManifestSession(c)))
-            recorded = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity,
-                L"ManifestSetBasicInfo");
-        if (recorded && has_times && !attributes_changed && !legacy_modification_time &&
+        if (recorded && has_times && !attributes_changed &&
             allow_write_timestamp_continuation)
         {
             const auto result = AcceptQueuedManifestTimestampWithWalBestEffort(
@@ -24364,27 +20910,49 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
             deferred_write_timestamps = result == ManifestWriteBatchResult::Accepted;
             recorded = result != ManifestWriteBatchResult::Failed;
         }
-        if (recorded && has_times && !deferred_write_timestamps)
+        // 2.0: when this callback's staged requests are the whole queue, WAL-accept
+        // them instead of publishing every pending byte synchronously. Visible state
+        // stays guarded by the staged generations below.
+        bool deferred_basic_info = false;
+        if (recorded && !deferred_write_timestamps)
+        {
+            auto expected = NativeContentCallbackRequests(path, attributes_changed, windows_attributes, false, {});
+            if (has_times)
+                expected.push_back(NativeCallbackRequest(
+                    apfsaccess::rw::MetadataStore::MutationOperation::SetInodeMetadata,
+                    path, time_length, 0, L"", payload));
+            apfsaccess::rw::MetadataStore::PayloadIdentity accepted{};
+            const auto result = AcceptQueuedManifestExactWithWalBestEffort(
+                c, expected, L"ManifestBasicInfoDeferred", &accepted);
+            deferred_basic_info = result == ManifestWriteBatchResult::Accepted;
+            recorded = result != ManifestWriteBatchResult::Failed;
+            // Every request in the batch names this inode; its staged generation
+            // keeps an older committed snapshot from rewinding the visible state.
+            if (deferred_basic_info)
+            {
+                if (attributes_changed) attribute_identity = accepted;
+                if (has_times) time_identity = accepted;
+            }
+        }
+        if (recorded && !deferred_basic_info && attributes_changed && (!has_times))
+            recorded = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity,
+                L"ManifestSetBasicInfo");
+        if (recorded && has_times && !deferred_write_timestamps && !deferred_basic_info)
             recorded = RecordMutationBestEffort(c,
-                legacy_modification_time ? apfsaccess::rw::TransactionManager::MutationKind::SetBasicInfo :
-                    apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-                path, L"", 0, time_length, false, 0, scalar_time, &time_identity, nullptr, payload,
+                apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
+                path, L"", 0, time_length, false, 0, payload,
                 L"ManifestSetBasicInfo");
         if (!recorded && (attribute_staged || time_staged || attributes_changed ||
                 !IsBenignStaleDeletedSetBasicInfoFailure(c, o->node)))
             return BlockNativeMutationAfterStagingFailure(c, L"SetInodeMetadata", attribute_staged || time_staged);
         generation = (std::max)(time_identity.generation, attribute_identity.generation);
     }
-#endif
     {
         std::lock_guard<std::mutex> lock(c->mutex);
-#ifdef APFSACCESS_HAS_RW_ENGINE
         generation = (std::max)(generation, c->namespace_checkpoint_xid);
-#endif
         if (has_times)
         {
             auto times = VisibleInodeTimes(*o->node);
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (deferred_write_timestamps)
             {
                 times = {accepted_time_inode.create_time_utc, accepted_time_inode.modification_time_utc,
@@ -24392,7 +20960,6 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
                 o->node->file_size = accepted_time_inode.logical_size;
                 o->node->allocation_size = accepted_time_inode.allocation_size;
             }
-#endif
             if (changes.create_time_utc) times.create_time_utc = changes.create_time_utc;
             if (changes.modification_time_utc) times.modification_time_utc = changes.modification_time_utc;
             if (changes.change_time_utc) times.change_time_utc = changes.change_time_utc;
@@ -24417,7 +20984,6 @@ NTSTATUS UpdateWindowsBasicMetadata(MountContext* c, OpenContext* o, UINT32 attr
 NTSTATUS UpdateNamedStreamContentTimes(MountContext* c, OpenContext* o, FSP_FSCTL_FILE_INFO* info)
 {
     const auto timestamp = UtcNow();
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (IsNativeWriteEnabled(c) && !ShouldCaptureNativeContentTimes(c))
     {
         std::lock_guard<std::mutex> lock(c->mutex);
@@ -24431,7 +20997,6 @@ NTSTATUS UpdateNamedStreamContentTimes(MountContext* c, OpenContext* o, FSP_FSCT
         MarkOpenContextMutation(o);
         return STATUS_SUCCESS;
     }
-#endif
     const auto now = ToFileTimeValue(timestamp);
     const auto status = UpdateWindowsBasicMetadata(c, o, INVALID_FILE_ATTRIBUTES, false, {0, now, now, 0}, info);
     if (NT_SUCCESS(status)) MarkOpenContextMutation(o);
@@ -24441,14 +21006,12 @@ NTSTATUS UpdateNamedStreamContentTimes(MountContext* c, OpenContext* o, FSP_FSCT
 NTSTATUS NormalizeFileAllocationRequest(MountContext* c, std::uint64_t requested, std::uint64_t& aligned)
 {
     std::uint64_t unit = 4096;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (IsNativeWriteEnabled(c))
     {
         std::lock_guard<std::mutex> lock(c->metadata_mutex);
         if (!c->metadata_store || !c->metadata_store->SupportsFileAllocationSize()) return STATUS_NOT_SUPPORTED;
         unit = c->metadata_store->BlockSizeBytes().value_or(0);
     }
-#endif
     const auto maximum = static_cast<std::uint64_t>(INT64_MAX);
     if (unit == 0 || requested > maximum || requested > maximum - (unit - 1)) return STATUS_INVALID_PARAMETER;
     aligned = ((requested + unit - 1) / unit) * unit;
@@ -24465,7 +21028,7 @@ bool SetCachedAllocationSize(HANDLE file, std::uint64_t size)
 #ifdef APFSACCESS_FSHOST_UNIT_TEST
     if (g_cached_allocation_fail_for_test)
     {
-        ++g_cached_allocation_failure_count_for_test;
+        COUNT_FOR_TEST(g_cached_allocation_failure_count_for_test, 1);
         SetLastError(ERROR_DISK_FULL);
         return false;
     }
@@ -24546,6 +21109,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         }
 
         auto* o = new (std::nothrow) OpenContext();
+        if (o) o->write_through = (create_options & FILE_WRITE_THROUGH) != 0;
         if (!o)
         {
             return STATUS_INSUFFICIENT_RESOURCES;
@@ -24622,16 +21186,6 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         if (!NT_SUCCESS(status)) return status;
     }
 
-    // A new namespace entry has no deferred-create rollback plan. Drain any
-    // queued file-delete evidence before staging it, even when the target is
-    // unrelated to the deleted paths.
-    const auto namespace_delete_status =
-        DrainDeferredDeleteRollbackBeforeNamespaceMutation(c, L"Create");
-    if (!NT_SUCCESS(namespace_delete_status))
-    {
-        return namespace_delete_status;
-    }
-
     const auto path_reuse_status = DrainDeferredDeleteRollbackBeforePathReuse(c, path, L"Create");
     if (!NT_SUCCESS(path_reuse_status))
     {
@@ -24671,15 +21225,12 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         const auto status = NormalizeFileAllocationRequest(c, allocation_size, allocation_size);
         if (!NT_SUCCESS(status)) return status;
     }
-    // CopyFile forwards the source's NTFS compression hint. The new APFS file
-    // stores ordinary bytes; this hint is neither persisted nor advertised.
-    if ((attributes & ~(kPersistedWindowsAttributeMask | FILE_ATTRIBUTE_NORMAL |
-            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_COMPRESSED)) != 0) return STATUS_NOT_SUPPORTED;
+    if ((attributes & ~(kPersistedWindowsAttributeMask | kForgottenWindowsAttributeMask | FILE_ATTRIBUTE_NORMAL |
+            FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) return STATUS_NOT_SUPPORTED;
     const UINT32 windows_attributes = (attributes & kPersistedWindowsAttributeMask) |
         (request_directory ? 0u : FILE_ATTRIBUTE_ARCHIVE);
     const bool attributes_changed = windows_attributes != (request_directory ? 0u : FILE_ATTRIBUTE_ARCHIVE);
     const auto creation_timestamp = UtcNow();
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const bool capture_creation_times = ShouldCaptureNativeContentTimes(c);
     std::vector<std::byte> creation_times_payload;
     if (capture_creation_times)
@@ -24691,7 +21242,6 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             ToFileTimeValue(creation_timestamp);
         if (!apfsaccess::rw::EncodeInodeMetadataPatch(patch, creation_times_payload)) return STATUS_INVALID_PARAMETER;
     }
-#endif
 
     std::shared_ptr<Node> node;
     {
@@ -24705,9 +21255,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             }
             return STATUS_OBJECT_PATH_NOT_FOUND;
         }
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-        ++g_create_parent_reuse_count_for_test;
-#endif
+        COUNT_FOR_TEST(g_create_parent_reuse_count_for_test, 1);
         if (HasDeletePendingAncestorLockedNormalized(c, path))
         {
             return STATUS_DELETE_PENDING;
@@ -24732,29 +21280,6 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         }
 
         lock.unlock();
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        if (IsNativeWriteEnabled(c) && !IsManifestSession(c))
-        {
-            using Op = apfsaccess::rw::MetadataStore::MutationOperation;
-            std::vector<apfsaccess::rw::MetadataStore::MutationRequest> requests{
-                NativeCallbackRequest(request_directory ? Op::CreateDirectory : Op::CreateFile, path)};
-            if (!creation_security.empty())
-                requests.push_back(NativeCallbackRequest(Op::SetExtendedAttribute, path,
-                    creation_security.size(), 0, kWindowsSecurityNameWide, creation_security));
-            if (attributes_changed)
-            {
-                const auto payload = EncodeWindowsAttributes(windows_attributes);
-                requests.push_back(NativeCallbackRequest(Op::SetExtendedAttribute, path,
-                    payload.size(), 0, kWindowsAttributesNameWide, payload));
-            }
-            if (capture_creation_times)
-                requests.push_back(NativeCallbackRequest(Op::SetInodeMetadata, path,
-                    creation_times_payload.size(), 0, L"", creation_times_payload));
-            if (reserve_allocation) requests.push_back(NativeCallbackRequest(Op::SetAllocationSize, path, allocation_size));
-            const auto status = PreflightDirectCallbackObserved(c, requests);
-            if (!NT_SUCCESS(status)) return status;
-        }
-#endif
         lock.lock();
 
         node = std::make_shared<Node>();
@@ -24780,6 +21305,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
     }
 
     auto* o = new (std::nothrow) OpenContext();
+    if (o) o->write_through = (create_options & FILE_WRITE_THROUGH) != 0;
     if (!o)
     {
         std::lock_guard<std::mutex> lock(c->mutex);
@@ -24791,7 +21317,16 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
     o->node = node;
     InitializeOpenAccess(o, granted_access);
     o->write_open = true;
-    if (!node->is_directory)
+    // The journal takes a new file's contents, so it gets a copy on this PC only if it turns out to need one.
+    const bool without_cache_file = !node->is_directory && capture_creation_times && PayloadNeedsNoCacheFile(c, o) &&
+        (DeleteFileW(HydrationPath(c, *node).c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+    if (without_cache_file)
+    {
+        o->metadata_read_fallback = true;
+        std::lock_guard<std::mutex> lock(c->mutex);
+        ClearHydrationStaleLockedNormalized(c, node->path);
+    }
+    else if (!node->is_directory)
     {
         auto hydrated = HydrationPath(c, *node);
         const auto desired_access = ResolveHydrationDesiredAccess(
@@ -24839,11 +21374,11 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
         }
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_create_identity{};
     bool native_create_metadata_staged = false;
     bool native_create_journaled = true;
     bool fresh_create_accepted = false;
+    bool directory_create_accepted = false;
     apfsaccess::rw::MetadataStore::PayloadIdentity attribute_identity{};
     apfsaccess::rw::MetadataStore::PayloadIdentity creation_times_identity{};
     apfsaccess::rw::MetadataStore::PayloadIdentity allocation_identity{};
@@ -24908,6 +21443,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                 std::lock_guard<std::mutex> lock(c->mutex);
                 node->object_id = staged_create_identity.object_id;
             }
+            if (!request_directory && !capture_creation_times) NoteFreshCohort(c, kFcNoCreationTimes);
             if (!request_directory && capture_creation_times)
             {
                 const auto result = AcceptQueuedFreshCreateWithWalBestEffort(c, o, path,
@@ -24925,7 +21461,23 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                     node->fresh_file_zero_base = o->fresh_file_cohort;
                 }
             }
-            if (native_create_journaled && !fresh_create_accepted)
+            if (native_create_journaled && without_cache_file && !fresh_create_accepted)
+                (void)EnsurePayloadHandleReadyForMutation(c, o); // tried again by the first change that needs it
+            if (native_create_journaled && request_directory)
+            {
+                const auto result = AcceptQueuedDirectoryCreateWithWalBestEffort(c, path, staged_create_identity);
+                directory_create_accepted = result == ManifestWriteBatchResult::Accepted;
+                native_create_journaled = result != ManifestWriteBatchResult::Failed;
+                native_create_metadata_staged |= directory_create_accepted;
+                if (directory_create_accepted)
+                {
+                    // Every accepted record names this inode.
+                    security_identity = attribute_identity = creation_times_identity = allocation_identity = staged_create_identity;
+                    std::lock_guard<std::mutex> lock(c->mutex);
+                    node->object_id = staged_create_identity.object_id;
+                }
+            }
+            if (native_create_journaled && !fresh_create_accepted && !directory_create_accepted)
                 native_create_journaled = RecordMutationBestEffort(
                 c,
                 request_directory
@@ -24937,35 +21489,19 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                 0,
                 false,
                 0,
-                0,
-                &staged_create_identity,
-                nullptr,
                 {},
                 creation_security.empty() ? L"ManifestCreate" : L"ManifestCreateSecurity");
-            if (native_create_journaled && attributes_changed && !IsManifestSession(c))
-                native_create_journaled = JournalWindowsAttributes(c, path, windows_attributes, attribute_identity);
-            if (native_create_journaled && capture_creation_times && !IsManifestSession(c))
-                native_create_journaled = RecordMutationBestEffort(c,
-                    apfsaccess::rw::TransactionManager::MutationKind::SetInodeMetadata,
-                    path, L"", 0, creation_times_payload.size(), false, 0, 0,
-                    &creation_times_identity, nullptr, creation_times_payload);
-            if (native_create_journaled && reserve_allocation && !IsManifestSession(c))
-                native_create_journaled = RecordMutationBestEffort(c,
-                    apfsaccess::rw::TransactionManager::MutationKind::SetAllocationSize,
-                    path, L"", 0, allocation_size, false, 0, 0, &allocation_identity);
-            if (native_create_journaled && !creation_security.empty() && !IsManifestSession(c))
-                native_create_journaled = RecordMutationBestEffort(c,
-                    apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
-                    path, kWindowsSecurityNameWide, 0, creation_security.size(), false, 0, 0,
-                    &security_identity, nullptr, creation_security);
-            const bool defer_regular_file_create_security =
-                !request_directory &&
-                !IsManifestSession(c) &&
-                IsDeferCloseCommitsEnabled() &&
-                c->tx_manager != nullptr &&
-                (create_options & FILE_WRITE_THROUGH) == 0;
+            if (native_create_journaled && !fresh_create_accepted && !directory_create_accepted)
+            {
+                // Saved just now, for example under a name another file had until its rename. The next
+                // save asks for this file's contents by number, so the file must know its own.
+                std::lock_guard<std::mutex> metadata(c->metadata_mutex);
+                const auto inode = c->metadata_store->LookupWorkingInodeByPath(path);
+                std::lock_guard<std::mutex> lock(c->mutex);
+                if (inode && node->object_id == 0) node->object_id = inode->object_id;
+            }
             if (native_create_journaled && !creation_security.empty() && !fresh_create_accepted &&
-                !defer_regular_file_create_security)
+                !directory_create_accepted)
                 native_create_journaled = NT_SUCCESS(DrainNativeMutationsByPolicy(c, L"CreateSecurity", false, true)) &&
                     FinalizeMutationJournalBestEffort(c, L"CreateSecurity");
         }
@@ -24988,13 +21524,11 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             L"Create",
             native_create_metadata_staged);
     }
-#endif
 
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         AcquireOpenContextAccountingLocked(c, node, o);
         if (reserve_allocation) SetVisibleAllocationSizeLocked(node, allocation_size);
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!creation_security.empty())
         {
             const auto current = VisibleNativeSecurity(*node);
@@ -25011,41 +21545,64 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
                 creation_times_identity.generation, c->namespace_checkpoint_xid});
             SetVisiblePayloadMetadataLocked(node, node->file_size, InodeTimes{time, time, time, time});
         }
-#endif
         if (attributes_changed)
             SetVisibleWindowsAttributesLocked(node, windows_attributes,
-#ifdef APFSACCESS_HAS_RW_ENGINE
                 (std::max)(attribute_identity.generation, c->namespace_checkpoint_xid));
-#else
-                node->attributes_generation);
-#endif
     }
 
     FillInfo(*node, ReportsReadOnly(c), info);
     *out_ctx = o;
     MarkOpenContextMutation(o);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!IsNativeWriteEnabled(c))
-    {
-        (void)RecordMutationBestEffort(
-            c,
-            request_directory
-                ? apfsaccess::rw::TransactionManager::MutationKind::CreateDirectory
-                : apfsaccess::rw::TransactionManager::MutationKind::CreateFile,
-            path,
-            L"",
-            0,
-            0,
-            false,
-            0,
-            0,
-            &staged_create_identity);
-    }
-#endif
     return STATUS_SUCCESS;
 }
 
 #include "NativeSparseWrite.h"
+#include "SaveAcceptedWork.h"
+
+NTSTATUS SaveResizeBoundary(MountContext* c)
+{
+    const auto status = CommitNativeMutationsOnFlushBestEffort(c);
+    if (!NT_SUCCESS(status)) return status;
+    return FinalizeMutationJournalBestEffort(c, L"SetFileSize") ? STATUS_SUCCESS :
+        c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
+}
+
+// A file can become shorter in the journal alone; programs do this each time they save over a file.
+// Its readers have to know before that: see ReadShortenedFile.
+bool TrimCanWaitForSharedSave(MountContext* c, OpenContext* o, const std::wstring& path)
+{
+    std::uint64_t accepted = 0;
+    if (!ManifestPendingWorkIsWalAccepted(c, accepted)) return false;
+    std::uint64_t object = 0;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (o->node->shared_payload || o->node->namespace_detached) return false;
+        object = o->node->object_id;
+    }
+    {
+        std::lock_guard<std::mutex> metadata(c->metadata_mutex);
+        const auto working = c->metadata_store->LookupWorkingInodeByPath(path);
+        if (object == 0 || !working || working->object_id != object || working->link_count != 1 ||
+            c->metadata_store->HasUnsupportedContentTransform(object)) return false;
+    }
+    std::lock_guard<std::mutex> lock(c->mutex);
+    // A save may still come before this change; which save will bring it is known afterwards.
+    c->shortened_files[object] = UINT64_MAX;
+    c->any_shortened_file.store(true, std::memory_order_release);
+    return true;
+}
+
+void ShortenedFileComesWithNextSave(MountContext* c, const OpenContext* o)
+{
+    std::uint64_t save = 0;
+    {
+        std::lock_guard<std::mutex> metadata(c->metadata_mutex);
+        save = c->metadata_store->CheckpointXid().value_or(0) + 1;
+    }
+    std::lock_guard<std::mutex> lock(c->mutex);
+    std::erase_if(c->shortened_files, [&](const auto& file) { return file.second < save; });
+    c->shortened_files[o->node->object_id] = save;
+}
 
 NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN replace_attributes, UINT64 allocation_size, FSP_FSCTL_FILE_INFO* info)
 {
@@ -25087,15 +21644,13 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
     {
         const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (allocation_size > apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes) return STATUS_NOT_SUPPORTED;
-#endif
         return WriteNativeXattr(c, o, nullptr, 0, 0, FALSE, FALSE, nullptr, info, true);
     }
     UINT32 windows_attributes = 0;
     bool attributes_changed = false;
     const auto attribute_status = PrepareWindowsAttributeUpdate(c, o->node,
-        (attributes & ~FILE_ATTRIBUTE_COMPRESSED) | FILE_ATTRIBUTE_ARCHIVE,
+        attributes | FILE_ATTRIBUTE_ARCHIVE,
         replace_attributes != FALSE, windows_attributes, attributes_changed);
     if (!NT_SUCCESS(attribute_status)) return attribute_status;
     const auto mutation_path = SnapshotMutationPathForNode(c, *o->node);
@@ -25108,24 +21663,32 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
         const auto status = NormalizeFileAllocationRequest(c, allocation_size, allocation_size);
         if (!NT_SUCCESS(status)) return status;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto sparse_status = PreflightNativePayloadMutation(c, o, mutation_path,
         reserve_allocation ? apfsaccess::rw::MetadataStore::MutationOperation::SetAllocationSize :
             apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize, 0, allocation_size);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
-#endif
     const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
+    bool without_cache_file = false;
     if (o->file == INVALID_HANDLE_VALUE)
     {
         if (!o->metadata_read_fallback && !disposition_authorized)
         {
             return STATUS_FILE_IS_A_DIRECTORY;
         }
-        const auto handle_status = EnsurePayloadHandleReadyForMutation(c, o, disposition_authorized);
-        if (!NT_SUCCESS(handle_status))
+        // The old contents go away; there is no point in copying them to this PC first.
+        without_cache_file = PayloadNeedsNoCacheFile(c, o);
+        if (without_cache_file)
         {
-            return handle_status;
+            std::lock_guard<std::mutex> lock(c->mutex);
+            if (HasUnrestoredHydrationLocked(c, o->node)) return STATUS_IO_DEVICE_ERROR;
+            MarkHydrationStaleLocked(c, o->node);
+            o->metadata_read_fallback = true;
+        }
+        else
+        {
+            const auto handle_status = EnsurePayloadHandleReadyForMutation(c, o, disposition_authorized);
+            if (!NT_SUCCESS(handle_status)) return handle_status;
         }
     }
 
@@ -25134,7 +21697,7 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
     ScopeExit close_overwrite_file{[&]() {
         if (writable_overwrite_file != INVALID_HANDLE_VALUE) CloseHandle(writable_overwrite_file);
     }};
-    if (disposition_authorized && !o->allow_set_file_size)
+    if (disposition_authorized && !o->allow_set_file_size && !without_cache_file)
     {
         writable_overwrite_file = ReOpenFile(o->file, GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
@@ -25170,9 +21733,7 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
 
     // Cache-only payloads have no accepted journal to recover a failed compound overwrite.
     bool cache_only = true;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     cache_only = detached_payload || !IsNativeWriteEnabled(c);
-#endif
     SetFileSizeRollbackSnapshot overwrite_snapshot{};
     bool retain_overwrite_snapshot = false;
     ScopeExit discard_overwrite_snapshot{[&]() {
@@ -25192,29 +21753,12 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
     }
 
     const auto content_timestamp = UtcNow();
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!detached_payload && IsNativeWriteEnabled(c) && !IsManifestSession(c))
-    {
-        // Overwrite truncates too: retire the accepted prefix through the same
-        // publication/finalization boundary used by an explicit shrinking EOF.
-        if (o->node->file_size != 0)
-        {
-            const auto drain = CommitNativeMutationsOnFlushBestEffort(c);
-            if (!NT_SUCCESS(drain)) return drain;
-            if (!FinalizeMutationJournalBestEffort(c, L"OverwriteBoundary")) return STATUS_IO_DEVICE_ERROR;
-        }
-        using Op = apfsaccess::rw::MetadataStore::MutationOperation;
-        auto requests = NativeContentCallbackRequests(mutation_path, attributes_changed,
-            windows_attributes, ShouldCaptureNativeContentTimes(c), content_timestamp);
-        requests.push_back(NativeCallbackRequest(Op::SetFileSize, mutation_path, 0));
-        if (reserve_allocation) requests.push_back(NativeCallbackRequest(Op::SetAllocationSize, mutation_path, allocation_size));
-        const auto status = PreflightDirectCallbackObserved(c, requests);
-        if (!NT_SUCCESS(status)) return status;
-    }
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_overwrite_identity{};
     const bool capture_content_times = !detached_payload && ShouldCaptureNativeContentTimes(c);
     bool native_overwrite_metadata_staged = false;
     bool native_overwrite_journaled = true;
+    const bool overwrite_waits = !detached_payload && !reserve_allocation && IsNativeWriteEnabled(c) &&
+        TrimCanWaitForSharedSave(c, o, mutation_path);
     if (!detached_payload && IsNativeWriteEnabled(c))
     {
         const auto batch_limit = attributes_changed || capture_content_times || reserve_allocation
@@ -25257,11 +21801,17 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
                 &allocation_staged, nullptr, batch_limit);
             native_overwrite_metadata_staged = native_overwrite_metadata_staged || allocation_staged;
         }
-        if (native_overwrite_journaled && attributes_changed && !IsManifestSession(c))
-            native_overwrite_journaled = JournalWindowsAttributes(c, mutation_path, windows_attributes, attribute_identity);
-        if (native_overwrite_journaled && capture_content_times && !IsManifestSession(c))
-            native_overwrite_journaled = JournalContentTimes(c, mutation_path, content_timestamp, time_identity);
-        if (native_overwrite_journaled)
+        bool overwrite_accepted = false;
+        if (native_overwrite_journaled && overwrite_waits)
+        {
+            auto expected = NativeContentCallbackRequests(mutation_path, attributes_changed,
+                windows_attributes, capture_content_times, content_timestamp);
+            expected.push_back(NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize, mutation_path, 0));
+            const auto result = AcceptQueuedManifestResizeWithWalBestEffort(c, expected);
+            overwrite_accepted = result == ManifestWriteBatchResult::Accepted;
+            native_overwrite_journaled = result != ManifestWriteBatchResult::Failed;
+        }
+        if (native_overwrite_journaled && !overwrite_accepted)
         {
             native_overwrite_journaled = RecordMutationBestEffort(
                 c,
@@ -25270,15 +21820,9 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
                 L"",
                 0,
                 0,
-                false,
-                0,
-                0,
-                &staged_overwrite_identity);
-            if (native_overwrite_journaled && reserve_allocation && !IsManifestSession(c))
-                native_overwrite_journaled = RecordMutationBestEffort(c,
-                    apfsaccess::rw::TransactionManager::MutationKind::SetAllocationSize,
-                    mutation_path, L"", 0, allocation_size, false, 0, 0, &allocation_identity);
+                false);
         }
+        if (overwrite_waits) ShortenedFileComesWithNextSave(c, o);
     }
     if (!native_overwrite_journaled)
     {
@@ -25287,11 +21831,10 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
             L"Overwrite",
             native_overwrite_metadata_staged);
     }
-#endif
 
     LARGE_INTEGER target{};
-    if (!SetFilePointerEx(overwrite_file, target, nullptr, FILE_BEGIN) || !SetEndOfFile(overwrite_file) ||
-        (reserve_allocation && !SetCachedAllocationSize(overwrite_file, allocation_size)))
+    if (!without_cache_file && (!SetFilePointerEx(overwrite_file, target, nullptr, FILE_BEGIN) || !SetEndOfFile(overwrite_file) ||
+        (reserve_allocation && !SetCachedAllocationSize(overwrite_file, allocation_size))))
     {
         if (cache_only && reserve_allocation && !RestoreSetFileSizeRollbackTail(overwrite_file, overwrite_snapshot))
         {
@@ -25301,7 +21844,6 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
             c->unrestored_hydration_backups[HydrationStateKey(c, *o->node)] = overwrite_snapshot.tail_backup_path;
             return STATUS_IO_DEVICE_ERROR;
         }
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!detached_payload && IsNativeWriteEnabled(c))
         {
             InvalidateHydrationReadHandle(c);
@@ -25314,56 +21856,34 @@ NTSTATUS CB_Overwrite(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, BOOLEAN
                 L"Overwrite",
                 native_overwrite_metadata_staged);
         }
-#endif
         return STATUS_UNSUCCESSFUL;
     }
 
     InvalidateHydrationReadHandle(c);
+    const bool cache_file_gone = without_cache_file && (DeleteFileW(HydrationPath(c, *o->node).c_str()) ||
+        GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
+    (void)SnapshotNativePayloadAllocation(c, o, mutation_path, &staged_overwrite_identity.generation);
 
     {
         std::lock_guard<std::mutex> lock(c->mutex);
+        // Without a copy, and with no other handle that may still hold one, nothing is outdated.
+        if (cache_file_gone && o->node->open_handle_count == 1) ClearHydrationStaleLockedNormalized(c, mutation_path);
         o->node->times_generation = (std::max)(o->node->times_generation,
-#ifdef APFSACCESS_HAS_RW_ENGINE
             (std::max)(staged_overwrite_identity.generation, c->namespace_checkpoint_xid));
-#else
-            std::uint64_t{0});
-#endif
+        o->node->deferred_write_metadata_generation = staged_overwrite_identity.generation;
         SetVisiblePayloadMetadataLocked(o->node, 0, content_timestamp);
         if (o->node->allocation_size || reserve_allocation)
             SetVisibleAllocationSizeLocked(o->node, allocation_size);
         if (attributes_changed)
             SetVisibleWindowsAttributesLocked(o->node, windows_attributes,
-#ifdef APFSACCESS_HAS_RW_ENGINE
                 (std::max)(staged_overwrite_identity.generation, c->namespace_checkpoint_xid));
-#else
-                o->node->attributes_generation);
-#endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!detached_payload && o->node->shared_payload)
         {
-            o->node->shared_payload->materialized_generation = staged_overwrite_identity.generation;
             o->node->shared_payload->visible_generation = (std::max)(
                 o->node->shared_payload->visible_generation.value_or(0), staged_overwrite_identity.generation);
         }
-#endif
         FillInfo(*o->node, ReportsReadOnly(c), info);
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!IsNativeWriteEnabled(c))
-    {
-        (void)RecordMutationBestEffort(
-            c,
-            apfsaccess::rw::TransactionManager::MutationKind::SetFileSize,
-            mutation_path,
-            L"",
-            0,
-            0,
-            false,
-            0,
-            0,
-            &staged_overwrite_identity);
-    }
-#endif
     MarkOpenContextMutation(o);
     return STATUS_SUCCESS;
 }
@@ -25405,11 +21925,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeXattr(c, o, buf, off, len, write_to_end_of_file, constrained_io, done, info);
-    }
-    if (c->args.backup_image.enabled)
-    {
-        const auto at = write_to_end_of_file ? o->node->file_size : off;
-        if (o->named_stream || at > (8ull << 20) || len > (8ull << 20) - at) return STATUS_DISK_FULL;
     }
     const auto mutation_path = SnapshotMutationPathForNode(c, *o->node);
     const bool detached_payload = mutation_path.empty() && IsDetachedPayloadNode(c, *o->node);
@@ -25460,11 +21975,9 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeCompressedContent(c, o, mutation_path, buf, off, write_len, done, info);
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto sparse_status = PreflightNativePayloadMutation(c, o, mutation_path,
         apfsaccess::rw::MetadataStore::MutationOperation::Write, off, write_len);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
-#endif
     const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     if (o->file == INVALID_HANDLE_VALUE)
@@ -25474,10 +21987,10 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         {
             return STATUS_INVALID_PARAMETER;
         }
-        const auto handle_status = EnsurePayloadHandleReadyForMutation(c, o);
-        if (!NT_SUCCESS(handle_status))
+        if (!PayloadNeedsNoCacheFile(c, o))
         {
-            return handle_status;
+            const auto handle_status = EnsurePayloadHandleReadyForMutation(c, o);
+            if (!NT_SUCCESS(handle_status)) return handle_status;
         }
     }
 
@@ -25538,7 +22051,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     }
 
     const auto content_timestamp = UtcNow();
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const bool native_write_active = !detached_payload && IsNativeWriteEnabled(c);
     const bool capture_content_times = native_write_active && ShouldCaptureNativeContentTimes(c);
     auto storage_plan = apfsaccess::rw::WritePipeline::PlanForegroundPayloadStorage({
@@ -25550,7 +22062,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         buf != nullptr,
         o->named_stream,
         write_len,
-        IsExperimentalDualHydrationMirrorEnabled(),
     });
     // Every alias shares this one live content stream. Mirror its ordered
     // mutations without changing the spool-only path for ordinary files.
@@ -25566,16 +22077,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             return STATUS_DISK_FULL;
         }
         return BlockNativeMutationAfterStagingFailure(c, L"WritePayloadSpool");
-    }
-
-    if (native_write_active && !IsManifestSession(c))
-    {
-        auto requests = NativeContentCallbackRequests(mutation_path, archive_changed,
-            archive_attributes, capture_content_times, content_timestamp);
-        requests.push_back(NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::Write,
-            mutation_path, write_len, off));
-        const auto status = PreflightDirectCallbackObserved(c, requests);
-        if (!NT_SUCCESS(status)) { *done = 0; return status; }
     }
 
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_payload_identity{};
@@ -25605,20 +22106,14 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             &staged_payload_identity,
             &write_metadata_staged, nullptr, batch_limit);
         write_metadata_staged = write_metadata_staged || archive_staged || time_staged;
-        if (staged && archive_changed && !IsManifestSession(c))
-            staged = JournalWindowsAttributes(c, mutation_path, archive_attributes, archive_identity);
-        if (staged && capture_content_times && !IsManifestSession(c))
-            staged = JournalContentTimes(c, mutation_path, content_timestamp, time_identity);
         if (!staged)
         {
             *done = 0;
             return BlockNativeMutationAfterStagingFailure(c, L"Write", write_metadata_staged);
         }
     }
-#endif
     DWORD written = write_len;
     bool staged_payload_spool = false;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (storage_plan.should_stage_payload_spool)
     {
         if (!RecordPayloadWriteMutationBestEffort(
@@ -25635,9 +22130,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         staged_payload_spool = true;
     }
     if (storage_plan.should_write_hydration_file)
-#else
-    if (true)
-#endif
     {
         OVERLAPPED ov{};
         ov.Offset = (DWORD)(off & 0xffffffffull);
@@ -25645,55 +22137,34 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         if (!WriteFile(o->file, buf, write_len, &written, &ov))
         {
             *done = 0;
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (!detached_payload && IsNativeWriteEnabled(c))
             {
                 (void)BlockNativeMutationAfterStagingFailure(c, L"Write", write_metadata_staged);
             }
-#endif
             return STATUS_UNSUCCESSFUL;
         }
     }
 
     {
         const auto write_end = off + static_cast<std::uint64_t>(written);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        const auto native_allocation = SnapshotNativePayloadAllocation(c, o, mutation_path);
-#endif
+        const auto native_allocation = SnapshotNativePayloadAllocation(c, o, mutation_path, &staged_payload_identity.generation);
         std::lock_guard<std::mutex> lock(c->mutex);
+        o->node->deferred_write_metadata_generation = staged_payload_identity.generation;
         o->node->times_generation = (std::max)(o->node->times_generation,
-#ifdef APFSACCESS_HAS_RW_ENGINE
             (std::max)(staged_payload_identity.generation, c->namespace_checkpoint_xid));
-#else
-            std::uint64_t{0});
-#endif
         SetVisiblePayloadMetadataLocked(o->node, std::max<std::uint64_t>(o->node->file_size, write_end), content_timestamp);
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (native_allocation) SetVisibleAllocationSizeLocked(o->node, *native_allocation);
-#endif
         if (archive_changed && written != 0)
             SetVisibleWindowsAttributesLocked(o->node, archive_attributes,
-#ifdef APFSACCESS_HAS_RW_ENGINE
                 (std::max)({staged_payload_identity.generation, c->namespace_checkpoint_xid, o->node->attributes_generation}));
-#else
-                o->node->attributes_generation);
-#endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!detached_payload && o->node->shared_payload)
         {
-            // A partial mirror write cannot refresh bytes invalidated by an
-            // earlier native publication (for example, a sparse hole punch).
-            if (!IsHydrationStaleLocked(c, o->node))
-                o->node->shared_payload->materialized_generation = staged_payload_identity.generation;
             o->node->shared_payload->visible_generation = (std::max)(
                 o->node->shared_payload->visible_generation.value_or(0), staged_payload_identity.generation);
         }
-#endif
         if (IsHydrationStaleLocked(c, o->node) ||
             (staged_payload_spool && !storage_plan.should_write_hydration_file)
-#ifdef APFSACCESS_HAS_RW_ENGINE
             || (native_write_active && o->cleanup_seen && !o->node->shared_payload)
-#endif
             )
         {
             MarkHydrationStaleLocked(c, o->node);
@@ -25708,7 +22179,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         }
     }
     *done = written;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (native_write_active && !staged_payload_spool)
     {
         if (!RecordPayloadWriteMutationBestEffort(
@@ -25723,17 +22193,6 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             return BlockNativeMutationAfterStagingFailure(c, L"Write", write_metadata_staged);
         }
     }
-    else if (!IsNativeWriteEnabled(c))
-    {
-        RecordMutationBestEffort(
-            c,
-            apfsaccess::rw::TransactionManager::MutationKind::Write,
-            mutation_path,
-            L"",
-            off,
-            written);
-    }
-#endif
     if (written != 0)
     {
         MarkOpenContextMutation(o);
@@ -25801,7 +22260,6 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
         if (!NT_SUCCESS(atime_status)) return atime_status;
         return WriteNativeXattr(c, o, nullptr, size, 0, FALSE, FALSE, nullptr, info, true, set_allocation_size != FALSE);
     }
-    if (c->args.backup_image.enabled && size > (8ull << 20)) return STATUS_NOT_SUPPORTED;
     if (HasUnsupportedDefaultContentTransform(c, o->node, o->named_stream)) return STATUS_NOT_SUPPORTED;
     const auto mutation_path = SnapshotMutationPathForNode(c, *o->node);
     const bool detached_payload = mutation_path.empty() && IsDetachedPayloadNode(c, *o->node);
@@ -25813,27 +22271,25 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
         const auto status = NormalizeFileAllocationRequest(c, size, size);
         if (!NT_SUCCESS(status)) return status;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto sparse_status = PreflightNativePayloadMutation(c, o, mutation_path,
         allocation_request ? apfsaccess::rw::MetadataStore::MutationOperation::SetAllocationSize :
             apfsaccess::rw::MetadataStore::MutationOperation::SetFileSize, 0, size);
     if (!NT_SUCCESS(sparse_status)) return sparse_status;
-#endif
     const auto atime_status = DrainDeferredAccessTimesIfNeeded(c, o->node.get(), false);
     if (!NT_SUCCESS(atime_status)) return atime_status;
     bool same_file_eof = false;
     bool shrinking_native_payload = false;
+    bool only_longer = false;
     std::uint64_t target_size = size;
     std::uint64_t target_allocation = 0;
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         const auto current_size = o->named_stream ? o->stream_size : o->node->file_size;
         if (allocation_request) target_size = (std::min)(size, current_size);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        shrinking_native_payload = !o->named_stream && !detached_payload && !o->node->shared_payload &&
+        only_longer = !allocation_request && size > current_size; // takes nothing away, so it can wait for the next save
+        shrinking_native_payload = !o->named_stream && !detached_payload &&
             IsNativeWriteEnabled(c) && c->metadata_store &&
             c->metadata_store->AuthoritativeAppleCheckpointView() && target_size < current_size;
-#endif
         const auto unit = o->node->allocation_unit_bytes;
         target_allocation = allocation_request ? size : size < current_size
             ? ((size + unit - 1) / unit) * unit
@@ -25852,28 +22308,21 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
     }
     if (same_file_eof)
         return UpdateWindowsBasicMetadata(c, o, FILE_ATTRIBUTE_ARCHIVE, false, {}, info);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    const auto commit_resize_boundary = [&]() -> NTSTATUS
-    {
-        const auto status = CommitNativeMutationsOnFlushBestEffort(c);
-        if (!NT_SUCCESS(status)) return status;
-        return FinalizeMutationJournalBestEffort(c, L"SetFileSize") ? STATUS_SUCCESS :
-            c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
-    };
+    const bool trim_waits = shrinking_native_payload && !allocation_request && !cleanup_allocation &&
+        TrimCanWaitForSharedSave(c, o, mutation_path);
+    if (trim_waits) shrinking_native_payload = false;
     if (shrinking_native_payload)
     {
         {
             std::lock_guard<std::mutex> lock(c->mutex);
             if (HasUnrestoredHydrationLocked(c, o->node)) return STATUS_IO_DEVICE_ERROR;
         }
-        // Spool records describe writes, not truncations. Drain the old prefix
-        // before shrinking, and publish the shorter EOF before a later write or
+        // Drain the old prefix before shrinking, and publish the shorter EOF before a later write or
         // growth can overlay records or committed bytes from the discarded tail.
-        const auto status = commit_resize_boundary();
+        const auto status = SaveResizeBoundary(c);
         if (!NT_SUCCESS(status)) return status;
     }
-#endif
-    if (o->file == INVALID_HANDLE_VALUE && !cleanup_allocation)
+    if (o->file == INVALID_HANDLE_VALUE && !cleanup_allocation && !WorksWithoutCacheFile(c, o))
     {
         if (!o->metadata_read_fallback)
         {
@@ -25923,14 +22372,12 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
         std::lock_guard<std::mutex> lock(c->mutex);
         rollback_snapshot.previous_size = o->node->file_size;
         rollback_snapshot.previous_timestamp = o->node->timestamp;
-#ifdef APFSACCESS_HAS_RW_ENGINE
         retained_native_payload = !detached_payload && IsNativeWriteEnabled(c) &&
             !o->node->shared_payload && (o->cleanup_seen ||
                 (c->metadata_store && c->metadata_store->AuthoritativeAppleCheckpointView() &&
                     IsHydrationStaleLocked(c, o->node)));
         stale_allocation_cache = allocation_request && !detached_payload && IsNativeWriteEnabled(c) &&
             (retained_native_payload || IsHydrationStaleLocked(c, o->node));
-#endif
     }
     const auto hydration_path = HydrationPath(c, *o->node);
     HANDLE cleanup_file = INVALID_HANDLE_VALUE;
@@ -25956,20 +22403,9 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
     }
 
     const auto content_timestamp = UtcNow();
-#ifdef APFSACCESS_HAS_RW_ENGINE
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_file_size_identity{};
     bool fresh_resize_accepted = false;
     const bool capture_content_times = !cleanup_allocation && !detached_payload && ShouldCaptureNativeContentTimes(c);
-    if (!detached_payload && IsNativeWriteEnabled(c) && !IsManifestSession(c))
-    {
-        using Op = apfsaccess::rw::MetadataStore::MutationOperation;
-        auto requests = NativeContentCallbackRequests(mutation_path, archive_changed,
-            archive_attributes, capture_content_times, content_timestamp);
-        requests.push_back(NativeCallbackRequest(allocation_request ? Op::SetAllocationSize : Op::SetFileSize,
-            mutation_path, size));
-        const auto status = PreflightDirectCallbackObserved(c, requests);
-        if (!NT_SUCCESS(status)) return status;
-    }
     bool native_file_size_metadata_staged = false;
     bool native_file_size_journaled = true;
     if (!detached_payload && IsNativeWriteEnabled(c))
@@ -25998,10 +22434,6 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
             &staged_file_size_identity,
             &native_file_size_metadata_staged, nullptr, batch_limit);
         native_file_size_metadata_staged = native_file_size_metadata_staged || archive_staged || time_staged;
-        if (native_file_size_journaled && archive_changed && !IsManifestSession(c))
-            native_file_size_journaled = JournalWindowsAttributes(c, mutation_path, archive_attributes, archive_identity);
-        if (native_file_size_journaled && capture_content_times && !IsManifestSession(c))
-            native_file_size_journaled = JournalContentTimes(c, mutation_path, content_timestamp, time_identity);
         if (native_file_size_journaled)
         {
             if (!cleanup_allocation && !detached_payload && !archive_changed && !shrinking_native_payload &&
@@ -26014,6 +22446,18 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
                 native_file_size_journaled = result != ManifestWriteBatchResult::Failed;
                 native_file_size_metadata_staged |= fresh_resize_accepted;
             }
+            if (native_file_size_journaled && !fresh_resize_accepted && !cleanup_allocation && !detached_payload && !shrinking_native_payload &&
+                (!retained_native_payload || trim_waits || only_longer) && !stale_allocation_cache)
+            {
+                using Op = apfsaccess::rw::MetadataStore::MutationOperation;
+                auto expected = NativeContentCallbackRequests(mutation_path, archive_changed,
+                    archive_attributes, capture_content_times, content_timestamp);
+                expected.push_back(NativeCallbackRequest(allocation_request ? Op::SetAllocationSize : Op::SetFileSize,
+                    mutation_path, size));
+                const auto result = AcceptQueuedManifestResizeWithWalBestEffort(c, expected);
+                fresh_resize_accepted = result == ManifestWriteBatchResult::Accepted;
+                native_file_size_journaled = result != ManifestWriteBatchResult::Failed;
+            }
             if (native_file_size_journaled && !fresh_resize_accepted)
                 native_file_size_journaled = RecordMutationBestEffort(
                 c,
@@ -26025,13 +22469,11 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
                 size,
                 false,
                 0,
-                0,
-                &staged_file_size_identity,
-                nullptr,
                 {},
                 L"ManifestSetFileSize");
         }
     }
+    if (trim_waits) ShortenedFileComesWithNextSave(c, o);
     if (!native_file_size_journaled)
     {
         DiscardSetFileSizeRollbackTail(rollback_snapshot);
@@ -26040,7 +22482,6 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
             L"SetFileSize",
             native_file_size_metadata_staged);
     }
-#endif
 
     LARGE_INTEGER target{};
     target.QuadPart = target_size;
@@ -26050,7 +22491,6 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
         (allocation_request ? !SetCachedAllocationSize(resize_file, size) :
             !SetFilePointerEx(resize_file, target, nullptr, FILE_BEGIN) || !SetEndOfFile(resize_file)))
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!detached_payload && IsNativeWriteEnabled(c))
         {
             InvalidateHydrationReadHandle(c);
@@ -26063,71 +22503,37 @@ NTSTATUS SetFileSizeUnderMutationLock(MountContext* c, OpenContext* o, UINT64 si
                 L"SetFileSize",
                 native_file_size_metadata_staged);
         }
-#endif
         DiscardSetFileSizeRollbackTail(rollback_snapshot);
         return STATUS_UNSUCCESSFUL;
     }
 
     InvalidateHydrationReadHandle(c);
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (const auto native_allocation = SnapshotNativePayloadAllocation(c, o, mutation_path))
+    if (const auto native_allocation = SnapshotNativePayloadAllocation(c, o, mutation_path, &staged_file_size_identity.generation))
         target_allocation = *native_allocation;
-#endif
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         o->node->times_generation = (std::max)(o->node->times_generation,
-#ifdef APFSACCESS_HAS_RW_ENGINE
             (std::max)(staged_file_size_identity.generation, c->namespace_checkpoint_xid));
-        if (fresh_resize_accepted)
+        if (staged_file_size_identity.generation != 0)
             o->node->deferred_write_metadata_generation = staged_file_size_identity.generation;
-#else
-            std::uint64_t{0});
-#endif
         if (!cleanup_allocation) SetVisiblePayloadMetadataLocked(o->node, target_size, content_timestamp);
         if (o->node->allocation_size || allocation_request)
             SetVisibleAllocationSizeLocked(o->node, target_allocation);
         if (retained_native_payload || stale_allocation_cache) MarkHydrationStaleLocked(c, o->node);
         if (archive_changed)
             SetVisibleWindowsAttributesLocked(o->node, archive_attributes,
-#ifdef APFSACCESS_HAS_RW_ENGINE
                 (std::max)({staged_file_size_identity.generation, c->namespace_checkpoint_xid, o->node->attributes_generation}));
-#else
-                o->node->attributes_generation);
-#endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!detached_payload && o->node->shared_payload)
         {
-            if (!stale_allocation_cache && !IsHydrationStaleLocked(c, o->node))
-                o->node->shared_payload->materialized_generation = staged_file_size_identity.generation;
             o->node->shared_payload->visible_generation = (std::max)(
                 o->node->shared_payload->visible_generation.value_or(0), staged_file_size_identity.generation);
         }
-#endif
         FillInfo(*o->node, ReportsReadOnly(c), info);
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (!IsNativeWriteEnabled(c))
-    {
-        (void)RecordMutationBestEffort(
-            c,
-            allocation_request ? apfsaccess::rw::TransactionManager::MutationKind::SetAllocationSize :
-                apfsaccess::rw::TransactionManager::MutationKind::SetFileSize,
-            mutation_path,
-            L"",
-            0,
-            size,
-            false,
-            0,
-            0,
-            &staged_file_size_identity);
-    }
-#endif
     DiscardSetFileSizeRollbackTail(rollback_snapshot);
     MarkOpenContextMutation(o);
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (shrinking_native_payload) return commit_resize_boundary();
-#endif
+    if (shrinking_native_payload || (trim_waits && !fresh_resize_accepted)) return SaveResizeBoundary(c);
     return STATUS_SUCCESS;
 }
 
@@ -26161,7 +22567,6 @@ NTSTATUS CB_CanDelete(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name)
             if (!stream->allow_delete) return STATUS_ACCESS_DENIED;
             std::wstring path;
             auto status = ValidateNativeXattrEdit(c, stream, path);
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (NT_SUCCESS(status))
             {
                 constexpr auto limit = apfsaccess::rw::WriteAheadLog::MaxExtendedAttributePayloadBytes;
@@ -26169,7 +22574,6 @@ NTSTATUS CB_CanDelete(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name)
                 status = NativeXattrValue(c, stream, 0, limit + 1, bytes, size);
                 if (NT_SUCCESS(status) && size > limit) return STATUS_NOT_SUPPORTED;
             }
-#endif
             return status;
         }
         std::lock_guard<std::mutex> lock(c->mutex);
@@ -26501,11 +22905,8 @@ bool RetainOpenReplacementPayload(MountContext* c, const std::shared_ptr<Node>& 
     return true;
 }
 
-#include "NativeHardLinkCache.h"
-
 bool RetireUnlinkedPayloadBestEffort(MountContext* c, const std::shared_ptr<SharedInodePayload>& owner)
 {
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c || !owner || !c->metadata_store) return false;
     if (!IsNativeWriteEnabled(c) || c->write_degraded || c->recovery_active || HasPendingNativeMutations(c)) return false;
     {
@@ -26532,10 +22933,6 @@ bool RetireUnlinkedPayloadBestEffort(MountContext* c, const std::shared_ptr<Shar
     c->shared_payload_owners.erase(found);
     c->unlinked_payload_candidates.erase(owner->key);
     return true;
-#else
-    (void)c; (void)owner;
-    return false;
-#endif
 }
 
 void RetireUnlinkedPayloadCandidatesBestEffort(MountContext* c)
@@ -26718,78 +23115,46 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         return trace_return(STATUS_OBJECT_PATH_NOT_FOUND, L"parent-load");
     }
 
-    const bool experimental_namespace_writeback =
-        IsExperimentalNamespaceWriteBackEnabled() &&
-        IsDeferCloseCommitsEnabled();
     auto source_before_lock = FindNodeNormalized(c, old_path);
     auto existing_before_lock = FindNodeNormalized(c, new_path);
-    const bool simple_file_rename_can_join_existing_deferred_batch =
-        experimental_namespace_writeback &&
-        source_before_lock &&
-        !source_before_lock->is_directory &&
-        !source_before_lock->windows_directory_symlink &&
-        replace_if_exists == FALSE &&
-        !existing_before_lock;
-    const bool simple_directory_rename_can_start_deferred_batch =
-        experimental_namespace_writeback &&
-        source_before_lock &&
-        source_before_lock->is_directory &&
-        source_before_lock->loaded &&
-        replace_if_exists == FALSE &&
-        !existing_before_lock;
-    bool can_continue_existing_deferred_namespace_batch = false;
-#ifdef APFSACCESS_HAS_RW_ENGINE
+    // 2.0: manifest sessions WAL-accept a plain committed-file rename and
+    // leave earlier accepted work pending instead of publishing it first.
+    const auto note_rename = [c](std::size_t reason)
+    { c->rename_deferral_reasons[reason].fetch_add(1, std::memory_order_relaxed); };
+    const std::size_t manifest_rename_eligibility = [&]() -> std::size_t
+    {
+        if (!IsNativeWriteEnabled(c)) return kRnDisabled;
+        if (!source_before_lock || source_before_lock->is_directory || source_before_lock->windows_directory_symlink)
+            return kRnSourceKind;
+        if (!source_before_lock->committed_read_path.empty()) return kRnChained;
+        // The shell sends ReplaceIfExists even when the target is absent; only
+        // an actual replacement keeps the synchronous path.
+        if (existing_before_lock && !(replace_if_exists && ManifestRenameTargetCanGiveWay(c, existing_before_lock, new_path)))
+            return kRnReplace;
+        if (ManifestRenameSourceIsFullyJournaled(c, source_before_lock, old_path, current_open)) return kRnAccepted;
+        return ManifestRenameSourceUnchanged(c, old_path);
+    }();
+    const bool manifest_rename_deferral_candidate = manifest_rename_eligibility == kRnAccepted;
+    if (!manifest_rename_deferral_candidate) note_rename(manifest_rename_eligibility);
     const bool has_pending_native_mutations_before_rename =
         IsNativeWriteEnabled(c) && HasPendingNativeMutations(c);
-    if (has_pending_native_mutations_before_rename &&
-        simple_file_rename_can_join_existing_deferred_batch &&
-        c->close_commit_deferred.load(std::memory_order_acquire) &&
-        PendingNativeMutationsCanContinueDeferredClose(c))
+    if (has_pending_native_mutations_before_rename && !manifest_rename_deferral_candidate)
     {
-        can_continue_existing_deferred_namespace_batch = true;
-    }
-#else
-    const bool has_pending_native_mutations_before_rename = false;
-#endif
-    const bool should_probe_committed_source_for_experimental_rename =
-        simple_file_rename_can_join_existing_deferred_batch &&
-        !can_continue_existing_deferred_namespace_batch;
-    const bool source_committed_for_experimental_rename =
-        should_probe_committed_source_for_experimental_rename &&
-        SourcePathCommittedForExperimentalRename(c, old_path);
-    const bool source_chained_from_deferred_rename =
-        should_probe_committed_source_for_experimental_rename &&
-        SourceNodeCarriesCommittedReadPathForExperimentalRename(c, source_before_lock, old_path);
-    const bool current_rename_can_use_experimental_namespace_batch =
-        simple_file_rename_can_join_existing_deferred_batch &&
-        (source_committed_for_experimental_rename || source_chained_from_deferred_rename);
-    const bool committed_directory_source_for_experimental_rename =
-        simple_directory_rename_can_start_deferred_batch &&
-        !has_pending_native_mutations_before_rename &&
-        NodePathCommittedForExperimentalRename(c, old_path, true);
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (has_pending_native_mutations_before_rename)
-    {
-        if (!can_continue_existing_deferred_namespace_batch)
+        const auto pending_commit_status = DrainNativeMutationsByPolicy(c, L"Rename", false, true);
+        if (!NT_SUCCESS(pending_commit_status))
         {
-            const auto pending_commit_status = DrainNativeMutationsByPolicy(c, L"Rename", false, true);
-            if (!NT_SUCCESS(pending_commit_status))
-            {
-                RestoreDeferredDeleteRollbackPlans(c);
-                RestoreDeferredRenameRollbackPlans(c);
-                AbortMutationJournalBestEffort(c, L"Rename");
-                return trace_return(pending_commit_status, L"pre-drain");
-            }
-            if (!FinalizeMutationJournalBestEffort(c, L"Rename"))
-            {
-                return trace_return(
-                    c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL,
-                    L"pre-finalize");
-            }
+            RestoreDeferredDeleteRollbackPlans(c);
+            RestoreDeferredRenameRollbackPlans(c);
+            AbortMutationJournalBestEffort(c, L"Rename");
+            return trace_return(pending_commit_status, L"pre-drain");
+        }
+        if (!FinalizeMutationJournalBestEffort(c, L"Rename"))
+        {
+            return trace_return(
+                c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL,
+                L"pre-finalize");
         }
     }
-#endif
 
     if (existing_before_lock && existing_before_lock->is_directory && !EnsureDirectoryLoaded(c, existing_before_lock))
     {
@@ -26801,32 +23166,8 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
     auto old_leaf = old_path.substr(old_path.find_last_of(L'\\') + 1);
     auto new_leaf = new_path.substr(new_path.find_last_of(L'\\') + 1);
     RenameLocalSnapshot rename_snapshot{};
-    std::shared_ptr<Node> deferred_directory_candidate;
-    std::vector<RenameDescendantReadPathSnapshot> deferred_directory_read_paths;
-    bool defer_native_rename_commit = false;
-    bool directory_rename_committed_descendants = false;
-    bool directory_rename_can_defer = false;
     apfsaccess::rw::MetadataStore::PayloadIdentity staged_rename_identity{};
     bool rename_metadata_staged = false;
-
-    if (committed_directory_source_for_experimental_rename)
-    {
-        {
-            std::lock_guard<std::mutex> lock(c->mutex);
-            deferred_directory_candidate = TryGetNodeLockedNormalized(c, old_path);
-            if (deferred_directory_candidate)
-            {
-                (void)CollectDeferredDirectoryRenameReadPathsLocked(
-                    c,
-                    deferred_directory_candidate,
-                    current_open,
-                    deferred_directory_read_paths);
-            }
-        }
-
-        directory_rename_committed_descendants =
-            DeferredDirectoryRenameDescendantsCommitted(c, deferred_directory_read_paths);
-    }
 
     {
         std::unique_lock<std::mutex> lock(c->mutex);
@@ -26964,7 +23305,7 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
             {
                 return trace_return(STATUS_UNSUCCESSFUL, L"replace-dir-not-loaded");
             }
-            if (existing->is_directory && !existing->children.empty())
+            if (existing->is_directory && (!existing->children.empty() || HasChildBeingDeletedLocked(c, existing)))
             {
                 return trace_return(STATUS_DIRECTORY_NOT_EMPTY, L"replace-dir-not-empty");
             }
@@ -26987,25 +23328,6 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         rename_snapshot.new_parent = new_parent;
         rename_snapshot.old_leaf = old_leaf;
         rename_snapshot.new_leaf = new_leaf;
-        if (directory_rename_committed_descendants &&
-            deferred_directory_candidate == node &&
-            !existing)
-        {
-            std::vector<RenameDescendantReadPathSnapshot> current_directory_read_paths;
-            if (CollectDeferredDirectoryRenameReadPathsLocked(
-                    c,
-                    node,
-                    current_open,
-                    current_directory_read_paths) &&
-                RenameDescendantReadPathSnapshotsEqual(
-                    c,
-                    current_directory_read_paths,
-                    deferred_directory_read_paths))
-            {
-                rename_snapshot.descendant_committed_read_paths = std::move(current_directory_read_paths);
-                directory_rename_can_defer = true;
-            }
-        }
         if (existing && existing != node)
         {
             rename_snapshot.replaced_node = existing;
@@ -27021,15 +23343,6 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
                 return trace_return(STATUS_UNSUCCESSFUL, L"rollback-snapshot");
             }
         }
-        defer_native_rename_commit =
-            (current_rename_can_use_experimental_namespace_batch ||
-                can_continue_existing_deferred_namespace_batch ||
-                directory_rename_can_defer) &&
-            IsNativeWriteEnabled(c) &&
-            replace_if_exists == FALSE &&
-            (!existing || existing == node);
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (IsNativeWriteEnabled(c) &&
             !RecordNativeMutationBestEffort(
                 c,
@@ -27049,7 +23362,6 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
                 BlockNativeMutationAfterStagingFailure(c, L"Rename", rename_metadata_staged),
                 L"stage-native");
         }
-#endif
 
         if (existing && existing != node)
         {
@@ -27080,9 +23392,24 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         node->timestamp = UtcNow();
         rename_snapshot.node_reindexed = true;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    const bool manifest_rename_requested = IsManifestSession(c) && IsNativeWriteEnabled(c);
-    const bool rename_journal_recorded = RecordMutationBestEffort(
+    const bool manifest_rename_requested = IsNativeWriteEnabled(c);
+    bool manifest_rename_deferred = false, manifest_rename_refused = false;
+    // Manifest staging only queues the request; the store stages it on acceptance.
+    // A target that appeared after the unlocked check was replaced: keep that synchronous.
+    if (manifest_rename_deferral_candidate && rename_snapshot.replaced_node != existing_before_lock)
+        note_rename(kRnReplace);
+    else if (manifest_rename_deferral_candidate)
+    {
+        std::vector<apfsaccess::rw::MetadataStore::MutationRequest> expected{NativeCallbackRequest(
+            apfsaccess::rw::MetadataStore::MutationOperation::Rename, old_path, 0, 0, new_path)};
+        expected.front().replace_if_exists = replace_if_exists != FALSE;
+        const auto result = AcceptQueuedManifestExactWithWalBestEffort(
+            c, expected, L"ManifestRenameDeferred", &staged_rename_identity);
+        manifest_rename_deferred = result == ManifestWriteBatchResult::Accepted;
+        manifest_rename_refused = result == ManifestWriteBatchResult::Failed;
+        note_rename(manifest_rename_deferred ? kRnAccepted : manifest_rename_refused ? kRnAcceptFailed : kRnQueueMismatch);
+    }
+    const bool rename_journal_recorded = manifest_rename_deferred || (!manifest_rename_refused && RecordMutationBestEffort(
         c,
         apfsaccess::rw::TransactionManager::MutationKind::Rename,
         old_path,
@@ -27091,11 +23418,8 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         0,
         replace_if_exists != FALSE,
         0,
-        0,
-        &staged_rename_identity,
-        nullptr,
         {},
-        L"ManifestRename");
+        L"ManifestRename"));
     const bool rename_identity_recorded =
         staged_rename_identity.object_id != 0 &&
         staged_rename_identity.generation != 0;
@@ -27115,41 +23439,23 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
             BlockNativeMutationAfterStagingFailure(c, L"Rename", true),
             L"journal-native");
     }
-    std::uint64_t deferred_rename_target = 0;
-    if (defer_native_rename_commit &&
-        AcceptMutationJournalForDeferredCommitBestEffort(c, L"RenameDeferredAccept", &deferred_rename_target))
+    if (manifest_rename_deferred)
     {
+        // Committed reads keep using the old name until the grouped checkpoint
+        // publishes the rename; finalization clears it, a failed publication
+        // rolls the local rename back.
         {
             std::lock_guard<std::mutex> lock(c->mutex);
-            if (rename_snapshot.node &&
-                !rename_snapshot.node->is_directory &&
+            if (rename_snapshot.node && !rename_snapshot.node->is_directory &&
                 rename_snapshot.node->committed_read_path.empty())
-            {
-                rename_snapshot.node->committed_read_path =
-                    rename_snapshot.old_committed_read_path.empty()
-                        ? rename_snapshot.old_path
-                        : rename_snapshot.old_committed_read_path;
-            }
-            for (const auto& entry : rename_snapshot.descendant_committed_read_paths)
-            {
-                if (entry.node &&
-                    !entry.node->is_directory &&
-                    entry.node->committed_read_path.empty())
-                {
-                    entry.node->committed_read_path = entry.old_path;
-                }
-            }
+                rename_snapshot.node->committed_read_path = rename_snapshot.old_path;
             if (!TryCoalesceDeferredRenameRollbackPlanLocked(c, rename_snapshot))
-            {
                 c->deferred_rename_rollback_plans.push_back(rename_snapshot);
-            }
         }
         c->deferred_rename_commit_count.fetch_add(1, std::memory_order_relaxed);
-        RequestDeferredCloseCommit(c, deferred_rename_target);
         MarkOpenContextMutation(current_open);
-        return trace_return(STATUS_SUCCESS, L"renamed-deferred");
+        return trace_return(STATUS_SUCCESS, L"renamed-manifest-deferred");
     }
-
     const auto native_commit_status = DrainNativeMutationsByPolicy(c, L"Rename", false, true);
     if (!NT_SUCCESS(native_commit_status))
     {
@@ -27166,7 +23472,6 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
     {
         return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
     }
-#endif
     DiscardFileRollbackSnapshot(rename_snapshot.replaced_file_snapshot, true);
     if (rename_snapshot.replaced_node)
         RetireUnlinkedPayloadBestEffort(c, rename_snapshot.replaced_node->shared_payload);
@@ -27295,7 +23600,6 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         std::equal(descriptor.begin(), descriptor.end(), payload.begin() + 4)) return STATUS_SUCCESS;
     const auto path = SnapshotMutationPathForNode(c, *o->node);
     if (path.empty()) return STATUS_FILE_DELETED;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!c->metadata_store || !c->tx_manager) return STATUS_NOT_SUPPORTED;
     {
         std::lock_guard<std::mutex> lock(c->metadata_mutex);
@@ -27310,10 +23614,6 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         const auto attribute = c->metadata_store->LookupWorkingExtendedAttribute(inode->object_id, kWindowsSecurityName);
         if (attribute && attribute->flags != apfsaccess::rw::kAppleXattrDataEmbedded) return STATUS_NOT_SUPPORTED;
     }
-    const auto request = NativeCallbackRequest(apfsaccess::rw::MetadataStore::MutationOperation::SetExtendedAttribute,
-        path, payload.size(), 0, kWindowsSecurityNameWide, payload);
-    status = PreflightDirectCallbackObserved(c, std::span(&request, 1));
-    if (!NT_SUCCESS(status)) return status;
     apfsaccess::rw::MetadataStore::PayloadIdentity identity{};
     bool staged = false;
     const bool recorded = RecordNativeMutationBestEffort(c,
@@ -27321,7 +23621,7 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
         path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, &identity, &staged,
         nullptr, WindowsAttributeBatchLimit(c, 1), payload) &&
         RecordMutationBestEffort(c, apfsaccess::rw::TransactionManager::MutationKind::SetExtendedAttribute,
-            path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, 0, &identity, nullptr, payload,
+            path, kWindowsSecurityNameWide, 0, payload.size(), false, 0, payload,
             L"SetSecurity");
     if (!recorded) return BlockNativeMutationAfterStagingFailure(c, L"SetSecurity", staged);
     status = DrainNativeMutationsByPolicy(c, L"SetSecurity", false, true);
@@ -27338,48 +23638,46 @@ NTSTATUS CB_SetSecurity(FSP_FILE_SYSTEM* fs, PVOID ctx, SECURITY_INFORMATION inf
     }
     MarkOpenContextMutation(o);
     return STATUS_SUCCESS;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
-void RevokeNativeCloneAuthority(OpenContext* o)
+bool HandOverWrittenFiles(MountContext* c, const WrittenFiles<std::shared_ptr<Node>>::Files& files)
 {
-    if (!o) return;
-    std::lock_guard authority(o->clone_authority_mutex);
-    o->clone_authority_closed = true;
-    if (o->clone_ticket)
+    // From here to NotifyEnd no file changes its name.
+    const auto begin = c->api.NotifyBegin(c->fs, 1000);
+    if (!NT_SUCCESS(begin)) return false;
+    bool done = true;
+    for (const auto& [node, stream] : files)
     {
-        // An admitted import pins the ticket and source node until publication
-        // completes. This waits only for this open's authority, not other writes.
-        std::lock_guard ticket(o->clone_ticket->mutex);
-        o->clone_ticket->revoked = true;
+        std::wstring path;
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            path = node->path;
+        }
+        if (path.empty()) continue; // deleted
+        if (!stream.empty()) path += L":" + stream;
+        std::vector<std::byte> buffer(sizeof(FSP_FSCTL_NOTIFY_INFO) + path.size() * sizeof(wchar_t));
+        auto* info = reinterpret_cast<FSP_FSCTL_NOTIFY_INFO*>(buffer.data());
+        info->Size = static_cast<UINT16>(buffer.size());
+        info->Filter = FILE_NOTIFY_CHANGE_LAST_WRITE;
+        info->Action = FILE_ACTION_MODIFIED;
+        std::memcpy(info->FileNameBuf, path.data(), path.size() * sizeof(wchar_t));
+        done = NT_SUCCESS(c->api.Notify(c->fs, info, buffer.size())) && done;
     }
-    o->clone_ticket.reset();
-}
-
-void RevokeNativeHardLinkAuthority(OpenContext* open)
-{
-    if (!open) return;
-    std::lock_guard authority(open->hardlink_authority_mutex);
-    open->hardlink_authority_closed = true;
-    if (open->hardlink_ticket)
-    {
-        std::lock_guard ticket(open->hardlink_ticket->mutex);
-        open->hardlink_ticket->revoked = true;
-    }
-    open->hardlink_ticket.reset();
+    (void)c->api.NotifyEnd(c->fs);
+    return done;
 }
 
 VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
 {
     auto* c = Ctx(fs);
+    ScopeExit hand_over{[c, o = static_cast<OpenContext*>(ctx)] {
+        if (c && o && o->node && !o->node->is_directory && (o->allow_write_data || o->allow_append_data))
+            c->written_files.Note(o->node, o->named_stream || o->native_xattr ? o->stream_name : std::wstring());
+    }};
     ScopedCallbackActivity callback_scope(c, "Cleanup");
     ScopedPerfTimer perf_scope(c ? &c->perf_cleanup : nullptr);
 
     auto* o = (OpenContext*)ctx;
-    RevokeNativeCloneAuthority(o);
-    RevokeNativeHardLinkAuthority(o);
     if (c && o && o->cached_root_observation)
     {
         std::lock_guard<std::mutex> lock(c->mutex);
@@ -27457,8 +23755,23 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
     std::optional<ExternalMutationRequestScope> metadata_request_scope;
     if (cleanup_may_set_archive || cleanup_may_set_times || cleanup_may_set_allocation) metadata_request_scope.emplace(c, false);
     const bool metadata_admitted = metadata_request_scope && metadata_request_scope->Acquired();
+    // A plain reader whose only cleanup effect is the automatic last-access
+    // update must not wait behind an APFS checkpoint; see
+    // IsBusyReaderAccessTimeSkipEnabled.
+    const bool best_effort_reader_atime = metadata_admitted && !cleanup_may_delete &&
+        !cleanup_may_set_archive && !cleanup_may_set_allocation && !o->cleanup_seen &&
+        (flags & content_metadata_flags) == FspCleanupSetLastAccessTime &&
+        o->allow_read_data && !o->allow_write_data && !o->allow_append_data &&
+        !o->named_stream && !o->delete_on_cleanup && !o->delete_on_close_requested &&
+        !o->mutation_observed.load(std::memory_order_acquire);
     std::optional<MutationCallbackScope> mutation_scope;
-    if (cleanup_may_delete || metadata_admitted) mutation_scope.emplace(c);
+    if (cleanup_may_delete || metadata_admitted) mutation_scope.emplace(c, true, best_effort_reader_atime);
+    if (best_effort_reader_atime && !mutation_scope->OwnsLock())
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        ReleaseOpenContextAccountingLocked(c, o);
+        return;
+    }
 
     // Evaluate after acquiring the mutation callback lock, so a completed write,
     // metadata/security update or rename cannot race this decision. Restrict the
@@ -27500,13 +23813,33 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
         std::lock_guard<std::mutex> lock(c->mutex);
         ReleaseOpenContextAccountingLocked(c, o);
     }
-    if (automatic_read_atime && TryDeferAutomaticAccessTime(c, o))
+    if (automatic_read_atime && (AutomaticAccessTimeIsCurrent(c, o) || TryDeferAutomaticAccessTime(c, o)))
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         ReleaseOpenContextAccountingLocked(c, o);
         return;
     }
-    if (mutation_scope && !NT_SUCCESS(DrainDeferredAccessTimesIfNeeded(c, o->node.get(), cleanup_may_delete)))
+    bool drain_all_access_times = cleanup_may_delete;
+    if (cleanup_may_delete && mutation_scope && mutation_scope->OwnsLock())
+    {
+        // A plain file being deleted cannot keep a meaningful last-access
+        // time. Drop only its own queued atime instead of publishing every
+        // queued atime (and, before them, all pending work) on each delete.
+        // Directories and hard-linked inodes keep the full drain.
+        std::lock_guard<std::mutex> lock(c->mutex);
+        const auto& node = o->node;
+        if (node && node->node_kind == NodeKind::RegularFile && !node->is_directory && !node->shared_payload)
+        {
+            if (const auto found = c->deferred_access_times.find(node->object_id);
+                found != c->deferred_access_times.end() && found->second.node == node && !found->second.owner)
+            {
+                c->deferred_access_times.erase(found);
+                node->deferred_access_time = 0;
+            }
+            drain_all_access_times = node->deferred_access_time != 0 || c->deferred_access_time_overflow;
+        }
+    }
+    if (mutation_scope && !NT_SUCCESS(DrainDeferredAccessTimesIfNeeded(c, o->node.get(), drain_all_access_times)))
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         ReleaseOpenContextAccountingLocked(c, o);
@@ -27515,10 +23848,8 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
 
     if (metadata_admitted && IsMutationWriteEnabled(c) && (cleanup_may_set_archive || cleanup_may_set_times))
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (cleanup_may_set_times && IsNativeWriteEnabled(c) && !ShouldCaptureNativeContentTimes(c))
             cleanup_may_set_times = false;
-#endif
         const auto now = ToFileTimeValue(UtcNow());
         InodeTimes requested;
         if (cleanup_may_set_times)
@@ -27631,7 +23962,7 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
                 {
                     return;
                 }
-                if (node->is_directory && !node->children.empty())
+                if (node->is_directory && (!node->children.empty() || HasChildBeingDeletedLocked(c, node)))
                 {
                     node->delete_requested_after_children = true;
                     return;
@@ -27659,11 +23990,16 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
     ScopedPerfTimer perf_scope(c ? &c->perf_close : nullptr);
 
     auto* o = (OpenContext*)ctx;
-    RevokeNativeCloneAuthority(o);
-    RevokeNativeHardLinkAuthority(o);
     if (!o)
     {
         return;
+    }
+    if (c && c->tx_manager && o->allow_write_data)
+    {
+        // From here on a killed program no longer loses what was written through this handle.
+        std::lock_guard<std::mutex> lock(c->tx_mutex);
+        if (!c->tx_manager->WriteHeldAcceptances())
+            std::wcerr << L"[FsHost] RW journal warning: the last writes of a closed file could not be recorded." << std::endl;
     }
     const bool lifetime_was_accounted = o->lifetime_accounted;
     ScopeExit retire_payload{[c, node = o->node, accounted = lifetime_was_accounted]() {
@@ -27895,7 +24231,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             DiscardDeleteRollbackPlanSnapshots(rollback_plan, false);
         }
     };
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto reject_delete_preparation = [&](bool metadata_staged)
     {
         const bool unjournaled = metadata_staged || ManifestQueuedRequestCount(c) != 0 ||
@@ -27904,7 +24239,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         restore_delete_plans();
         if (unjournaled) AbortMutationJournalBestEffort(c, L"DeleteRollbackCapture");
     };
-#endif
     if (c && o->node)
     {
         std::lock_guard<std::mutex> lock(c->mutex);
@@ -27945,7 +24279,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
 
     if (c && delete_root && remove_requested_on_close && can_remove_on_close)
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
         bool native_delete_staged = true;
         bool native_delete_metadata_staged = false;
         bool benign_stale_native_delete = false;
@@ -27973,8 +24306,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                 const auto preaccept_status = c->manifest_preaccept_failure_status.load(
                     std::memory_order_acquire);
                 const bool retain_delete_for_retry =
-                    !native_delete_metadata_staged && IsManifestSession(c) &&
-                    (preaccept_status == STATUS_DEVICE_BUSY || preaccept_status == STATUS_DISK_FULL ||
+                    !native_delete_metadata_staged && (preaccept_status == STATUS_DEVICE_BUSY || preaccept_status == STATUS_DISK_FULL ||
                      preaccept_status == STATUS_NOT_SUPPORTED);
                 (void)BlockNativeMutationAfterStagingFailure(
                     c,
@@ -27996,7 +24328,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             }
         }
         if (native_delete_staged || benign_stale_native_delete)
-#endif
         {
             bool local_delete_completed = false;
             std::unique_lock<std::mutex> lock(c->mutex);
@@ -28007,12 +24338,8 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                 auto leaf = LeafNameOfNormalizedPath(plan_path);
                 auto parent = TryGetNodeLockedNormalized(c, parent_path);
                 DeleteClosePlan plan;
-#ifdef APFSACCESS_HAS_RW_ENGINE
                 const bool preserve_hydration_in_place =
                     IsNativeWriteEnabled(c);
-#else
-                const bool preserve_hydration_in_place = false;
-#endif
                 if (!CaptureDeleteRollbackSubtreeLocked(
                         c,
                         delete_postorder,
@@ -28026,9 +24353,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                     delete_root->caller_delete_retry_required = false;
                     RefreshDeletePendingStateLocked(c, delete_root);
                     lock.unlock();
-#ifdef APFSACCESS_HAS_RW_ENGINE
                     reject_delete_preparation(native_delete_metadata_staged);
-#endif
                     delete o;
                     return;
                 }
@@ -28107,7 +24432,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         }
         if (deferred_delete_root)
         {
-#ifdef APFSACCESS_HAS_RW_ENGINE
             bool native_delete_staged = true;
             bool native_delete_metadata_staged = false;
             bool benign_stale_native_delete = false;
@@ -28139,7 +24463,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                 }
             }
             if (native_delete_staged || benign_stale_native_delete)
-#endif
             {
                 std::unique_lock<std::mutex> lock(c->mutex);
                 if (TryGetNodeLockedNormalized(c, deferred_delete_root->path) == deferred_delete_root)
@@ -28162,11 +24485,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                         deferred_delete_root->delete_pending = false;
                         RefreshDeletePendingStateLocked(c, deferred_delete_root);
                         lock.unlock();
-#ifdef APFSACCESS_HAS_RW_ENGINE
                         reject_delete_preparation(native_delete_metadata_staged);
-#else
-                        restore_delete_plans();
-#endif
                         delete o;
                         return;
                     }
@@ -28216,15 +24535,15 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         }
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     bool delete_journal_failed = false;
+    bool manifest_delete_deferred = false;
     if (!delete_plans.empty() && c)
     {
         const bool mutation_write_enabled = IsMutationWriteEnabled(c);
         for (auto& plan : delete_plans)
         {
             const bool manifest_request_queued =
-                IsManifestSession(c) && ManifestQueuedRequestCount(c) != 0;
+                ManifestQueuedRequestCount(c) != 0;
             if (!plan.metadata_staged && !manifest_request_queued)
             {
                 plan.journal_recorded = true;
@@ -28235,29 +24554,59 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
                 delete_journal_failed = true;
                 continue;
             }
-            if (manifest_request_queued)
+            std::vector<apfsaccess::rw::MetadataStore::MutationRequest> single_delete_batch;
+            if (manifest_request_queued && delete_plans.size() == 1 &&
+                plan.node && !plan.node->windows_directory_symlink &&
+                NT_SUCCESS(PrepareManifestAcceptance(c)))
+            {
+                // Same precondition as the WAL batch path for writes. If the
+                // sibling drain fails, the synchronous path below reports it.
+                single_delete_batch = DrainManifestRequests(c);
+                if (!ManifestRequestsAreSingleDelete(single_delete_batch, plan.path))
+                {
+                    RestoreManifestRequests(c, std::move(single_delete_batch));
+                    single_delete_batch.clear();
+                }
+            }
+            if (!single_delete_batch.empty())
+            {
+                // The delete of one file or empty folder is accepted into the
+                // local WAL (durable and replayed after a crash) and published
+                // with the next grouped checkpoint instead of paying one APFS
+                // checkpoint each. A folder removed with its content stays synchronous.
+                const auto accepted = AcceptManifestBatchWithWalBestEffort(
+                    c, std::move(single_delete_batch), 0, L"ManifestDelete");
+                plan.journal_recorded = accepted == ManifestWriteBatchResult::Accepted;
+                manifest_delete_deferred = plan.journal_recorded;
+                if (!plan.journal_recorded)
+                {
+                    // Match the synchronous path: a refused delete never leaves
+                    // its request queued for an unrelated later publication.
+                    (void)DrainManifestRequests(c);
+                }
+            }
+            else if (manifest_request_queued)
             {
                 // The container hook binds every queued child; the root names
                 // the callback expectation, not the complete journal batch.
                 plan.journal_recorded = RecordMutationBestEffort(c,
                     apfsaccess::rw::TransactionManager::MutationKind::Delete, plan.path,
-                    L"", 0, 0, false, 0, 0, nullptr, nullptr, {}, L"ManifestDelete");
+                    L"", 0, 0, false, 0, {}, L"ManifestDelete");
             }
             else
             {
-                plan.journal_recorded = !plan.journal_mutations.empty();
-                for (const auto& mutation : plan.journal_mutations)
-                {
-                    const apfsaccess::rw::MetadataStore::PayloadIdentity identity{mutation.object_id, mutation.generation};
-                    if (!RecordMutationBestEffort(c, mutation.kind, mutation.path, L"", 0, 0, false, 0, 0,
-                            &identity, &mutation.unlink_outcome))
-                    {
-                        plan.journal_recorded = false;
-                        break;
-                    }
-                }
+                plan.journal_recorded = false;
             }
             delete_journal_failed = delete_journal_failed || !plan.journal_recorded;
+            if (IsHostMoveTraceEnabled())
+            {
+                std::wstringstream message;
+                message << L"DeletePlan path='" << plan.path << L"' dir=" << (plan.node && plan.node->is_directory)
+                        << L" plans=" << delete_plans.size() << L" queued=" << manifest_request_queued
+                        << L" deferred=" << manifest_delete_deferred << L" recorded=" << plan.journal_recorded
+                        << L" subtree=" << plan.subtree_snapshots.size();
+                TraceMove(c, message.str());
+            }
         }
     }
     if (delete_journal_failed)
@@ -28269,7 +24618,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         // report through void Close. Failures without that phase proof keep the
         // clear path: Block degrades and the disposition stays cleared.
         const bool clean_refused_delete =
-            IsManifestSession(c) &&
             (c->manifest_preaccept_failure_status.load(std::memory_order_acquire) == STATUS_DEVICE_BUSY ||
              c->manifest_preaccept_failure_status.load(std::memory_order_acquire) == STATUS_DISK_FULL ||
              c->manifest_preaccept_failure_status.load(std::memory_order_acquire) == STATUS_NOT_SUPPORTED);
@@ -28299,6 +24647,31 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         return;
     }
 
+    if (manifest_delete_deferred)
+    {
+        // Accepted into the WAL and scheduled with the grouped checkpoint by
+        // AcceptManifestBatchWithWalBestEffort. Keep the rollback plan until
+        // that checkpoint finalizes (or fails and restores the namespace),
+        // exactly like a deferred direct-session file delete.
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            for (auto& plan : delete_plans)
+            {
+                DeferredDeleteRollbackPlan rollback_plan{};
+                rollback_plan.emit = plan.emit;
+                rollback_plan.path = std::move(plan.path);
+                rollback_plan.node = std::move(plan.node);
+                rollback_plan.parent = std::move(plan.parent);
+                rollback_plan.leaf = std::move(plan.leaf);
+                rollback_plan.file_snapshot = std::move(plan.file_snapshot);
+                rollback_plan.subtree_snapshots = std::move(plan.subtree_snapshots);
+                AppendDeferredDeleteRollbackPlanLocked(c, std::move(rollback_plan));
+            }
+        }
+        delete o;
+        return;
+    }
+
     // A file-only delete already has a complete local rollback plan and a
     // durable WAL record. Keep that evidence until the canonical checkpoint,
     // so a burst of independent file deletes does not pay one full APFS
@@ -28307,7 +24680,6 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
     const bool can_defer_file_delete_close =
         c &&
         IsMutationWriteEnabled(c) &&
-        IsDeferCloseCommitsEnabled() &&
         !delete_plans.empty() &&
         !HasOpenWriteHandles(c) &&
         PendingNativeMutationsAreDeletesOnly(c) &&
@@ -28324,9 +24696,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         if (!AcceptMutationJournalForDeferredCommitBestEffort(
                 c,
                 L"DeleteDeferredAccept",
-                &deferred_delete_target,
-                nullptr,
-                &mutation_scope))
+                &deferred_delete_target))
         {
             (void)BlockNativeMutationAfterStagingFailure(c, L"Delete", true);
             restore_delete_plans();
@@ -28356,7 +24726,8 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
     }
 
     const bool read_fallback_close_without_mutation =
-        o->metadata_read_fallback && delete_plans.empty();
+        o->metadata_read_fallback && delete_plans.empty() &&
+        !(o->mutation_observed.load(std::memory_order_acquire) && HasPayloadWriteIntent(o));
     if (c && IsMutationWriteEnabled(c) && !read_fallback_close_without_mutation)
     {
         const auto close_barrier = apfsaccess::rw::WritePipeline::RequestBarrier({
@@ -28367,28 +24738,44 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             L"Close",
         });
         const auto close_drain = apfsaccess::rw::WritePipeline::DrainNow(close_barrier);
+        if (close_drain.should_commit_now && delete_plans.empty() && o->fresh_file_cohort)
+        {
+            // Every change of this fresh file is already WAL-accepted (durable,
+            // replayed after a crash). Publish it with the grouped checkpoint
+            // instead of one APFS checkpoint per closed file.
+            std::uint64_t fresh_close_target = 0;
+            if (FreshFileCohortCloseCanDefer(c, *o->fresh_file_cohort, fresh_close_target))
+            {
+                NoteFreshCohort(c, kFcCloseDeferred);
+                RequestDeferredCloseCommit(c, fresh_close_target);
+                delete o;
+                return;
+            }
+            NoteFreshCohort(c, kFcCloseSync);
+        }
+        if (close_drain.should_commit_now && delete_plans.empty())
+        {
+            // A deferred move, attribute change or grown file (one that outgrew
+            // its fresh cohort) left only WAL-accepted work: durable already,
+            // so leave it to the grouped checkpoint.
+            std::uint64_t accepted_close_target = 0;
+            if (ManifestPendingWorkIsWalAccepted(c, accepted_close_target))
+            {
+                c->rename_deferral_reasons[kRnAcceptedCloseDeferred].fetch_add(1, std::memory_order_relaxed);
+                RequestDeferredCloseCommit(c, accepted_close_target);
+                delete o;
+                return;
+            }
+        }
         std::uint64_t deferred_close_target = 0;
         bool deferred_close_accepted = false;
-        bool grouped_deferred_request_handled = false;
-        bool grouped_deferred_failure_handled = false;
         if (close_barrier.urgency == NativeCommitUrgency::FileContentCloseCanDelay &&
             !o->fresh_file_cohort &&
             delete_plans.empty() &&
-            (PendingNativeMutationsCanDelayClose(c) ||
-                (c->close_commit_deferred.load(std::memory_order_acquire) &&
-                    PendingNativeMutationsCanContinueDeferredClose(c))) &&
-            IsDeferCloseCommitsEnabled())
+            PendingNativeMutationsCanDelayClose(c))
         {
-            if (PendingNativeMutationsCanDelayClose(c))
-            {
-                deferred_close_accepted = AcceptMutationJournalForGroupedDeferredCommitBestEffort(
-                    c,
-                    mutation_scope,
-                    L"CloseDeferredAccept",
-                    &deferred_close_target,
-                    &grouped_deferred_request_handled,
-                    &grouped_deferred_failure_handled);
-            }
+            deferred_close_accepted = AcceptMutationJournalForDeferredCommitBestEffort(
+                c, L"CloseDeferredAccept", &deferred_close_target, false);
         }
         if (!close_drain.should_commit_now)
         {
@@ -28396,14 +24783,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         }
         else if (deferred_close_accepted)
         {
-            if (!grouped_deferred_request_handled)
-            {
-                RequestDeferredCloseCommit(c, deferred_close_target);
-            }
-        }
-        else if (grouped_deferred_failure_handled)
-        {
-            // The grouped finisher already retained evidence and failed the mount closed.
+            RequestDeferredCloseCommit(c, deferred_close_target);
         }
         else
         {
@@ -28445,11 +24825,9 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             }
         }
     }
-#endif
     delete o;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 bool ReadCommittedFileRangeWithoutMetadataLock(
     MountContext* c,
     const std::wstring& canonical_path_key,
@@ -28459,7 +24837,8 @@ bool ReadCommittedFileRangeWithoutMetadataLock(
     std::byte* destination,
     std::size_t destination_size,
     std::size_t& out_bytes_read,
-    std::uint64_t expected_object_id)
+    std::uint64_t expected_object_id,
+    std::shared_lock<std::shared_mutex>* keep_gate)
 {
     out_bytes_read = 0;
     if (!c || !c->metadata_store)
@@ -28469,15 +24848,20 @@ bool ReadCommittedFileRangeWithoutMetadataLock(
 
     // The shared gate pins the committed physical extents while the plan is
     // copied and while the device read runs. Commit takes the exclusive side
-    // of the same gate before changing or reusing those extents.
+    // of the same gate before changing or reusing those extents. A caller that
+    // lays waiting writes over the result keeps the gate until that is done: a
+    // save in between would clear them and leave the old bytes.
     std::shared_lock<std::shared_mutex> read_gate(c->committed_read_gate);
+    const ScopeExit hand_over{[&] { if (keep_gate) *keep_gate = std::move(read_gate); }};
     std::optional<apfsaccess::rw::MetadataStore::CommittedFileReadPlan> plan;
+    std::optional<std::uint64_t> xid;
     {
         ObservedMutexGuard metadata_lock(
             c->metadata_mutex,
             &c->perf_metadata_mutex_wait,
             &c->perf_metadata_mutex_hold);
-        plan = c->metadata_store->SnapshotCommittedFileReadPlan(canonical_path_key);
+        plan = c->metadata_store->SnapshotCommittedFileReadPlan(canonical_path_key, expected_object_id);
+        xid = c->metadata_store->LastCommittedXid();
         // A candidate only admits the native decoder, including empty/EOF
         // requests. It never certifies bytes or relaxes mutation admission.
         if (plan && c->metadata_store->HasUnsupportedContentTransform(plan->object_id) &&
@@ -28496,6 +24880,47 @@ bool ReadCommittedFileRangeWithoutMetadataLock(
     }
 #endif
 
+    if (xid && plan->object_id != 0 && !plan->HasCompressionReadCandidate() && !plan->unsupported_content_transform &&
+        bytes_to_read != 0 && bytes_to_read <= ReadAhead::kSmallRead && bytes_to_read <= destination_size &&
+        offset < plan->logical_size)
+    {
+        auto& ahead = c->read_ahead;
+        const auto wanted = static_cast<std::size_t>((std::min<std::uint64_t>)(bytes_to_read, plan->logical_size - offset));
+        std::vector<std::byte> bytes;
+        {
+            std::lock_guard lock(ahead.mutex);
+            auto& piece = ahead.Of(plan->object_id, *xid);
+            const bool is_next = piece.next == offset;
+            piece.next = offset + wanted;
+            if (offset >= piece.offset && offset - piece.offset <= piece.bytes.size() &&
+                wanted <= piece.bytes.size() - (offset - piece.offset))
+            {
+                std::memcpy(destination, piece.bytes.data() + (offset - piece.offset), wanted);
+                out_bytes_read = wanted;
+                return true;
+            }
+            if (is_next)
+            {
+                bytes = std::move(piece.bytes);
+                piece.bytes.clear();
+                bytes.resize(static_cast<std::size_t>((std::min<std::uint64_t>)(piece.ahead, plan->logical_size - offset)));
+                piece.ahead = (std::min)(piece.ahead * 2, ReadAhead::kMost);
+            }
+        }
+        std::size_t read = 0;
+        if (bytes.size() > wanted &&
+            c->metadata_store->ReadCommittedFileRangeFromPlan(*plan, trace_path, offset, bytes.size(), bytes.data(), bytes.size(), read) &&
+            read == bytes.size())
+        {
+            std::memcpy(destination, bytes.data(), wanted);
+            out_bytes_read = wanted;
+            std::lock_guard lock(ahead.mutex);
+            auto& piece = ahead.Of(plan->object_id, *xid);
+            piece.offset = offset;
+            piece.bytes = std::move(bytes);
+            return true;
+        }
+    }
     return c->metadata_store->ReadCommittedFileRangeFromPlan(
         *plan,
         trace_path,
@@ -28505,7 +24930,6 @@ bool ReadCommittedFileRangeWithoutMetadataLock(
         destination_size,
         out_bytes_read);
 }
-#endif
 
 NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len, PULONG done)
 {
@@ -28569,7 +24993,6 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
         return STATUS_SUCCESS;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!o->named_stream && c && c->metadata_store &&
         (c->metadata_store->IsImmutableSnapshotView() ||
          HasUnsupportedDefaultContentTransform(c, o->node, false)))
@@ -28601,7 +25024,6 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
         }
         if (empty_or_eof) return trace_return(STATUS_SUCCESS, L"empty-or-eof");
     }
-#endif
 
     std::wstring data_path, committed_read_path;
     std::uint64_t visible_size = 0, expected_object_id = 0;
@@ -28613,12 +25035,10 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
         committed_read_path = CommittedReadPathForNodeLocked(c, *o->node);
         visible_size = o->node->file_size;
         expected_object_id = o->node->object_id;
-#ifdef APFSACCESS_HAS_RW_ENGINE
         // A cleaned-up single-name context can retain an older cache handle
         // after another open republishes hydration and clears its stale flag.
         authoritative_read = authoritative_read || (c && c->metadata_store &&
             o->cleanup_seen && !o->named_stream && !o->node->shared_payload);
-#endif
         if (payload_file == INVALID_HANDLE_VALUE && o->node->namespace_detached && o->node->shared_payload &&
             !o->named_stream && !HasUnrestoredHydrationLocked(c, o->node) && !IsHydrationStaleLocked(c, o->node))
         {
@@ -28628,7 +25048,6 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
         }
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!o->named_stream && c && c->metadata_store && !data_path.empty())
     {
         // Pending truncation is visible before its checkpoint is published;
@@ -28639,6 +25058,11 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
             return trace_return(STATUS_SUCCESS, L"visible-eof");
         }
         len = static_cast<ULONG>((std::min)(static_cast<std::uint64_t>(len), visible_size - off));
+        if (const auto shortened = ReadShortenedFile(c, expected_object_id, off, std::span<std::byte>(static_cast<std::byte*>(buf), len)))
+        {
+            *done = *shortened ? len : 0;
+            return trace_return(*shortened ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL, L"shortened");
+        }
         const auto is_hydration_stale = [&]()
         {
             std::lock_guard<std::mutex> lock(c->mutex);
@@ -28683,12 +25107,12 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
                     return bytes_read;
                 }
 
-                if (ReadFreshFileCohortRange(c, o->node, data_path, payload_spool_identities.visible,
+                if (ReadNewFileRange(c, payload_spool_identities.visible,
                         off, std::span<std::byte>(reinterpret_cast<std::byte*>(buf), len)))
                     return static_cast<std::size_t>(len);
 
-                bool read_ok = false;
-                read_ok = ReadCommittedFileRangeWithoutMetadataLock(
+                std::shared_lock<std::shared_mutex> gate;
+                const bool read_ok = ReadCommittedFileRangeWithoutMetadataLock(
                     c,
                     committed_read_path_key,
                     committed_read_path,
@@ -28697,7 +25121,8 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
                     reinterpret_cast<std::byte*>(buf),
                     static_cast<std::size_t>(len),
                     bytes_read,
-                    expected_object_id);
+                    expected_object_id,
+                    &gate);
                 if (!read_ok)
                 {
                     return std::nullopt;
@@ -28723,21 +25148,8 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
                 {
                     return std::nullopt;
                 }
-                const auto requested_end = off + static_cast<std::uint64_t>(len);
-                bytes_read = committed_bytes_read;
-                if (spool_logical_end > static_cast<std::uint64_t>(committed_bytes_read) + off &&
-                    requested_end > static_cast<std::uint64_t>(committed_bytes_read) + off)
-                {
-                    const auto extended_bytes = static_cast<std::size_t>(std::min<std::uint64_t>(
-                        requested_end,
-                        spool_logical_end) - off);
-                    if (extended_bytes <= static_cast<std::size_t>(len))
-                    {
-                        bytes_read = extended_bytes;
-                    }
-                }
-
-            return bytes_read;
+                // len ends at the visible size; what nobody has written yet reads as zeros.
+                return static_cast<std::size_t>(len);
             };
 
             const auto hydration_stale = is_hydration_stale();
@@ -28767,7 +25179,6 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
             }
         }
     }
-#endif
 
     std::unique_lock<std::mutex> stream_lock;
     if (c)
@@ -28858,6 +25269,38 @@ NTSTATUS CB_GetFileInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* inf
     return STATUS_SUCCESS;
 }
 
+NTSTATUS CB_WriteHonoringWriteThrough(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG len,
+    BOOLEAN write_to_end_of_file, BOOLEAN constrained_io, PULONG done, FSP_FSCTL_FILE_INFO* info)
+{
+    const auto* o = static_cast<const OpenContext*>(ctx);
+    // A program may write any amount at once. Pieces of the size a copy uses are saved as they
+    // come; one huge block would have to be read whole for every part of it that is saved.
+    constexpr ULONG kPiece = 1u << 20;
+    NTSTATUS status = STATUS_SUCCESS;
+    ULONG written = 0;
+    do
+    {
+        const auto piece = o && !o->native_xattr ? (std::min)(len - written, kPiece) : len;
+        ULONG piece_done = 0;
+        status = CB_Write(fs, ctx, buf ? static_cast<std::byte*>(buf) + written : nullptr, off + written, piece,
+            write_to_end_of_file, constrained_io, done ? &piece_done : nullptr, info);
+        written += piece_done;
+        if (!NT_SUCCESS(status) || piece_done != piece) break;
+    } while (written < len);
+    if (done) *done = NT_SUCCESS(status) ? written : 0;
+    auto* c = Ctx(fs);
+    if (NT_SUCCESS(status) && c && o && o->write_through && c->tx_manager)
+    {
+        std::lock_guard<std::mutex> lock(c->tx_mutex);
+        if (!c->tx_manager->FlushDeferredAcceptanceDurabilityNow(c->tx_manager->Watermarks().accepted_sequence))
+        {
+            c->tx_manager->MarkDeferredAcceptanceDurabilityFailure();
+            return STATUS_MEDIA_WRITE_PROTECTED;
+        }
+    }
+    return status;
+}
+
 NTSTATUS CB_Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
 {
     auto* c = Ctx(fs);
@@ -28867,6 +25310,20 @@ NTSTATUS CB_Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
     auto* o = (OpenContext*)ctx;
     const bool volume_flush = o == nullptr;
     if (!c || (!volume_flush && (!o->node || !info))) return STATUS_INVALID_PARAMETER;
+    if (IsPerfCountersEnabled())
+    {
+        if (volume_flush) c->flush_kind_volume.fetch_add(1, std::memory_order_relaxed);
+        else
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            if (o->node->is_directory) c->flush_kind_directory.fetch_add(1, std::memory_order_relaxed);
+            else if (o->node->delete_pending || o->delete_on_cleanup || o->delete_on_close_requested)
+                c->flush_kind_delete_pending.fetch_add(1, std::memory_order_relaxed);
+            else if (o->allow_write_data || o->allow_append_data)
+                c->flush_kind_file_dirty.fetch_add(1, std::memory_order_relaxed);
+            else c->flush_kind_file_clean.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     MutationCallbackScope mutation_scope(c);
     std::optional<ExternalMutationRequestScope> mutation_request_scope;
     if (IsMutationWriteEnabled(c))
@@ -28902,7 +25359,6 @@ NTSTATUS CB_Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
         return STATUS_SUCCESS;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (c && IsMutationWriteEnabled(c))
     {
         const auto native_commit_status = CommitNativeMutationsOnFlushBestEffort(c);
@@ -28918,7 +25374,6 @@ NTSTATUS CB_Flush(FSP_FILE_SYSTEM* fs, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
             return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
         }
     }
-#endif
     if (!volume_flush)
     {
         if (o->native_xattr) return NativeXattrInfo(c, o, info);
@@ -29122,7 +25577,6 @@ NTSTATUS MutateSymbolicLinkReparsePoint(
     if (!IsMutationWriteEnabled(c)) return HandleMutationWriteDisabled(c, origin);
     if (!open->allow_write_data && !open->allow_append_data && !open->allow_set_basic_info)
         return STATUS_ACCESS_DENIED;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (!IsNativeWriteEnabled(c) || !c->metadata_store || !c->tx_manager) return STATUS_NOT_SUPPORTED;
     std::wstring target;
     const auto decoded = DecodeSymbolicLinkMutationBuffer(c->args, buffer, size, removing, target);
@@ -29143,7 +25597,7 @@ NTSTATUS MutateSymbolicLinkReparsePoint(
             open->node->node_kind != NodeKind::Directory &&
             (open->node->node_kind != NodeKind::RegularFile || open->node->file_size != 0))
             return STATUS_INVALID_PARAMETER;
-        if (open->node->is_directory && !open->node->children.empty()) return STATUS_DIRECTORY_NOT_EMPTY;
+        if (open->node->is_directory && (!open->node->children.empty() || HasChildBeingDeletedLocked(c, open->node))) return STATUS_DIRECTORY_NOT_EMPTY;
     }
     if (object_id != 0)
     {
@@ -29201,16 +25655,7 @@ NTSTATUS MutateSymbolicLinkReparsePoint(
     bool staged = false;
     if (!RecordNativeMutationBestEffort(c, operation, path, target, 0, 0, false, 0, &identity, &staged,
             nullptr, batch_limit, {}, change_hint))
-    {
-        {
-            std::lock_guard<std::recursive_mutex> lock(c->runtime_state_mutex);
-            if (!staged && c->last_native_mutation_failure_status == L"invalid-request")
-                return STATUS_IO_REPARSE_DATA_INVALID;
-            if (!staged && c->last_native_mutation_failure_status == L"unsupported-operation")
-                return STATUS_NOT_SUPPORTED;
-        }
         return BlockNativeMutationAfterStagingFailure(c, origin, staged);
-    }
     if (change_hint)
     {
         bool hint_staged = false;
@@ -29221,12 +25666,11 @@ NTSTATUS MutateSymbolicLinkReparsePoint(
     // In manifest mode the first journal binder accepts/publishes the entire
     // queued batch with coordinator-issued identities, including the hint.
     if (!RecordMutationBestEffort(c, *ManifestJournalKindForOperation(operation), path, target,
-            0, 0, false, 0, 0, &identity))
-        return BlockNativeMutationAfterStagingFailure(c, origin, true);
-    if (change_hint && !IsManifestSession(c) &&
-        !RecordMutationBestEffort(c, *ManifestJournalKindForOperation(hint_operation), path,
-            kWindowsSymlinkKindNameWide, 0, hint_payload.size(), false, 0, 0, &hint_identity, nullptr, hint_payload))
-        return BlockNativeMutationAfterStagingFailure(c, origin, true);
+            0, 0, false))
+    {
+        const auto refused = BlockNativeMutationAfterStagingFailure(c, origin, true);
+        return !removing && refused == STATUS_NOT_SUPPORTED ? STATUS_IO_REPARSE_DATA_INVALID : refused;
+    }
     const auto committed = DrainNativeMutationsByPolicy(c, origin, false, true);
     if (!NT_SUCCESS(committed)) return committed;
     std::optional<Store::InodeRecord> inode;
@@ -29276,9 +25720,6 @@ NTSTATUS MutateSymbolicLinkReparsePoint(
         return c->write_degraded ? STATUS_MEDIA_WRITE_PROTECTED : STATUS_UNSUCCESSFUL;
     MarkOpenContextMutation(open);
     return STATUS_SUCCESS;
-#else
-    return STATUS_NOT_SUPPORTED;
-#endif
 }
 
 NTSTATUS CB_SetReparsePoint(FSP_FILE_SYSTEM* fs, PVOID context, PWSTR name, PVOID buffer, SIZE_T size)
@@ -29406,8 +25847,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
     {
         return trace_return(STATUS_INVALID_PARAMETER, L"invalid-args");
     }
-    NativeHardLinkPayloadOpenScope opening(c);
-    if (!opening.Acquired()) return STATUS_DEVICE_BUSY;
     if (HasConflictingCreateTypeOptions(create_options))
     {
         return trace_return(STATUS_INVALID_PARAMETER, L"conflicting-create-type");
@@ -29493,7 +25932,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
     const bool compressed_default_read = transformed_default_content &&
         ((normalized_access & (FILE_READ_DATA | FILE_EXECUTE)) != 0 || compressed_write_candidate);
     bool immutable_default_read = false;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     immutable_default_read = n->node_kind == NodeKind::RegularFile && !stream_path.is_named_stream && c->metadata_store &&
         c->metadata_store->IsImmutableSnapshotView();
     if (compressed_default_read || (immutable_default_read && requires_content_check))
@@ -29516,7 +25954,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                 bytes_read, object_id) || bytes_read != probe_size)
             return trace_return(STATUS_NOT_SUPPORTED, L"compressed-plan-open-failed");
     }
-#endif
     if (n->node_kind == NodeKind::SymbolicLink && stream_path.is_named_stream)
         return trace_return(STATUS_INVALID_DEVICE_REQUEST, L"symlink-stream");
     if (n->is_directory && stream_path.is_named_stream)
@@ -29536,7 +25973,7 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
     {
         callback_scope.Stage("mutation-admission");
         {
-            std::lock_guard<std::mutex> admission_gate(c->mutation_callback_mutex);
+            std::lock_guard<std::mutex> admission_gate(c->mutation_gate->mutex);
             mutation_request_scope.emplace(c);
         }
         if (!mutation_request_scope->Acquired())
@@ -29550,12 +25987,11 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         return trace_return(HandleMutationWriteDisabled(c, L"Open"), L"write-disabled");
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const bool read_payload_access_requested =
         (normalized_access & (FILE_READ_DATA | FILE_EXECUTE)) != 0;
-#endif
 
     auto* o = new (std::nothrow) OpenContext();
+    if (o) o->write_through = (create_options & FILE_WRITE_THROUGH) != 0;
     if (!o)
     {
         return trace_return(STATUS_INSUFFICIENT_RESOURCES, L"alloc");
@@ -29601,10 +26037,10 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         // and shared-payload inodes, regardless of any existing hydration file.
         bool can_read_from_metadata = compressed_default_read || immutable_default_read;
         bool can_read_from_spool = false;
-        const auto can_use_metadata_read_fallback = !n->shared_payload && CanUseMetadataReadFallbackForOpen(
+        const auto can_use_metadata_read_fallback = !n->shared_payload && (CanUseMetadataReadFallbackForOpen(
             o,
             create_options,
-            c->metadata_store != nullptr);
+            c->metadata_store != nullptr) || (HasPayloadWriteIntent(o) && PayloadNeedsNoCacheFile(c, o)));
         const auto has_valid_existing_hydration = [&]()
         {
             if (!requires_hydration_handle || o->named_stream || compressed_default_read || immutable_default_read)
@@ -29638,7 +26074,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
             return cached_size == logical_size;
         }();
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
         const auto probe_metadata_or_spool = [&]()
         {
             const auto committed_read_path = SnapshotCommittedReadPathForNode(c, n);
@@ -29666,7 +26101,8 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                     probe_bytes,
                     probe_payload.data(),
                     probe_payload.size(),
-                    bytes_read) &&
+                    bytes_read,
+                    n->object_id) &&
                     bytes_read == probe_bytes;
                 can_read_from_spool = !can_read_from_metadata &&
                     (HasReadablePayloadSpoolRangeForReadPathsWithIdentities(
@@ -29674,8 +26110,8 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                         payload_spool_identities,
                         0,
                         probe_bytes) ||
-                     ReadFreshFileCohortRange(c, n, n->path, payload_spool_identities.visible,
-                         0, std::span<std::byte>(probe_payload).first(probe_bytes)));
+                     ReadNewFileRange(c, payload_spool_identities.visible,
+                         0, std::span<std::byte>(probe_payload).first(probe_bytes), false));
             }
             else
             {
@@ -29690,7 +26126,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         {
             probe_metadata_or_spool();
         }
-#endif
 
         if (!requires_hydration_handle)
         {
@@ -29702,7 +26137,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
         }
         else
         {
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (!stream_path.is_named_stream &&
                 read_payload_access_requested &&
                 !mutation_access_requested &&
@@ -29726,9 +26160,7 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                         L"rename-read-finalize");
                 }
             }
-#endif
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
             bool hydrated_from_deferred_overlay = false;
             if (!stream_path.is_named_stream &&
                 mutation_access_requested &&
@@ -29741,7 +26173,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                 hydrated_from_deferred_overlay = TryHydrateFromCurrentPayloadOverlay(c, n);
             }
             if (!hydrated_from_deferred_overlay)
-#endif
             {
                 const auto pre_open_drain_status = DrainDeferredNativeMutationsBeforePayloadOpen(c, o);
                 if (!NT_SUCCESS(pre_open_drain_status))
@@ -29814,7 +26245,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
 
         if (requires_hydration_handle && o->file == INVALID_HANDLE_VALUE && !mutation_access_requested)
         {
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (!can_read_from_metadata &&
                 !can_read_from_spool &&
                 can_use_metadata_read_fallback)
@@ -29831,10 +26261,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                 delete o;
                 return trace_return(STATUS_IO_DEVICE_ERROR, L"read-fallback-unavailable");
             }
-#else
-            delete o;
-            return trace_return(STATUS_IO_DEVICE_ERROR, L"hydration-missing");
-#endif
         }
         else if (requires_hydration_handle && o->file == INVALID_HANDLE_VALUE && !o->metadata_read_fallback)
         {
@@ -29860,9 +26286,6 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
     }
 
     callback_scope.Stage("namespace-accounting");
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-    if (g_hardlink_before_open_accounting) g_hardlink_before_open_accounting(o);
-#endif
     {
         std::lock_guard<std::mutex> lock(c->mutex);
         AcquireOpenContextAccountingLocked(c, n, o);
@@ -29907,6 +26330,7 @@ NTSTATUS CB_ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID dir_ctx, PWSTR, PWSTR marke
     auto mk = marker ? std::wstring(marker) : std::wstring();
     const auto read_only = ReportsReadOnly(c);
     std::vector<DirectoryEntrySnapshot> entries;
+    bool page_truncated = false;
     {
         ObservedMutexGuard lock(
             c->mutex,
@@ -29951,7 +26375,14 @@ NTSTATUS CB_ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID dir_ctx, PWSTR, PWSTR marke
             }
         }
 
-        entries.reserve(entries.size() + sorted_children.size() - first_child_index);
+        // Gather only what can fill this page. Each entry occupies at least
+        // DirectoryInfoSizeForName bytes (WinFsp aligns it up), so once the
+        // gathered total exceeds the buffer the page is certain to overflow.
+        // Previously every remaining child was resolved for every page, which
+        // made listing a large folder quadratic and held the namespace lock.
+        std::size_t gathered_bytes = 0;
+        for (const auto& entry : entries)
+            gathered_bytes += DirectoryInfoSizeForName(entry.name).value_or(0);
         for (std::size_t index = first_child_index; index < sorted_children.size(); ++index)
         {
             const auto& name = sorted_children[index];
@@ -29959,6 +26390,12 @@ NTSTATUS CB_ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID dir_ctx, PWSTR, PWSTR marke
             if (child)
             {
                 entries.push_back({ name, child });
+                gathered_bytes += DirectoryInfoSizeForName(name).value_or(0);
+                if (gathered_bytes > length)
+                {
+                    page_truncated = true;
+                    break;
+                }
             }
         }
     }
@@ -29986,7 +26423,75 @@ NTSTATUS CB_ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID dir_ctx, PWSTR, PWSTR marke
             return STATUS_SUCCESS;
         }
     }
-    c->api.AddDir(nullptr, buffer, length, done);
+    // End-of-listing only when every remaining child was gathered; a page cut
+    // short by the estimate lets WinFsp ask again from the last name.
+    if (!page_truncated) c->api.AddDir(nullptr, buffer, length, done);
+    return STATUS_SUCCESS;
+}
+
+// 2.0: an exact-name directory query (FindFirstFile on a full path, which the
+// shell issues several times per moved or copied item) is answered from the
+// one child instead of paging the whole listing under the namespace lock.
+// Same visibility and spelling as CB_ReadDirectory. WinFsp's buffer holds
+// MAX_PATH characters, so the volume parameters enable this only for
+// 255-character name limits. Kill switch: APFSACCESS_DISABLE_DIR_INFO_BY_NAME=1.
+
+NTSTATUS CB_GetDirInfoByName(FSP_FILE_SYSTEM* fs, PVOID dir_ctx, PWSTR file_name, FSP_FSCTL_DIR_INFO* dir_info)
+{
+    auto* c = Ctx(fs);
+    ScopedCallbackActivity callback_scope(c, "GetDirInfoByName");
+    ScopedPerfTimer perf_scope(c ? &c->perf_get_dir_info_by_name : nullptr);
+
+    auto* o = (OpenContext*)dir_ctx;
+    if (!c || !o || !o->node || !o->node->is_directory || !file_name || !dir_info)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!o->allow_list_directory)
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+    if (!EnsureDirectoryLoaded(c, o->node))
+    {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    const std::wstring requested(file_name);
+    if (requested.empty() || requested.find_first_of(L"\\/") != std::wstring::npos)
+    {
+        return STATUS_OBJECT_NAME_INVALID;
+    }
+    std::shared_ptr<Node> node;
+    std::wstring name;
+    {
+        ObservedMutexGuard lock(
+            c->mutex,
+            &c->perf_namespace_mutex_wait,
+            &c->perf_namespace_mutex_hold);
+        if (requested == L"." || requested == L"..")
+        {
+            // The root lists no dot entries.
+            if (o->node->path == L"\\") return STATUS_OBJECT_NAME_NOT_FOUND;
+            node = requested == L"." ? o->node
+                : TryGetNodeLockedNormalized(c, ParentOfNormalizedPath(o->node->path));
+            if (!node || !node->is_directory) return STATUS_OBJECT_PATH_NOT_FOUND;
+            name = requested;
+        }
+        else
+        {
+            node = TryGetVisibleChildNodeLocked(c, o->node, requested);
+            if (!node) return STATUS_OBJECT_NAME_NOT_FOUND;
+            // Report the stored spelling, as the listing does.
+            name = LeafNameOfNormalizedPath(node->path);
+            if (name.empty()) return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+    const auto size = DirectoryInfoSizeForName(name);
+    if (!size || name.size() > MAX_PATH - 1)
+    {
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+    std::memset(dir_info, 0, FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf));
+    FillDirectoryInfo(dir_info, *node, name, ReportsReadOnly(c), *size);
     return STATUS_SUCCESS;
 }
 
@@ -30027,164 +26532,11 @@ bool IsContainerManifestChecksumBound(
         WideToUtf8(args.container_manifest_sha256) == manifest.manifest_sha256;
 }
 
-// Resolves the mount volume to an explicit nonzero object ID through the
-// authoritative container catalog:
-// - explicit nonzero --volume-oid: the catalog MUST load and the OID MUST
-//   resolve (container-scoped when --container-id is given, with an
-//   ambiguity check across containers when it is not); anything else is
-//   rejection, including an unreadable catalog;
-// - otherwise the required --volume name must match exactly one volume
-//   (scoped to --container-id when given); any mismatch or ambiguity,
-//   including a wrong name on a sole volume, is rejection;
-// - only devices whose catalog does not load keep the legacy unresolved path
-//   (object ID 0, reader fails closed downstream as before).
-// There is no sole-volume fallback, no first-volume fallback, and no
-// object-ID-0 projection on cataloged media.
-bool ResolveMountVolumeObjectId(Arguments& args)
-{
-    const std::string container_scope = WideToUtf8(args.container_id);
-
-    apfsaccess::rw::BlockDevice device(args.device, args.device_offset_bytes);
-    apfsaccess::catalog::ApfsContainerCatalog catalog;
-    std::wstring catalog_error;
-    const bool catalog_loaded = apfsaccess::catalog::ApfsContainerCatalog::TryLoadDevice(
-        device, catalog, catalog_error);
-
-    if (args.volume_object_id != 0)
-    {
-        if (!catalog_loaded)
-        {
-            std::wcerr << L"[FsHost] --volume-oid " << args.volume_object_id
-                       << L" cannot be verified: the device catalog is unreadable." << std::endl;
-            return false;
-        }
-        apfsaccess::catalog::ResolvedMountVolume resolved;
-        std::string resolve_error;
-        if (!container_scope.empty())
-        {
-            if (!catalog.TryResolveVolume(
-                    container_scope, args.volume_object_id, resolved, resolve_error))
-            {
-                std::wcerr << L"[FsHost] --volume-oid " << args.volume_object_id
-                           << L" is not present in the requested container." << std::endl;
-                return false;
-            }
-            args.incompatible_features = resolved.incompatible_features;
-            return true;
-        }
-        // Unscoped explicit OID: verify presence and reject cross-container
-        // ambiguity instead of projecting the first match.
-        std::size_t hits = 0;
-        for (const auto& container : catalog.Containers())
-        {
-            for (const auto& volume : container.volumes)
-            {
-                if (volume.object_id == args.volume_object_id)
-                {
-                    ++hits;
-                    if (hits == 1)
-                    {
-                        resolved.container_uuid_hex = container.container_uuid_hex;
-                        resolved.volume_uuid_hex = volume.volume_uuid_hex;
-                        resolved.name_utf8 = volume.name_utf8;
-                        resolved.object_id = volume.object_id;
-                        resolved.incompatible_features = volume.name_policy_features;
-                    }
-                }
-            }
-        }
-        if (hits != 1)
-        {
-            std::wcerr << L"[FsHost] --volume-oid " << args.volume_object_id
-                       << (hits == 0 ? L" is not present on the device catalog."
-                                     : L" is ambiguous across containers; pass --container-id.")
-                       << std::endl;
-            return false;
-        }
-        args.incompatible_features = resolved.incompatible_features;
-        return true;
-    }
-
-    if (!catalog_loaded)
-    {
-        // Legacy/scaffold devices keep byte-identical legacy behavior; the
-        // native reader still fails closed on object ID 0 where it already
-        // failed on unresolvable media.
-        return true;
-    }
-
-    const std::string name = WideToUtf8(args.volume);
-    if (!container_scope.empty())
-    {
-        apfsaccess::catalog::ResolvedMountVolume resolved;
-        std::string resolve_error;
-        if (!catalog.TryResolveVolumeByNameInContainer(
-                container_scope, name, resolved, resolve_error))
-        {
-            std::wcerr << L"[FsHost] Unable to resolve volume '" << args.volume
-                       << L"' in the requested container." << std::endl;
-            return false;
-        }
-        args.volume_object_id = resolved.object_id;
-        args.incompatible_features = resolved.incompatible_features;
-        std::wcerr << L"[FsHost] Resolved volume '" << args.volume
-                   << L"' to object ID " << resolved.object_id << L"." << std::endl;
-        return true;
-    }
-
-    apfsaccess::catalog::ResolvedMountVolume resolved;
-    std::string resolve_error;
-    if (!catalog.TryResolveVolumeByName(name, resolved, resolve_error))
-    {
-        std::wcerr << L"[FsHost] Unable to resolve volume '" << args.volume
-                   << L"' against the device catalog; pass an explicit --volume-oid."
-                   << std::endl;
-        return false;
-    }
-    args.volume_object_id = resolved.object_id;
-    args.incompatible_features = resolved.incompatible_features;
-    std::wcerr << L"[FsHost] Resolved volume '" << args.volume
-               << L"' to object ID " << resolved.object_id << L"." << std::endl;
-    return true;
-}
-
 bool IsCanonicalNonzeroDecimal(const std::wstring& value)
 {
     return !value.empty() && value.front() >= L'1' && value.front() <= L'9' &&
         std::all_of(value.begin(), value.end(), [](wchar_t ch) { return ch >= L'0' && ch <= L'9'; });
 }
-
-bool ValidateRawSnapshotHardwareArguments(const RawSnapshotHardwareArguments& a)
-{
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    using namespace apfsaccess::rw;
-    const auto vendor = WideToUtf8(a.vendor), product = WideToUtf8(a.product), serial = WideToUtf8(a.serial);
-    return raw_snapshot_detail::KnownBus(a.bus_type) &&
-        raw_snapshot_detail::CanonicalText(vendor) && raw_snapshot_detail::NonGenericText(vendor) &&
-        raw_snapshot_detail::CanonicalText(product) && raw_snapshot_detail::NonGenericText(product) &&
-        ((serial.size() >= 4 && !a.vpd_type && raw_snapshot_detail::CanonicalText(serial) &&
-            raw_snapshot_detail::NonGenericText(serial)) ||
-         (serial.empty() && (a.vpd_type == StorageIdTypeEUI64 || a.vpd_type == StorageIdTypeFCPHName)));
-#else
-    return false;
-#endif
-}
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-apfsaccess::rw::RawHardwareQualification BuildRawSnapshotHardwareQualification(const RawSnapshotHardwareArguments& a)
-{
-    apfsaccess::rw::RawHardwareQualification q;
-    if (!ValidateRawSnapshotHardwareArguments(a)) return q;
-    q.kind = a.serial.empty() ? apfsaccess::rw::RawHardwareIdentityKind::QualifiedDeviceVpd :
-        apfsaccess::rw::RawHardwareIdentityKind::QualifiedSerialTuple;
-    q.bus_type = a.bus_type;
-    q.vendor = WideToUtf8(a.vendor);
-    q.product = WideToUtf8(a.product);
-    q.qualified_serial = WideToUtf8(a.serial);
-    q.qualified_vpd_type = a.vpd_type;
-    return q;
-}
-#endif
 
 bool IsValidSnapshotName(const std::wstring& value)
 {
@@ -30197,29 +26549,26 @@ bool IsValidSnapshotName(const std::wstring& value)
 
 bool ValidateSnapshotArguments(const Arguments& a)
 {
-    // Ordinary drive-absolute local image only. The stable device opener also
-    // verifies the final handle and refuses reparse/network/device targets.
-    // Exactly one historical selector: XID or name (never both, never neither).
+    // A whole drive, or an ordinary image file with its full local path.
+    // Exactly one way to name the snapshot: its number or its name.
     const auto& p = a.device;
     const bool local_image = p.size() > 3 &&
         ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
         p[1] == L':' && (p[2] == L'\\' || p[2] == L'/') &&
         p.find(L':', 2) == std::wstring::npos;
+    constexpr std::wstring_view drive_prefix = L"\\\\.\\PhysicalDrive";
+    const bool drive = p.starts_with(drive_prefix) && p.size() > drive_prefix.size() && p.size() <= drive_prefix.size() + 4 &&
+        std::all_of(p.begin() + drive_prefix.size(), p.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; });
     return (a.snapshot_xid != 0) != (!a.snapshot_name.empty()) &&
-        local_image && a.readonly && !a.readwrite &&
+        (local_image || drive) && a.readonly && !a.readwrite &&
         IsWriteBackendMode(a.write_backend, L"Disabled") &&
         IsValidContainerId(a.container_id) && a.volume_object_id && !a.mount.empty() &&
-        a.recovery_identity.empty() && !a.allow_raw_physical_write && !a.enable_image_snapshots && !a.enable_raw_snapshots &&
-        !a.enable_retained_physical_snapshot_inventory &&
+        a.recovery_identity.empty() && !a.allow_raw_physical_write &&
         a.container_manifest.empty() && a.container_manifest_sha256.empty() &&
         a.container_control_file.empty() && a.container_control_token.empty();
 }
 
 #include "EncryptedMountArguments.h"
-#include "FusionMountArguments.h"
-#include "SystemDataMountArguments.h"
-#include "BackupImageMountArguments.h"
-#include "BackupHeldMountArguments.h"
 
 bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
 {
@@ -30234,32 +26583,11 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
         std::wstring option(arg);
         std::transform(option.begin(), option.end(), option.begin(), towlower);
         if (!seen_options.insert(option).second) duplicate_option = true;
-        if (option == L"--system-data-image") a.system_data.enabled = true;
-        else if (option.starts_with(L"--system-data-"))
-        {
-            if (!ParseSystemDataOption(option, NextArgValue(i, argc, argv), a.system_data)) return false;
-        }
-        else if (option == L"--fusion-images") a.fusion.enabled = true;
-        else if (option.starts_with(L"--fusion-"))
-        {
-            if (!ParseFusionOption(option, NextArgValue(i, argc, argv), a.fusion)) return false;
-        }
-        else if (option == L"--encrypted-image") a.encrypted.enabled = true;
+        if (option == L"--encrypted-image") a.encrypted.enabled = true;
         else if (option.starts_with(L"--encrypted-"))
         {
             if (!ParseEncryptedOption(option, NextArgValue(i, argc, argv), a.encrypted)) return false;
         }
-        else if (option == L"--enable-backup-held-writes") a.backup_held.enabled = true;
-        else if (option.starts_with(L"--backup-held-"))
-        {
-            if (!ParseBackupHeldOption(option, NextArgValue(i, argc, argv), a.backup_held)) return false;
-        }
-        else if (option == L"--enable-backup-image-writes") a.backup_image.enabled = true;
-        else if (option.starts_with(L"--backup-"))
-        {
-            if (!ParseBackupImageOption(option, NextArgValue(i, argc, argv), a.backup_image)) return false;
-        }
-        else if (IsOption(arg, L"--standard-stdio")) a.standard_stdio = true;
         else if (IsOption(arg, L"--device")) a.device = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--snapshot-xid"))
         {
@@ -30286,7 +26614,6 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
         else if (IsOption(arg, L"--startup-gate-file")) a.startup_gate_file = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--startup-gate-token")) a.startup_gate_token = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--status-file")) a.status_file = NextArgValue(i, argc, argv);
-        else if (IsOption(arg, L"--management-journal-directory")) a.management_journal_directory = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--parent-pid"))
         {
             try
@@ -30367,46 +26694,8 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
         else if (IsOption(arg, L"--write-max-dirty-transactions")) { try { a.write_max_dirty_transactions = std::max(1, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
         else if (IsOption(arg, L"--write-recovery-policy")) a.write_recovery_policy = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--write-crash-replay-mode")) a.write_crash_replay_mode = NextArgValue(i, argc, argv);
-        else if (IsOption(arg, L"--write-require-canonical-commit")) a.write_require_canonical_commit = ParseBoolToken(NextArgValue(i, argc, argv), true);
         else if (IsOption(arg, L"--write-integrity-check-on-mount")) a.write_integrity_check_on_mount = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--allow-legacy-scaffold-for-fixtures")) a.allow_legacy_scaffold_for_fixtures = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--write-disallow-scaffold-commit-on-non-fixture")) a.write_disallow_scaffold_commit_on_non_fixture = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--write-reject-scaffold-replay-blob-on-non-fixture")) a.write_reject_scaffold_replay_blob_on_non_fixture = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--write-require-canonical-replay-candidate-on-non-fixture")) a.write_require_canonical_replay_candidate_on_non_fixture = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--validation-crash-fault-passes")) { try { a.validation_crash_fault_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-crash-stage-matrix-passes")) { try { a.validation_crash_stage_matrix_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-hardware-pilot-passes")) { try { a.validation_hardware_pilot_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-hot-unplug-passes")) { try { a.validation_hot_unplug_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-macos-validation-passes")) { try { a.validation_macos_validation_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-macos-consistency-passes")) { try { a.validation_macos_consistency_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-power-loss-replay-passes")) { try { a.validation_power_loss_replay_passes = std::max(0, std::stoi(NextArgValue(i, argc, argv))); } catch (...) { return false; } }
-        else if (IsOption(arg, L"--validation-power-loss-pass-verified")) a.validation_power_loss_pass_verified = ParseBoolToken(NextArgValue(i, argc, argv), true);
-        else if (IsOption(arg, L"--validation-last-validated-utc")) a.validation_last_validated_utc = NextArgValue(i, argc, argv);
-        else if (IsOption(arg, L"--validation-last-profile-id")) a.validation_last_profile_id = NextArgValue(i, argc, argv);
         else if (IsOption(arg, L"--allow-raw-physical-write")) a.allow_raw_physical_write = true;
-        else if (IsOption(arg, L"--enable-image-snapshots")) a.enable_image_snapshots = true;
-        else if (IsOption(arg, L"--enable-raw-snapshots")) a.enable_raw_snapshots = true;
-        else if (option.starts_with(L"--raw-snapshot-qualified-"))
-        {
-            const auto value = NextArgValue(i, argc, argv);
-            if (option == L"--raw-snapshot-qualified-vendor") a.raw_snapshot_hardware.vendor = value;
-            else if (option == L"--raw-snapshot-qualified-product") a.raw_snapshot_hardware.product = value;
-            else if (option == L"--raw-snapshot-qualified-serial") a.raw_snapshot_hardware.serial = value;
-            else if (option == L"--raw-snapshot-qualified-bus" || option == L"--raw-snapshot-qualified-vpd-type")
-            {
-                if (!IsCanonicalNonzeroDecimal(value)) return false;
-                try
-                {
-                    const auto number = std::stoull(value);
-                    if (number > UINT32_MAX) return false;
-                    if (option == L"--raw-snapshot-qualified-bus") a.raw_snapshot_hardware.bus_type = static_cast<std::uint32_t>(number);
-                    else a.raw_snapshot_hardware.vpd_type = static_cast<std::uint32_t>(number);
-                }
-                catch (...) { return false; }
-            }
-            else return false;
-        }
-        else if (IsOption(arg, L"--enable-retained-physical-snapshot-inventory")) a.enable_retained_physical_snapshot_inventory = true;
         else if (IsOption(arg, L"--session-drive")) a.session_drive = true;
         else unknown_option = true;
     }
@@ -30417,27 +26706,6 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
         a.mount = std::wstring(1, static_cast<wchar_t>(towupper(a.mount[0]))) + L":";
     }
     bool has_mode = a.readonly || a.readwrite;
-    if (a.backup_image.enabled)
-    {
-        if (unknown_option || duplicate_option || !canonical_selectors || !ValidateBackupImageArguments(a)) return false;
-    }
-    else for (const auto& option : seen_options)
-        if (option.starts_with(L"--backup-") && !option.starts_with(L"--backup-held-")) return false;
-    if (a.backup_held.enabled)
-    {
-        if (unknown_option || duplicate_option || !canonical_selectors || !ValidateBackupHeldArguments(a)) return false;
-    }
-    else for (const auto& option : seen_options) if (option.starts_with(L"--backup-held-")) return false;
-    if (a.system_data.enabled)
-    {
-        if (unknown_option || duplicate_option || !canonical_selectors || !ValidateSystemDataArguments(a)) return false;
-    }
-    else for (const auto& option : seen_options) if (option.starts_with(L"--system-data-")) return false;
-    if (a.fusion.enabled)
-    {
-        if (unknown_option || duplicate_option || !canonical_selectors || !ValidateFusionArguments(a)) return false;
-    }
-    else for (const auto& option : seen_options) if (option.starts_with(L"--fusion-")) return false;
     if (a.encrypted.enabled)
     {
         if (unknown_option || duplicate_option || !canonical_selectors || !ValidateEncryptedArguments(a)) return false;
@@ -30445,31 +26713,6 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
     else for (const auto& option : seen_options) if (option.starts_with(L"--encrypted-")) return false;
     if (snapshot_seen && (unknown_option || duplicate_option || !canonical_selectors || !ValidateSnapshotArguments(a))) return false;
     const bool manifest_mode = !a.container_manifest.empty();
-    if (a.standard_stdio && (unknown_option || duplicate_option || !canonical_selectors ||
-        manifest_mode || a.readonly || !a.readwrite || !IsWriteBackendMode(a.write_backend, L"Native") ||
-        !a.write_require_canonical_commit || a.allow_raw_physical_write ||
-        a.encrypted.enabled || a.fusion.enabled || a.system_data.enabled || a.backup_image.enabled ||
-        a.snapshot_xid || !a.snapshot_name.empty() || a.volume_object_id == 0 || a.container_id.empty() ||
-        a.enable_image_snapshots || a.enable_raw_snapshots || a.enable_retained_physical_snapshot_inventory ||
-        a.management_journal_directory.empty())) return false;
-    if (a.enable_raw_snapshots &&
-        seen_options.contains(L"--raw-snapshot-qualified-serial") ==
-            seen_options.contains(L"--raw-snapshot-qualified-vpd-type")) return false;
-    if (a.enable_image_snapshots && (unknown_option || duplicate_option ||
-        !manifest_mode || !a.readwrite || a.readonly || a.allow_raw_physical_write || a.enable_raw_snapshots ||
-        a.encrypted.enabled || a.fusion.enabled || snapshot_seen ||
-        !IsWriteBackendMode(a.write_backend, L"Native") || !a.write_require_canonical_commit)) return false;
-    if (a.enable_raw_snapshots && (unknown_option || duplicate_option || !canonical_selectors ||
-        !manifest_mode || !a.readwrite || a.readonly || !a.allow_raw_physical_write || a.enable_image_snapshots ||
-        a.encrypted.enabled || a.fusion.enabled || snapshot_seen ||
-        !IsWriteBackendMode(a.write_backend, L"Native") || !a.write_require_canonical_commit ||
-        !ValidateRawSnapshotHardwareArguments(a.raw_snapshot_hardware))) return false;
-    if (!a.enable_raw_snapshots && std::any_of(seen_options.begin(), seen_options.end(),
-        [](const auto& option) { return option.starts_with(L"--raw-snapshot-qualified-"); })) return false;
-    if (a.enable_retained_physical_snapshot_inventory && (unknown_option || duplicate_option ||
-        !manifest_mode || !a.readwrite || a.readonly || !a.allow_raw_physical_write || a.enable_image_snapshots ||
-        a.encrypted.enabled || a.fusion.enabled || snapshot_seen ||
-        !IsWriteBackendMode(a.write_backend, L"Native") || !a.write_require_canonical_commit)) return false;
     if (manifest_mode)
     {
         // Container sessions carry their own device/volume/mount/OID
@@ -30495,8 +26738,8 @@ bool ParseArgs(int argc, wchar_t** argv, Arguments& a)
     return a.container_manifest_sha256.empty() &&
            a.container_control_file.empty() &&
            a.container_control_token.empty() &&
-           (!a.device.empty() || a.fusion.enabled) &&
-           (!a.volume.empty() || a.snapshot_xid != 0 || !a.snapshot_name.empty() || a.encrypted.enabled || a.fusion.enabled || a.system_data.enabled || a.backup_image.enabled) &&
+           !a.device.empty() &&
+           (!a.volume.empty() || a.snapshot_xid != 0 || !a.snapshot_name.empty() || a.encrypted.enabled) &&
            !a.mount.empty() &&
            a.parent_pid != 0 &&
            !a.lifetime_file.empty() &&
@@ -30648,7 +26891,6 @@ void NotifyShellDriveRemoved(const std::wstring& mount)
     QueueShellDriveRefresh();
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 std::optional<std::uint64_t> ResolveCleanRecoveryCheckpointXid(
     std::optional<std::uint64_t> committed_xid,
     std::optional<std::uint64_t> checkpoint_xid)
@@ -30815,14 +27057,12 @@ void RefreshReportedVolumeInfoFromMetadata(MountContext& ctx)
     }
 }
 
-#endif
-
 void PrintUsage()
 {
     std::wcerr << L"Live image snapshots: --enable-image-snapshots with a writable Native container manifest; requires an ordinary local image, canonical writer, complete checkpoint census, and owned journals." << std::endl;
     std::wcerr << L"Encrypted image: --encrypted-image --readonly --device <absolute-local-image> --device-offset <bytes> --encrypted-store-size <bytes> --encrypted-source-id <exact-leased-file-id> --container-id <hex32> --volume-oid <id> --encrypted-volume-uuid <hex32> --encrypted-user-uuid <hex32> --encrypted-checkpoint-xid <xid> --encrypted-container-bag-oid <oid> --encrypted-container-bag-xid <xid> --encrypted-volume-bag-oid <oid> --encrypted-volume-bag-xid <xid> --encrypted-bag-length <includes-header|entries-only> --mount <path> plus parent/lifetime/startup-gate/status controls. Credential: protected parent byte-pipe stdin, APC1 + LE32 length (1..1024) + exact non-NUL bytes + EOF within 5 seconds; no password arguments." << std::endl;
     std::wcerr << L"Snapshot: --snapshot-xid <canonical-nonzero-decimal> --device <absolute-local-image> --container-id <32-lower-hex> --volume-oid <nonzero-id> --readonly --mount <path> (same parent/lifetime/startup-gate controls required). Optional --volume must match exactly. Image lease excludes writers and replacement; historical free capacity is unknown." << std::endl;
-    std::wcerr << L"Usage: ApfsAccess.FsHost --device <path> [--device-offset <bytes>] --volume <name-or-id> [--volume-oid <nonzero-id>] [--recovery-identity <immutable-id>] --mount <X:|directory> [--session-drive] (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> [--status-file <file>] [--write-backend <Disabled|Overlay|Native>] [--write-safety-level <mode>] [--write-commit-timeout <seconds>] [--winfsp-teardown-timeout-ms <1..60000>] [--write-max-dirty-transactions <count>] [--write-recovery-policy <mode>] [--write-crash-replay-mode <FailClosed|ReplayIfSafe>] [--write-require-canonical-commit <true|false>] [--write-integrity-check-on-mount <true|false>] [--allow-legacy-scaffold-for-fixtures <true|false>] [--write-disallow-scaffold-commit-on-non-fixture <true|false>] [--write-reject-scaffold-replay-blob-on-non-fixture <true|false>] [--write-require-canonical-replay-candidate-on-non-fixture <true|false>] [--validation-crash-fault-passes <count>] [--validation-crash-stage-matrix-passes <count>] [--validation-hardware-pilot-passes <count>] [--validation-hot-unplug-passes <count>] [--validation-macos-validation-passes <count>] [--validation-macos-consistency-passes <count>] [--validation-power-loss-replay-passes <count>] [--validation-power-loss-pass-verified <true|false>] [--validation-last-validated-utc <iso-8601>] [--validation-last-profile-id <id>] [--allow-raw-physical-write]" << std::endl;
+    std::wcerr << L"Usage: ApfsAccess.FsHost --device <path> [--device-offset <bytes>] --volume <name-or-id> [--volume-oid <nonzero-id>] [--recovery-identity <immutable-id>] --mount <X:|directory> [--session-drive] (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> [--status-file <file>] [--write-backend <Disabled|Overlay|Native>] [--write-safety-level <mode>] [--write-commit-timeout <seconds>] [--winfsp-teardown-timeout-ms <1..60000>] [--write-max-dirty-transactions <count>] [--write-recovery-policy <mode>] [--write-crash-replay-mode <FailClosed|ReplayIfSafe>] [--write-integrity-check-on-mount <true|false>] [--allow-raw-physical-write]" << std::endl;
     std::wcerr << L"   or: ApfsAccess.FsHost --container-manifest <checksummed-json> --container-manifest-sha256 <sha256> --container-control-file <file> --container-control-token <sha256-token> (--readonly|--readwrite) --parent-pid <pid> --lifetime-file <file> --startup-gate-file <file> --startup-gate-token <token> --status-file <file> [write options as above]" << std::endl;
 }
 
@@ -30933,7 +27173,6 @@ BOOL WINAPI CtrlHandler(DWORD type)
 }
 } // namespace
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 apfsaccess::rw::MetadataStore::VolumeContext BuildMetadataStoreVolumeContext(
     const Arguments& args)
 {
@@ -30947,31 +27186,21 @@ apfsaccess::rw::MetadataStore::VolumeContext BuildMetadataStoreVolumeContext(
     context.allow_raw_device_canonical_commit = args.allow_raw_physical_write;
     context.integrity_check_on_mount = args.write_integrity_check_on_mount;
     context.crash_replay_mode = args.write_crash_replay_mode;
-    context.allow_legacy_scaffold_for_fixtures = args.allow_legacy_scaffold_for_fixtures;
-    context.disallow_scaffold_commit_on_non_fixture =
-        args.write_disallow_scaffold_commit_on_non_fixture;
-    context.reject_scaffold_replay_blob_on_non_fixture =
-        args.write_reject_scaffold_replay_blob_on_non_fixture;
-    context.require_canonical_replay_candidate_on_non_fixture =
-        args.write_require_canonical_replay_candidate_on_non_fixture;
     context.device_offset_bytes = args.device_offset_bytes;
     context.volume_object_id = args.volume_object_id;
     context.incompatible_features = args.incompatible_features;
-    context.allow_native_snapshot_runtime = args.backup_image.enabled || args.backup_held.enabled;
     return context;
 }
 
 #include "NativeSnapshotMount.h"
 #include "EncryptedMountAdapter.h"
 #include "EncryptedWriteMountAdapter.h"
-#include "FusionMountAdapter.h"
-#include "SystemDataMountAdapter.h"
 
 const char* ClosedEncryptedStartupStage(const char* stage) noexcept
 {
     constexpr const char* allowed[] = {
         "Arguments", "ImageLease", "SourceBinding", "StoreCheckpointBinding", "VolumeBinding",
-        "ExclusiveRuntime", "ExactSourceSelection", "Credential", "Unlock", "ExactKeybagSelection",
+        "ExclusiveRuntime", "ExactSourceSelection", "Credential", "Unlock", "ExactKeybagSelection", "CannotChange",
         "Namespace", "NamePolicy", "PipeRequired", "ParentPipeRequired", "UnprotectedPipe", "InvalidFrame",
         "TruncatedFrame", "OversizedFrame", "Timeout", "Cancelled", "ReadFailure", "SecureAllocationFailed",
         "CredentialFailure"
@@ -31004,46 +27233,6 @@ bool BuildManifestVolumeArgs(
 {
     out_volumes.clear();
     out_error.clear();
-    if (process_args.enable_raw_snapshots &&
-        (!process_args.allow_raw_physical_write || process_args.enable_image_snapshots ||
-         !ValidateRawSnapshotHardwareArguments(process_args.raw_snapshot_hardware) ||
-         !IsRawPhysicalDevicePath(Utf8ToWide(manifest.device_path)) ||
-         process_args.encrypted.enabled || process_args.fusion.enabled ||
-         !process_args.readwrite || process_args.readonly ||
-         !IsWriteBackendMode(process_args.write_backend, L"Native") ||
-         !process_args.write_require_canonical_commit || manifest.volumes.empty() ||
-         std::any_of(manifest.volumes.begin(), manifest.volumes.end(), [](const auto& v) {
-             return !v.requested_write || !IsValidRecoveryIdentity(Utf8ToWide(v.recovery_identity));
-         })))
-    {
-        out_error = L"RawSnapshotRuntimeProfileRequired";
-        return false;
-    }
-    if (process_args.enable_retained_physical_snapshot_inventory &&
-        (!process_args.allow_raw_physical_write || process_args.enable_image_snapshots ||
-         !IsRawPhysicalDevicePath(Utf8ToWide(manifest.device_path)) ||
-         process_args.encrypted.enabled || process_args.fusion.enabled ||
-         !process_args.readwrite || !IsWriteBackendMode(process_args.write_backend, L"Native") ||
-         !process_args.write_require_canonical_commit ||
-         std::any_of(manifest.volumes.begin(), manifest.volumes.end(), [](const auto& v) { return !v.requested_write; })))
-    {
-        out_error = L"PhysicalSnapshotInventoryProfileRequired";
-        return false;
-    }
-    if (process_args.enable_image_snapshots)
-    {
-        const auto path = Utf8ToWide(manifest.device_path);
-        if (path.size() < 4 || !std::iswalpha(path[0]) || path[1] != L':' ||
-            (path[2] != L'\\' && path[2] != L'/') || path.find(L':', 2) != std::wstring::npos ||
-            manifest.device_offset_bytes != 0 || process_args.allow_raw_physical_write ||
-            process_args.encrypted.enabled || process_args.fusion.enabled ||
-            !process_args.readwrite || !IsWriteBackendMode(process_args.write_backend, L"Native") ||
-            !process_args.write_require_canonical_commit)
-        {
-            out_error = L"ImageSnapshotProfileRequired";
-            return false;
-        }
-    }
     for (const auto& entry : manifest.volumes)
     {
         Arguments vol = process_args;
@@ -31080,14 +27269,6 @@ bool BuildManifestVolumeArgs(
         out_error = L"Container manifest carries no volumes.";
         return false;
     }
-    for (auto& vol : out_volumes)
-    {
-        // Canonical safety follows each volume's own device (a manifest may
-        // mix fixture-backed development volumes with real media); the
-        // process-level device is empty in manifest mode and must not force
-        // every volume strict.
-        ApplyNonFixtureCanonicalSafetyOverrides(vol);
-    }
     return true;
 }
 
@@ -31107,38 +27288,8 @@ bool MountManifestSession(
     session.mount_point = WideToUtf8(args.mount);
     session.requested_write = args.readwrite;
     session.recovery_identity = WideToUtf8(args.recovery_identity);
-    session.use_canonical_transaction = RequiresCanonicalMutationGate(args);
+    session.use_canonical_transaction = true;
     session.metadata_context = BuildMetadataStoreVolumeContext(args);
-    if (args.enable_retained_physical_snapshot_inventory || args.enable_raw_snapshots)
-    {
-        const auto& device = coordinator.Device();
-        if (!args.allow_raw_physical_write || args.enable_image_snapshots || args.encrypted.enabled ||
-            args.fusion.enabled || args.snapshot_xid || !args.snapshot_name.empty() || !args.readwrite ||
-            !session.use_canonical_transaction || device.Path() != args.device ||
-            device.BaseOffsetBytes() != args.device_offset_bytes || !device.IsRawWriterAccepted() ||
-            !device.HasWriteHandle() || !device.RawWriteLimitBytes() || device.RawWriterIdentity().empty() ||
-            !session.metadata_context.allow_raw_device_canonical_commit || !coordinator.CheckpointCensusRequired())
-        {
-            out_error = L"PhysicalSnapshotInventoryOwnerRequired";
-            return false;
-        }
-        session.metadata_context.allow_native_snapshot_runtime = args.enable_raw_snapshots;
-    }
-    if (args.enable_image_snapshots)
-    {
-        apfsaccess::rw::BlockDevice::StableImageIdentity identity{};
-        const auto& device = coordinator.Device();
-        if (args.allow_raw_physical_write || args.encrypted.enabled || args.fusion.enabled ||
-            args.snapshot_xid || !args.snapshot_name.empty() || !session.use_canonical_transaction ||
-            device.BaseOffsetBytes() != 0 || device.IsRawWriterAccepted() ||
-            !device.HasWriteHandle() || !device.QueryHeldImageIdentity(identity) ||
-            !coordinator.CheckpointCensusRequired())
-        {
-            out_error = L"ImageSnapshotOwnerRequired";
-            return false;
-        }
-        session.metadata_context.allow_native_snapshot_runtime = args.readwrite;
-    }
     std::string mount_error;
     if (!coordinator.MountVolume(session, mount_error))
     {
@@ -31201,13 +27352,18 @@ bool InitializeManifestCheckpointCensus(
         session->container_session_contexts.clear();
         for (const auto& sibling : sessions) session->container_session_contexts.push_back(sibling.get());
     }
+    ShareMutationGate(sessions.empty() ? std::vector<MountContext*>{} : sessions.front()->container_session_contexts);
     return true;
 }
 
+// At startup every volume must have finished its recovery. When a dormant volume joins later, the
+// volumes already in use may hold saves that are still on their way: the census follows those like
+// for any two mounted volumes, so only the dormant ones must be clean.
 bool ValidateManifestCensusAfterRecovery(
     apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const std::vector<std::unique_ptr<MountContext>>& contexts, std::string& error)
+    const std::vector<std::unique_ptr<MountContext>>& contexts, std::string& error, bool joining = false)
 {
+    const auto may_have_pending_saves = [&](const MountContext& ctx) { return joining && ctx.args.initially_active; };
     if (!coordinator.CheckpointCensusRequired() || std::none_of(contexts.begin(), contexts.end(),
         [](const auto& context) { return context && !context->args.initially_active; })) return true;
     for (const auto& context : contexts)
@@ -31215,9 +27371,9 @@ bool ValidateManifestCensusAfterRecovery(
         const auto& ctx = *context;
         const auto marks = ctx.tx_manager ? ctx.tx_manager->Watermarks() :
             apfsaccess::rw::TransactionManager::DurabilityWatermarks{};
-        if (!ctx.tx_manager || !ctx.tx_manager->RecoveryStateValid() ||
-            ctx.tx_manager->HasUnappliedAcceptedWork() || HasBlockedRecoveryEvidence(ctx) ||
-            marks.accepted_sequence != marks.apfs_durable_sequence || marks.apfs_durable_sequence != marks.cleanup_sequence ||
+        const bool settled = may_have_pending_saves(ctx) || (ctx.tx_manager && !ctx.tx_manager->HasUnappliedAcceptedWork() &&
+            marks.accepted_sequence == marks.apfs_durable_sequence && marks.apfs_durable_sequence == marks.cleanup_sequence);
+        if (!ctx.tx_manager || !ctx.tx_manager->RecoveryStateValid() || !settled || HasBlockedRecoveryEvidence(ctx) ||
             (ctx.payload_spool && ctx.payload_spool->RecoveryRequired()) ||
             (ctx.metadata_store && ctx.metadata_store->IsRecoveryRequired()) ||
             (!ctx.args.initially_active && (ctx.write_degraded || !ctx.native_write_enabled || ctx.recovery_active)))
@@ -31228,7 +27384,8 @@ bool ValidateManifestCensusAfterRecovery(
         }
     }
     for (const auto& entry : coordinator.CheckpointCensusSnapshot())
-        if (entry.unapplied_accepted_work)
+        if (entry.unapplied_accepted_work && std::none_of(contexts.begin(), contexts.end(), [&](const auto& context) {
+                return context->container_volume_oid == entry.volume_object_id && may_have_pending_saves(*context); }))
         {
             error = "CheckpointCensusPeerRecoveryUnresolved: oid=" + std::to_string(entry.volume_object_id);
             return false;
@@ -31322,430 +27479,12 @@ void WriteContainerCommitDiagnosticsJson(std::ostream& json,
          << ",\"recoveryReloadAttempts\":" << counters.recovery_reload_attempts << "}";
 }
 
+namespace {
+}
+
 // {containerUuid, ownerPid, ownerStartFileTimeUtc, leaseHeld, checkpointXid,
 //  volumes:[{objectId, canonicalId, mounted, ready, writable,
 //  recoveryIdentity}]}. canonicalId is apfs-vol:<uuid>:<oid>.
-struct LiveSnapshotInventory
-{
-    apfsaccess::catalog::ApfsSnapshotScope scope;
-    std::vector<apfsaccess::catalog::ApfsSnapshotInfo> snapshots;
-};
-
-#include "NativePhysicalSnapshotInventory.h"
-
-struct LiveVolumeVerificationScope;
-bool InspectPhysicalSnapshotInventory(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator, LiveSnapshotInventory* inventory,
-    std::string& error, const LiveVolumeVerificationScope* expected);
-
-// Same host lock order as native publication, followed by coordinator inspection.
-struct SnapshotControlLocks
-{
-    std::vector<std::unique_lock<std::mutex>> commits, metadata, journals;
-    std::vector<std::unique_lock<std::shared_mutex>> reads;
-    bool acquired = false;
-    bool contended = false;
-    explicit SnapshotControlLocks(MountContext& ctx, bool full_host = false)
-    {
-        // Recovery retains its existing selected-session gates and journal lock.
-        if (!full_host)
-        {
-            commits.emplace_back(ctx.commit_mutex);
-            reads.emplace_back(ctx.committed_read_gate);
-            metadata.emplace_back(ctx.metadata_mutex);
-            acquired = true;
-            return;
-        }
-        auto sessions = ctx.container_session_contexts;
-        if (sessions.empty() || sessions.size() > 100 ||
-            std::find(sessions.begin(), sessions.end(), &ctx) == sessions.end()) return;
-        for (auto* peer : sessions) if (!peer || peer->container_coordinator != ctx.container_coordinator) return;
-        std::sort(sessions.begin(), sessions.end(), [](const auto* a, const auto* b) { return a->container_volume_oid < b->container_volume_oid; });
-        for (std::size_t i = 0; i < sessions.size(); ++i)
-            if (!sessions[i]->container_volume_oid || (i && sessions[i - 1]->container_volume_oid == sessions[i]->container_volume_oid)) return;
-        for (auto* peer : sessions) { commits.emplace_back(peer->commit_mutex, std::try_to_lock); if (!commits.back().owns_lock()) { contended = true; return; } }
-        for (auto* peer : sessions) { reads.emplace_back(peer->committed_read_gate, std::try_to_lock); if (!reads.back().owns_lock()) { contended = true; return; } }
-        for (auto* peer : sessions) { metadata.emplace_back(peer->metadata_mutex, std::try_to_lock); if (!metadata.back().owns_lock()) { contended = true; return; } }
-        for (auto* peer : sessions) { journals.emplace_back(peer->tx_mutex, std::try_to_lock); if (!journals.back().owns_lock()) { contended = true; return; } }
-        acquired = true;
-    }
-};
-
-bool InspectImageSnapshotSession(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    LiveSnapshotInventory* inventory, std::string& error, bool accepted_replay = false, bool published_readonly = false)
-{
-    if (inventory) *inventory = {};
-    error = "SnapshotImageSessionRequired";
-    if (!ctx.args.enable_image_snapshots || ctx.args.allow_raw_physical_write ||
-        ctx.args.encrypted.enabled || ctx.args.fusion.enabled || ctx.args.snapshot_xid ||
-        !ctx.args.snapshot_name.empty() || ctx.container_coordinator != &coordinator ||
-        !ctx.container_volume_oid || ctx.args.volume_object_id != ctx.container_volume_oid ||
-        !ctx.args.readwrite || !IsWriteBackendMode(ctx.args.write_backend, L"Native") ||
-        !RequiresCanonicalMutationGate(ctx.args) || !ctx.tx_manager || ctx.tx_journal_file.empty()) return false;
-    if (!apfsaccess::rw::VerifySnapshotRecoveryOwner(coordinator, ctx.container_volume_oid,
-        *ctx.tx_manager, ctx.tx_journal_file.wstring(), error)) return false;
-    if (published_readonly)
-    {
-        const auto census = coordinator.CheckpointCensusSnapshot();
-        if (census.empty() || census.size() > 100 || census.size() != ctx.container_session_contexts.size()) return false;
-        for (const auto& entry : census)
-        {
-            const auto peer = std::find_if(ctx.container_session_contexts.begin(), ctx.container_session_contexts.end(),
-                [&](const auto* c) { return c && c->container_volume_oid == entry.volume_object_id; });
-            if (peer == ctx.container_session_contexts.end() || entry.unapplied_accepted_work) return false;
-            const auto& c = **peer;
-            if (c.container_coordinator != &coordinator || c.args.volume_object_id != c.container_volume_oid ||
-                c.recovery_active || c.write_degraded || !c.tx_manager || c.tx_journal_file.empty() ||
-                !apfsaccess::rw::VerifySnapshotRecoveryOwner(coordinator, c.container_volume_oid,
-                    *c.tx_manager, c.tx_journal_file.wstring(), error) || !c.tx_manager->ValidatedCleanJournalGeneration())
-            { if (error.empty()) error = "SnapshotCleanPeerJournalRequired"; return false; }
-        }
-    }
-    LiveSnapshotInventory result;
-    const auto inspect = [&](const apfsaccess::rw::MetadataStore& store,
-        const apfsaccess::catalog::AppleCheckpointView& published, std::string& detail)
-        {
-            detail = "SnapshotImageSessionRequired";
-            const auto& device = store.Device();
-            apfsaccess::rw::BlockDevice::StableImageIdentity held{};
-            const auto* cp = &published;
-            if (&store != ctx.metadata_store || !store.Context().allow_native_snapshot_runtime ||
-                store.IsImmutableSnapshotView() || !device.HasWriteHandle() ||
-                device.Path() != ctx.args.device || device.IsRawWriterAccepted() || device.BaseOffsetBytes() != 0 ||
-                !device.QueryHeldImageIdentity(held) || !cp ||
-                cp->container.superblock.uuid_hex != WideToUtf8(ctx.args.container_id)) return false;
-            const auto volume = std::find_if(cp->volumes.begin(), cp->volumes.end(),
-                [&](const auto& v) { return v.superblock.object_id == ctx.container_volume_oid; });
-            if (volume == cp->volumes.end() ||
-                !apfsaccess::rw::CheckAppleVolumeWriteFeatures(cp->container.superblock, volume->superblock, detail)) return false;
-            const auto& nx = cp->container.superblock;
-            if (!nx.block_size || nx.block_count > held.size_bytes / nx.block_size ||
-                nx.block_count * nx.block_size != device.GetGeometry().total_bytes) return false;
-            result.scope = {0, device.GetGeometry().total_bytes, nx.uuid_hex,
-                volume->superblock.uuid_hex, ctx.container_volume_oid, nx.xid};
-            detail.clear();
-            if (inventory && (!apfsaccess::catalog::ApfsSnapshotStore::Enumerate(
-                SnapshotLeaseSource(device), result.scope, result.snapshots, detail))) return false;
-            if (result.snapshots.size() > 64) { detail = "SnapshotInventoryBound"; return false; }
-            return true;
-        };
-    const bool ok = published_readonly ? coordinator.InspectPublishedCheckpointForVerification(ctx.container_volume_oid, inspect, error) :
-        coordinator.InspectCurrentSession(ctx.container_volume_oid, [&](const auto& store, auto& detail) {
-            const auto* cp = store.AuthoritativeAppleCheckpointView();
-            return cp && inspect(store, *cp, detail);
-        }, error, accepted_replay);
-    if (ok && inventory) *inventory = std::move(result);
-    return ok;
-}
-
-struct SnapshotControlCapabilities { bool inventory = false; bool mutation = false; std::string refusal; };
-
-namespace {
-#include "NativeSnapshotRecoveryHost.h"
-#include "NativeRawSnapshotStartupHost.h"
-}
-
-bool InspectRawSnapshotHost(MountContext&, apfsaccess::catalog::ContainerMountCoordinator&,
-    LiveSnapshotInventory*, std::string&);
-bool AdmitRawSnapshotHostRecovery(MountContext&, apfsaccess::catalog::ContainerMountCoordinator&,
-    std::string&);
-
-SnapshotControlCapabilities GetSnapshotControlCapabilities(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator)
-{
-    SnapshotControlCapabilities capabilities;
-    if (!ctx.args.enable_image_snapshots && !ctx.args.enable_retained_physical_snapshot_inventory && !ctx.args.enable_raw_snapshots)
-    { capabilities.refusal = "SnapshotImageOptionRequired"; return capabilities; }
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) { capabilities.refusal = locks.contended ? "SnapshotControlBusy" : "SnapshotControlPeersInvalid"; return capabilities; }
-    std::string error;
-    capabilities.inventory = ctx.args.enable_raw_snapshots
-        ? InspectRawSnapshotHost(ctx, coordinator, nullptr, error)
-        : ctx.args.enable_retained_physical_snapshot_inventory
-        ? InspectPhysicalSnapshotInventory(ctx, coordinator, nullptr, error, nullptr)
-        : InspectImageSnapshotSession(ctx, coordinator, nullptr, error, false, true);
-    if (!capabilities.inventory) capabilities.refusal = error.empty() ? "SnapshotInspectionRefused" : error;
-    capabilities.mutation = (ctx.args.enable_raw_snapshots || (ctx.args.enable_image_snapshots && !ctx.args.allow_raw_physical_write)) &&
-        capabilities.inventory && ctx.native_write_enabled &&
-        !ctx.recovery_active && !ctx.write_degraded;
-    return capabilities;
-}
-
-bool GetSnapshotRecoveryCapability(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator)
-{
-    if (!ctx.args.enable_image_snapshots && !ctx.args.enable_raw_snapshots) return false;
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) return false;
-    std::string error;
-    if (ctx.args.enable_raw_snapshots) return AdmitRawSnapshotHostRecovery(ctx, coordinator, error);
-    RetainedSnapshotRecoveryProof proof;
-    return AdmitRetainedImageSnapshotRecovery(ctx, coordinator, proof, error);
-}
-
-struct LiveVolumeVerificationScope
-{
-    apfsaccess::catalog::ApfsSnapshotScope exact;
-    std::string source_identity;
-    std::string source_kind;
-};
-
-struct LiveVolumeVerification
-{
-    apfsaccess::catalog::VerificationReport report;
-    std::string source_kind;
-    std::uint64_t elapsed_ms = 0;
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
-    std::string response_request_id;
-    std::string serialized_response;
-};
-
-constexpr std::uint64_t kLiveVerificationTimeMs = 5000;
-constexpr std::size_t kLiveVerificationResponseBytes = 1024 * 1024;
-
-// Control runs on the serve thread, as does the raw presence monitor. Owning
-// every session's publication gates excludes writers/flushes that could probe
-// and retire the raw handle. Inspection then owns coordinator publication/drain.
-struct VolumeVerificationLocks
-{
-    std::vector<std::unique_lock<std::mutex>> commits, metadata, journals;
-    std::vector<std::unique_lock<std::shared_mutex>> reads;
-    bool acquired = false;
-    explicit VolumeVerificationLocks(MountContext& selected)
-    {
-        auto sessions = selected.container_session_contexts;
-        if (sessions.empty() || sessions.size() > 100 ||
-            std::find(sessions.begin(), sessions.end(), &selected) == sessions.end()) return;
-        for (auto* ctx : sessions) if (!ctx || ctx->container_coordinator != selected.container_coordinator) return;
-        std::sort(sessions.begin(), sessions.end(), [](const auto* a, const auto* b) {
-            return a->container_volume_oid < b->container_volume_oid;
-        });
-        for (std::size_t i = 0; i < sessions.size(); ++i)
-            if (!sessions[i]->container_volume_oid || (i && sessions[i - 1]->container_volume_oid == sessions[i]->container_volume_oid)) return;
-        for (auto* ctx : sessions) { commits.emplace_back(ctx->commit_mutex, std::try_to_lock); if (!commits.back().owns_lock()) return; }
-        for (auto* ctx : sessions) { reads.emplace_back(ctx->committed_read_gate, std::try_to_lock); if (!reads.back().owns_lock()) return; }
-        for (auto* ctx : sessions) { metadata.emplace_back(ctx->metadata_mutex, std::try_to_lock); if (!metadata.back().owns_lock()) return; }
-        for (auto* ctx : sessions) { journals.emplace_back(ctx->tx_mutex, std::try_to_lock); if (!journals.back().owns_lock()) return; }
-        acquired = true;
-    }
-};
-
-bool DescribeVolumeVerificationSource(const MountContext& ctx, const apfsaccess::rw::MetadataStore& store,
-    const apfsaccess::catalog::AppleCheckpointView& published, LiveVolumeVerificationScope& out, std::string& error)
-{
-    error = "VolumeVerificationSourceRefused";
-    out = {};
-    const auto& device = store.Device();
-    const auto* cp = &published;
-    if (&store != ctx.metadata_store || store.IsImmutableSnapshotView() ||
-        !device.HasWriteHandle() || device.Path() != ctx.args.device ||
-        device.BaseOffsetBytes() != ctx.args.device_offset_bytes ||
-        cp->container.superblock.uuid_hex != WideToUtf8(ctx.args.container_id)) return false;
-    const auto& nx = cp->container.superblock;
-    if (!nx.block_size || !nx.block_count || nx.block_count > UINT64_MAX / nx.block_size) return false;
-    const auto size = nx.block_count * nx.block_size;
-    const auto base = device.BaseOffsetBytes();
-    if (base > UINT64_MAX - size || device.GetGeometry().total_bytes < size) return false;
-    const auto volume = std::find_if(cp->volumes.begin(), cp->volumes.end(), [&](const auto& v) {
-        return v.superblock.object_id == ctx.container_volume_oid;
-    });
-    if (volume == cp->volumes.end()) return false;
-    std::string feature_error;
-    if (!apfsaccess::rw::CheckAppleVolumeWriteFeatures(nx, volume->superblock, feature_error)) return false;
-    if (device.IsRawWriterAccepted())
-    {
-        if (!ctx.args.allow_raw_physical_write || !store.Context().allow_raw_device_canonical_commit ||
-            device.RawWriteLimitBytes() != size || device.RawWriterIdentity().empty()) return false;
-        out.source_identity = device.RawWriterIdentity();
-        out.source_kind = "retained-admitted-raw";
-    }
-    else
-    {
-        apfsaccess::rw::BlockDevice::StableImageIdentity identity{};
-        if (ctx.args.allow_raw_physical_write || !device.QueryHeldImageIdentity(identity) ||
-            identity.size_bytes < base + size) return false;
-        std::ostringstream id;
-        id << "image:" << std::hex << identity.volume_serial << ':';
-        const char* hex = "0123456789abcdef";
-        for (auto byte : identity.file_id) { const auto b = std::to_integer<unsigned>(byte); id << hex[b >> 4] << hex[b & 15]; }
-        id << std::dec << ':' << base << ':' << size;
-        out.source_identity = id.str();
-        out.source_kind = "retained-image";
-    }
-    if (out.source_identity.size() > 192) return false;
-    out.exact = {base, size, nx.uuid_hex, volume->superblock.uuid_hex, ctx.container_volume_oid, nx.xid};
-    error.clear();
-    return true;
-}
-
-bool AdmitVolumeVerification(MountContext& ctx, apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    std::string& error, std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
-{
-    error = "VolumeVerificationOwnerRefused";
-    if (ctx.container_coordinator != &coordinator || !ctx.container_volume_oid ||
-        ctx.args.volume_object_id != ctx.container_volume_oid || !ctx.native_write_enabled ||
-        ctx.recovery_active || ctx.write_degraded || !ctx.args.readwrite ||
-        !IsWriteBackendMode(ctx.args.write_backend, L"Native") || !RequiresCanonicalMutationGate(ctx.args) ||
-        ctx.args.encrypted.enabled || ctx.args.fusion.enabled || ctx.args.snapshot_xid ||
-        !ctx.args.snapshot_name.empty()) return false;
-    // The full catalog census must have host publication gates, including siblings.
-    const auto census = coordinator.CheckpointCensusSnapshot();
-    if (census.empty() || census.size() > 100 || census.size() != ctx.container_session_contexts.size()) return false;
-    for (const auto& entry : census)
-    {
-        if (std::chrono::steady_clock::now() >= deadline) { error = "VolumeVerificationTimedOut"; return false; }
-        const auto found = std::find_if(ctx.container_session_contexts.begin(), ctx.container_session_contexts.end(),
-            [&](const auto* c) { return c && c->container_volume_oid == entry.volume_object_id; });
-        if (found == ctx.container_session_contexts.end()) return false;
-        const auto& c = **found;
-        if (entry.unapplied_accepted_work || !c.tx_manager || c.recovery_active || c.write_degraded ||
-            !apfsaccess::rw::VerifySnapshotRecoveryOwner(coordinator, c.container_volume_oid,
-                *c.tx_manager, c.tx_journal_file.wstring(), error)) return false;
-        // Use the current writer generation reconciled during startup/commit.
-        // Replay inspection can truncate torn tails, so verification must never
-        // rescan, reseed, recover, or acquire a journal owner here.
-        const auto& journal = *c.tx_manager;
-        if (journal.ValidatedCleanJournalGeneration() == 0)
-        { error = "VolumeVerificationJournalBusy"; return false; }
-    }
-    error.clear();
-    return true;
-}
-
-#include "NativePhysicalSnapshotInventoryAuthority.h"
-
-template<class CaptureAuthority>
-bool InspectPhysicalSnapshotInventoryWithAuthority(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator, LiveSnapshotInventory* inventory,
-    std::string& error, const LiveVolumeVerificationScope* expected, const CaptureAuthority& capture,
-    RetainedSnapshotInventorySource::Clock::time_point deadline =
-        RetainedSnapshotInventorySource::Clock::now() + std::chrono::seconds(5))
-{
-    if (inventory) *inventory = {};
-    error = "SnapshotPhysicalInventoryOwnerRequired";
-    if (!ctx.args.enable_retained_physical_snapshot_inventory || ctx.args.enable_image_snapshots ||
-        !ctx.args.allow_raw_physical_write || !AdmitVolumeVerification(ctx, coordinator, error,
-            inventory ? deadline : RetainedSnapshotInventorySource::Clock::time_point::max())) return false;
-    for (auto* peer : ctx.container_session_contexts)
-    {
-        if (!peer || !peer->args.enable_retained_physical_snapshot_inventory || peer->args.enable_image_snapshots ||
-            !peer->args.allow_raw_physical_write || !peer->native_write_enabled || !peer->args.readwrite ||
-            !IsWriteBackendMode(peer->args.write_backend, L"Native") || !RequiresCanonicalMutationGate(peer->args) ||
-            peer->args.encrypted.enabled || peer->args.fusion.enabled || peer->args.snapshot_xid ||
-            !peer->args.snapshot_name.empty() || peer->container_coordinator != &coordinator ||
-            peer->args.volume_object_id != peer->container_volume_oid || peer->args.device != ctx.args.device ||
-            peer->args.device_offset_bytes != ctx.args.device_offset_bytes || peer->args.container_id != ctx.args.container_id ||
-            HasBlockedRecoveryEvidence(*peer) || peer->pending_native_writes || !SnapshotRecoveryHostIdle(*peer) ||
-            !SnapshotRecoverySpoolClean(*peer) || !peer->tx_manager || !peer->metadata_store ||
-            peer->metadata_store->Context().allow_native_snapshot_runtime ||
-            peer->tx_manager->ConfiguredVolumeIdentity() != BuildWalVolumeIdentity(peer->args) ||
-            peer->tx_manager->CurrentState() != apfsaccess::rw::TransactionManager::State::Idle ||
-            peer->tx_manager->PendingMutationCount() || !peer->tx_manager->RecoveryStateValid())
-        { error = "SnapshotPhysicalInventoryCleanPeerRequired"; return false; }
-        const auto marks = peer->tx_manager->Watermarks();
-        if (marks.accepted_sequence != marks.apfs_durable_sequence || marks.accepted_sequence != marks.cleanup_sequence)
-        { error = "SnapshotPhysicalInventoryCleanPeerRequired"; return false; }
-    }
-    LiveSnapshotInventory result;
-    const bool ok = coordinator.InspectPublishedCheckpointForVerification(ctx.container_volume_oid,
-        [&](const auto& store, const auto& published, auto& detail) {
-            const auto authority = capture(ctx, coordinator, store, published);
-            if (!authority) { detail = "SnapshotPhysicalInventoryOwnerRequired"; return false; }
-            LiveVolumeVerificationScope scope;
-            if (!ValidateHeldPhysicalSnapshotInventoryAuthority(*authority, ctx, coordinator, store, published, scope, detail)) return false;
-            const auto& device = store.Device();
-            // Discovery may lag a sibling publication. Bind the stable window
-            // and member; enumerate and return the current published XID.
-            if (expected && (scope.source_identity != expected->source_identity ||
-                scope.exact.container_uuid_hex != expected->exact.container_uuid_hex ||
-                scope.exact.volume_uuid_hex != expected->exact.volume_uuid_hex ||
-                scope.exact.volume_oid != expected->exact.volume_oid ||
-                scope.exact.store_offset_bytes != expected->exact.store_offset_bytes ||
-                scope.exact.store_size_bytes != expected->exact.store_size_bytes))
-            { detail = "SnapshotInventoryScopeChanged"; return false; }
-            if (inventory && !EnumerateRetainedSnapshotWindow(device, scope.exact, result, detail, deadline)) return false;
-            const auto refreshed = capture(ctx, coordinator, store, published);
-            LiveVolumeVerificationScope current;
-            if (!refreshed || !SameHeldPhysicalSnapshotInventoryAuthority(*authority, *refreshed) ||
-                !ValidateHeldPhysicalSnapshotInventoryAuthority(*refreshed, ctx, coordinator, store, published, current, detail) ||
-                !(current.exact == scope.exact) || current.source_identity != scope.source_identity)
-            { detail = "SnapshotInventoryScopeChanged"; return false; }
-            if (inventory && RetainedSnapshotInventorySource::Clock::now() >= deadline)
-            { detail = "SnapshotInventoryDeadlineExpired"; return false; }
-            detail.clear();
-            return true;
-        }, error);
-    if (ok && inventory)
-    {
-        if (RetainedSnapshotInventorySource::Clock::now() >= deadline)
-        { error = "SnapshotInventoryDeadlineExpired"; return false; }
-        *inventory = std::move(result);
-    }
-    return ok;
-}
-
-bool InspectPhysicalSnapshotInventory(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator, LiveSnapshotInventory* inventory,
-    std::string& error, const LiveVolumeVerificationScope* expected)
-{
-    return InspectPhysicalSnapshotInventoryWithAuthority(ctx, coordinator, inventory, error, expected,
-        CaptureHeldPhysicalSnapshotInventoryAuthority);
-}
-
-std::optional<LiveVolumeVerificationScope> GetVolumeVerificationCapability(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator)
-{
-    VolumeVerificationLocks locks(ctx);
-    std::string error;
-    if (!locks.acquired || !AdmitVolumeVerification(ctx, coordinator, error)) return std::nullopt;
-    LiveVolumeVerificationScope scope;
-    if (!coordinator.InspectPublishedCheckpointForVerification(ctx.container_volume_oid, [&](const auto& store, const auto& published, auto& detail) {
-        return DescribeVolumeVerificationSource(ctx, store, published, scope, detail);
-    }, error)) return std::nullopt;
-    return scope;
-}
-
-void WriteVolumeVerificationScopeJson(std::ostream& json, const LiveVolumeVerificationScope& scope)
-{
-    const auto& id = scope.exact;
-    json << "{\"sourceIdentity\":\"" << EscapeJson(scope.source_identity)
-         << "\",\"sourceKind\":\"" << EscapeJson(scope.source_kind)
-         << "\",\"containerUuid\":\"" << EscapeJson(id.container_uuid_hex)
-         << "\",\"volumeUuid\":\"" << EscapeJson(id.volume_uuid_hex)
-         << "\",\"volumeOid\":\"" << id.volume_oid
-         << "\",\"checkpointXid\":\"" << id.checkpoint_xid
-         << "\",\"storeOffsetBytes\":\"" << id.store_offset_bytes
-         << "\",\"storeSizeBytes\":\"" << id.store_size_bytes << "\"}";
-}
-
-class RetainedVolumeVerificationSource final : public apfsaccess::catalog::RandomAccessSource
-{
-public:
-    RetainedVolumeVerificationSource(const apfsaccess::rw::BlockDevice& device,
-        const apfsaccess::catalog::VerificationScope& scope, std::chrono::steady_clock::time_point deadline)
-        : device_(device), scope_(scope), deadline_(deadline), budget_(std::make_shared<apfsaccess::catalog::ApfsReadBudget>(
-            scope.max_reads, scope.max_read_bytes, scope.max_records, scope.max_record_bytes)) {}
-    std::uint64_t SizeBytes() const override { return scope_.exact.store_offset_bytes + scope_.exact.store_size_bytes; }
-    std::shared_ptr<apfsaccess::catalog::ApfsReadBudget> ReadBudget() const override { return budget_; }
-    bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override
-    {
-        out.clear();
-        if (std::chrono::steady_clock::now() >= deadline_) return budget_->Refuse("LiveVerificationTimeLimit");
-        if (!device_.HasWriteHandle() || offset < scope_.exact.store_offset_bytes ||
-            offset > SizeBytes() || size > SizeBytes() - offset || !budget_->Read(size)) return false;
-        const bool ok = device_.Read(offset - scope_.exact.store_offset_bytes, size, out) && out.size() == size;
-        if (std::chrono::steady_clock::now() >= deadline_) { out.clear(); return budget_->Refuse("LiveVerificationTimeLimit"); }
-        if (!ok) out.clear();
-        return ok;
-    }
-private:
-    const apfsaccess::rw::BlockDevice& device_;
-    const apfsaccess::catalog::VerificationScope& scope_;
-    std::chrono::steady_clock::time_point deadline_;
-    std::shared_ptr<apfsaccess::catalog::ApfsReadBudget> budget_;
-};
-
 bool WriteContainerStatusFile(
     const Arguments& process_args,
     apfsaccess::catalog::ContainerMountCoordinator& coordinator,
@@ -31836,12 +27575,6 @@ bool WriteContainerStatusFile(
             write_degraded || container_recovery_required;
         const bool writable = ctx.native_write_enabled && !effective_recovery &&
             !effective_degraded && ready;
-        auto snapshot_capabilities = attached && ready
-            ? GetSnapshotControlCapabilities(ctx, coordinator) : SnapshotControlCapabilities{};
-        if (!attached || !ready) snapshot_capabilities.refusal = "SnapshotMountNotReady";
-        const bool snapshot_recovery = attached && ready && GetSnapshotRecoveryCapability(ctx, coordinator);
-        const auto verification_scope = attached && ready
-            ? GetVolumeVerificationCapability(ctx, coordinator) : std::nullopt;
         if (!first)
         {
             json << ",";
@@ -31855,10 +27588,6 @@ bool WriteContainerStatusFile(
              << ",\"mounted\":" << (attached ? "true" : "false")
              << ",\"ready\":" << (ready ? "true" : "false")
              << ",\"writable\":" << (writable ? "true" : "false")
-             << ",\"snapshotInventorySupported\":" << (snapshot_capabilities.inventory ? "true" : "false")
-             << ",\"snapshotMutationSupported\":" << (snapshot_capabilities.mutation ? "true" : "false")
-             << ",\"snapshotControlRefusal\":\"" << EscapeJson(snapshot_capabilities.refusal) << "\""
-             << ",\"snapshotRecoverySupported\":" << (snapshot_recovery ? "true" : "false")
              << ",\"recoveryActive\":"
              << (effective_recovery ? "true" : "false")
              << ",\"writeDegraded\":"
@@ -31872,10 +27601,15 @@ bool WriteContainerStatusFile(
             coordinator.DiagnosticsSnapshot(ctx.container_volume_oid));
         json << ",\"lastNativeMutationFailure\":";
         AppendNativeMutationFailureJson(json, ctx);
-        json << ",\"volumeVerificationSupported\":" << (verification_scope ? "true" : "false")
-             << ",\"volumeVerificationScope\":";
-        if (verification_scope) WriteVolumeVerificationScopeJson(json, *verification_scope);
-        else json << "null";
+        // Null while a save holds the volume; the next status has the figures.
+        std::optional<apfsaccess::catalog::ApfsVolumeSpaceCounters> space;
+        std::uint64_t unit = 0;
+        if (std::unique_lock metadata(ctx.metadata_mutex, std::try_to_lock); metadata && ctx.metadata_store)
+            if (const auto* cp = ctx.metadata_store->AuthoritativeAppleCheckpointView())
+                for (const auto& volume : cp->volumes) if (volume.superblock.object_id == ctx.container_volume_oid)
+                { space = volume.superblock.space; unit = cp->container.superblock.block_size; }
+        if (space) json << ",\"quotaBytes\":" << space->quota_block_count * unit << ",\"allocatedBytes\":" << space->allocated_block_count * unit;
+        else json << ",\"quotaBytes\":null,\"allocatedBytes\":null";
         const auto dirty = SnapshotNativeDirtyStatus(ctx);
         const auto spool = SnapshotPayloadSpoolStatusCounters(ctx);
         json << ",\"dirtyTransactionCount\":" << dirty.dirty_transaction_count
@@ -31919,6 +27653,7 @@ bool WriteContainerStatusFile(
             append("close", ctx.perf_close);
             append("flush", ctx.perf_flush);
             append("readDirectory", ctx.perf_read_directory);
+            append("getDirInfoByName", ctx.perf_get_dir_info_by_name);
             append("commitNative", ctx.perf_commit_native);
             append("walAppend", ctx.perf_wal_append);
             append("acceptanceWait", ctx.perf_acceptance_wait);
@@ -31942,6 +27677,30 @@ bool WriteContainerStatusFile(
             append("mutationAdmissionWait", ctx.perf_mutation_admission_wait);
             append("preflightDirect", ctx.perf_preflight_direct);
             json << '}';
+            json << ",\"flushKinds\":{\"volume\":" << ctx.flush_kind_volume.load(std::memory_order_relaxed)
+                 << ",\"directory\":" << ctx.flush_kind_directory.load(std::memory_order_relaxed)
+                 << ",\"fileDirty\":" << ctx.flush_kind_file_dirty.load(std::memory_order_relaxed)
+                 << ",\"fileClean\":" << ctx.flush_kind_file_clean.load(std::memory_order_relaxed)
+                 << ",\"deletePending\":" << ctx.flush_kind_delete_pending.load(std::memory_order_relaxed) << "}";
+            json << ",\"freshCohort\":[";
+            for (std::size_t i = 0; i < ctx.fresh_cohort_reasons.size(); ++i)
+                json << (i ? "," : "") << ctx.fresh_cohort_reasons[i].load(std::memory_order_relaxed);
+            json << ']';
+            json << ",\"renameDeferral\":[";
+            for (std::size_t i = 0; i < ctx.rename_deferral_reasons.size(); ++i)
+                json << (i ? "," : "") << ctx.rename_deferral_reasons[i].load(std::memory_order_relaxed);
+            json << ']';
+            if (ctx.container_coordinator)
+                json << ",\"capacityAdmissions\":{\"full\":" << ctx.container_coordinator->FullCapacityAdmissions()
+                     << ",\"amortized\":" << ctx.container_coordinator->AmortizedCapacityAdmissions()
+                     << ",\"incremental\":" << ctx.container_coordinator->IncrementalCapacityAdmissions();
+            if (ctx.container_coordinator)
+            {
+                json << ",\"refused\":[";
+                for (std::size_t i = 0; i < 11; ++i)
+                    json << (i ? "," : "") << ctx.container_coordinator->AmortizedCapacityRefusals(i);
+                json << "]}";
+            }
             json << ",\"stages\":{";
             AppendStagePerformanceCountersJson(json, ctx);
             json << "},\"commitOrigins\":{";
@@ -31959,9 +27718,6 @@ bool WriteContainerStatusFile(
     return WriteContainerStatusContents(process_args.status_file, json.str());
 }
 
-#include "NativeCloneControl.h"
-#include "NativeAllocatedRangesControl.h"
-
 void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
 {
     iface.GetVolumeInfo = CB_GetVolumeInfo;
@@ -31977,7 +27733,7 @@ void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
     iface.Cleanup = CB_Cleanup;
     iface.Close = CB_Close;
     iface.Read = CB_Read;
-    iface.Write = CB_Write;
+    iface.Write = CB_WriteHonoringWriteThrough;
     iface.Flush = CB_Flush;
     iface.GetFileInfo = CB_GetFileInfo;
     iface.SetBasicInfo = CB_SetBasicInfo;
@@ -31989,7 +27745,7 @@ void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
     iface.SetDelete = CB_SetDelete;
     iface.GetStreamInfo = CB_GetStreamInfo;
     iface.ReadDirectory = CB_ReadDirectory;
-    iface.Control = CB_Control;
+    iface.GetDirInfoByName = CB_GetDirInfoByName;
 }
 
 const FSP_FILE_SYSTEM_INTERFACE& ContainerServeInterface()
@@ -32008,12 +27764,9 @@ enum class ContainerControlAction
     Attach,
     Activate,
     Detach,
-    SnapshotCreate,
-    SnapshotDelete,
-    SnapshotRecover,
     SnapshotList,
-    VolumeVerify,
-    VolumeVerifyMetadata,
+    OpenPrograms,
+    VolumeQuota,
 };
 
 struct ContainerControlRequest
@@ -32023,21 +27776,15 @@ struct ContainerControlRequest
     std::uint64_t volume_object_id = 0;
     std::wstring activation_mount;
     bool activation_write = false;
-    // Snapshot operations only. Names are single-line UTF-8 (no CR/LF/NUL);
-    // delete carries the full expected identity for exact inventory match.
-    std::string snapshot_name;
-    apfsaccess::catalog::ApfsSnapshotIdentity snapshot_identity{};
-    bool has_snapshot_identity = false;
-    bool snapshot_identity_needs_owner_scope = false;
-    std::optional<LiveVolumeVerificationScope> verification_scope;
+    // Size limit of a volume: the limit the person saw, and the one they chose. 0 = none.
+    std::uint64_t quota_seen_bytes = 0, quota_bytes = 0;
 };
 
 struct ContainerControlActionResult
 {
     bool success = false;
     std::string code;
-    std::optional<LiveSnapshotInventory> snapshot_inventory;
-    std::optional<LiveVolumeVerification> volume_verification;
+    std::string answer = {}; // more than the code: what was asked for
 };
 
 bool IsLowerHexToken(std::string_view value, std::size_t expected_size)
@@ -32128,29 +27875,17 @@ bool ParseContainerControlRequestContents(
     {
         request.action = ContainerControlAction::Detach;
     }
-    else if (fields[3] == "snapshot-create")
-    {
-        request.action = ContainerControlAction::SnapshotCreate;
-    }
-    else if (fields[3] == "snapshot-delete")
-    {
-        request.action = ContainerControlAction::SnapshotDelete;
-    }
-    else if (fields[3] == "snapshot-recover")
-    {
-        request.action = ContainerControlAction::SnapshotRecover;
-    }
     else if (fields[3] == "snapshot-list")
     {
         request.action = ContainerControlAction::SnapshotList;
     }
-    else if (fields[3] == "volume-verify")
+    else if (fields[3] == "open-programs")
     {
-        request.action = ContainerControlAction::VolumeVerify;
+        request.action = ContainerControlAction::OpenPrograms;
     }
-    else if (fields[3] == "volume-verify-metadata")
+    else if (fields[3] == "volume-quota")
     {
-        request.action = ContainerControlAction::VolumeVerifyMetadata;
+        request.action = ContainerControlAction::VolumeQuota;
     }
     else
     {
@@ -32236,90 +27971,12 @@ bool ParseContainerControlRequestContents(
         request.activation_write = extra[1] == "W";
         return true;
     }
-    if (request.action == ContainerControlAction::VolumeVerify || request.action == ContainerControlAction::VolumeVerifyMetadata ||
-        (request.action == ContainerControlAction::SnapshotList && !extra.empty()))
+    if (request.action == ContainerControlAction::VolumeQuota)
     {
-        // Exact status-derived scope: UUIDs, XID, absolute store base/size and
-        // held source identity. No caller-provided paths, repair or budget knobs.
-        LiveVolumeVerificationScope scope;
-        if (extra.size() != 6 || !IsLowerHexToken(extra[0], 32) || !IsLowerHexToken(extra[1], 32) ||
-            extra[0] == std::string(32, '0') || extra[1] == std::string(32, '0') ||
-            !extra_decimal(2, scope.exact.checkpoint_xid) ||
-            (extra[3] != "0" && !extra_decimal(3, scope.exact.store_offset_bytes)) ||
-            !extra_decimal(4, scope.exact.store_size_bytes) || extra[5].empty() || extra[5].size() > 192 ||
-            std::any_of(extra[5].begin(), extra[5].end(), [](unsigned char c) { return c < 33 || c > 126; }))
-        {
-            error = "ControlRequestVerificationScopeInvalid";
-            return false;
-        }
-        scope.exact.container_uuid_hex = extra[0];
-        scope.exact.volume_uuid_hex = extra[1];
-        scope.exact.volume_oid = request.volume_object_id;
-        scope.source_identity = extra[5];
-        if (scope.exact.store_offset_bytes > UINT64_MAX - scope.exact.store_size_bytes)
-        { error = "ControlRequestVerificationScopeInvalid"; return false; }
-        request.verification_scope = std::move(scope);
-        return true;
-    }
-    if (request.action == ContainerControlAction::SnapshotCreate)
-    {
-        if (extra.size() != 1 || extra[0].empty() || extra[0].size() > 255 ||
-            extra[0].find('\0') != std::string::npos ||
-            extra[0].find('\r') != std::string::npos)
-        {
-            error = "ControlRequestSnapshotNameInvalid";
-            return false;
-        }
-        request.snapshot_name = extra[0];
-        return true;
-    }
-    if (request.action == ContainerControlAction::SnapshotDelete)
-    {
-        // snapshot_xid, name, apsb, omap, omap_tree, root_oid, root_block,
-        // extentref, source_xid: the full expected identity for exact
-        // inventory match (stale or tampered fields refuse downstream).
-        if (extra.size() != 9 || extra[1].empty() || extra[1].size() > 255 ||
-            extra[1].find('\0') != std::string::npos ||
-            extra[1].find('\r') != std::string::npos)
-        {
-            error = "ControlRequestSnapshotIdentityInvalid";
-            return false;
-        }
-        apfsaccess::catalog::ApfsSnapshotIdentity identity{};
-        std::uint64_t xid = 0;
-        if (!extra_decimal(0, xid))
-        {
-            error = "ControlRequestSnapshotIdentityInvalid";
-            return false;
-        }
-        identity.snapshot_xid = xid;
-        identity.name_utf8 = extra[1];
-        std::uint64_t blocks[6]{};
-        for (int index = 0; index < 6; ++index)
-        {
-            if (!extra_decimal(static_cast<std::size_t>(2 + index), blocks[index]))
-            {
-                error = "ControlRequestSnapshotIdentityInvalid";
-                return false;
-            }
-        }
-        identity.superblock_physical_block = blocks[0];
-        identity.omap_physical_block = blocks[1];
-        identity.omap_tree_physical_block = blocks[2];
-        identity.root_oid = blocks[3];
-        identity.root_physical_block = blocks[4];
-        identity.extentref_physical_block = blocks[5];
-        std::uint64_t source_xid = 0;
-        if (!extra_decimal(8, source_xid))
-        {
-            error = "ControlRequestSnapshotIdentityInvalid";
-            return false;
-        }
-        request.snapshot_name = extra[1];
-        request.snapshot_identity = identity;
-        request.snapshot_identity.scope.checkpoint_xid = source_xid;
-        request.has_snapshot_identity = true;
-        request.snapshot_identity_needs_owner_scope = true;
+        // The limit shown to the person, then the new one, in bytes; 0 means no limit.
+        if (extra.size() != 2 || (extra[0] != "0" && !extra_decimal(0, request.quota_seen_bytes)) ||
+            (extra[1] != "0" && !extra_decimal(1, request.quota_bytes)))
+        { error = "ControlRequestVolumeQuotaInvalid"; return false; }
         return true;
     }
     if (!extra.empty())
@@ -32328,6 +27985,24 @@ bool ParseContainerControlRequestContents(
         return false;
     }
     return true;
+}
+
+// Programs may still hold handles when the mount goes away, and WinFsp reports no Close for them.
+void ForgetOpenHandles(MountContext* c)
+{
+    std::lock_guard<std::mutex> lock(c->mutex);
+    c->open_programs.clear();
+    c->writing_programs.clear();
+    c->open_write_handle_count = 0;
+    for (const auto& [key, node] : c->nodes)
+    {
+        if (!node) continue;
+        node->open_handle_count = node->live_context_count = node->closing_context_count = 0;
+        node->write_handle_count = node->delete_intent_count = 0;
+        node->delete_latched = node->delete_requested_after_children = false;
+        node->caller_delete_retry_required = node->cancel_delete_after_closes = false;
+        RefreshDeletePendingStateLocked(c, node);
+    }
 }
 
 ContainerControlActionResult DetachManifestMountForControl(
@@ -32345,7 +28020,9 @@ ContainerControlActionResult DetachManifestMountForControl(
         return {true, "AlreadyDetached"};
     }
 
-    if (!BeginMutationShutdownDrain(context))
+    const auto stopped = StopTakingChanges(context);
+    if (stopped == ChangesStopped::FilesInUse) return {false, "WrittenFilesStillInUse"};
+    if (stopped == ChangesStopped::CallbacksRunning)
     {
         context->mount_ready.store(false, std::memory_order_release);
         context->write_degraded.store(true, std::memory_order_release);
@@ -32362,10 +28039,12 @@ ContainerControlActionResult DetachManifestMountForControl(
     bool journal_ok = true;
     if (ShouldRunNativeShutdownFinalDrain(*context))
     {
+        const std::lock_guard<std::mutex> gate(context->mutation_gate->mutex);
         commit_status = DrainNativeMutationsByPolicy(context, L"ContainerDetach");
         if (NT_SUCCESS(commit_status))
         {
             journal_ok = FinalizeMutationJournalBestEffort(context, L"ContainerDetach");
+            if (journal_ok) MarkDriveCleanlyEjected(context);
         }
         else
         {
@@ -32383,6 +28062,7 @@ ContainerControlActionResult DetachManifestMountForControl(
 
     context->mount_ready.store(false, std::memory_order_release);
     TeardownWinFspFileSystemOwned(owner);
+    ForgetOpenHandles(context);
     context->manifest_mount_attached.store(false, std::memory_order_release);
     context->mutation_admission_state.store(0, std::memory_order_release);
     return {true, "Detached"};
@@ -32593,216 +28273,16 @@ bool ReadAndConsumeContainerControlRequest(
     return true;
 }
 
-bool WriteLiveVolumeVerificationJson(const LiveVolumeVerification& verification,
-    const std::string& inventory, std::ostream& json)
-{
-    using namespace apfsaccess::catalog;
-    const auto& r = verification.report;
-    if (r.findings.size() > 64 || r.coverage.size() > 64 || r.repair.plan_id.size() > 65536 ||
-        (r.allocation_census && (r.allocation_census->unattributed_main_ranges.size() > 8192 ||
-            r.allocation_census->unattributed_internal_ranges.size() > 8192))) return false;
-    const auto number = [&](std::uint64_t n) { json << '"' << n << '"'; };
-    const auto optional = [&](const std::optional<std::uint64_t>& n) { if (n) number(*n); else json << "null"; };
-    json << "{\"format\":\"apfs-access-live-volume-verification\",\"version\":"
-         << (r.requested_scope.observe_payload_content ? 2 : 1) << ",\"readOnly\":true,\"requestedScope\":";
-    WriteVolumeVerificationScopeJson(json, {r.requested_scope.exact, r.requested_scope.source_identity, verification.source_kind});
-    json << ",\"limits\":{\"maxReads\":"; number(r.requested_scope.max_reads);
-    json << ",\"maxReadBytes\":"; number(r.requested_scope.max_read_bytes);
-    json << ",\"maxRecords\":"; number(r.requested_scope.max_records);
-    json << ",\"maxRecordBytes\":"; number(r.requested_scope.max_record_bytes);
-    if (r.requested_scope.observe_payload_content) {
-        json << ",\"maxPayloadLogicalBytes\":"; number(r.requested_scope.max_payload_logical_bytes);
-        json << ",\"maxPayloadEntries\":"; number(r.requested_scope.max_payload_entries);
-    }
-    json << ",\"maxSessions\":100,\"maxElapsedMs\":\"" << kLiveVerificationTimeMs << "\",\"timeLimitKind\":\"cooperative-read-boundaries\"}"
-         << ",\"requireWholeVolume\":" << (r.requested_scope.require_whole_volume ? "true" : "false")
-         << ",\"requirePayloadContentHashes\":" << (r.requested_scope.require_payload_content_hashes ? "true" : "false")
-         << ",\"elapsedMs\":\"" << verification.elapsed_ms << "\",\"selected\":";
-    if (r.selected)
-    {
-        json << "{\"scope\":";
-        WriteVolumeVerificationScopeJson(json, {r.selected->exact, r.requested_scope.source_identity, verification.source_kind});
-        json << ",\"checkpointPhysicalBlock\":"; number(r.selected->checkpoint_physical_block);
-        json << ",\"volumeSuperblockPhysicalBlock\":"; number(r.selected->volume_superblock_physical_block);
-        json << ",\"volumeSuperblockXid\":"; number(r.selected->volume_superblock_xid);
-        json << ",\"rootOid\":"; number(r.selected->root_oid);
-        json << ",\"rootPhysicalBlock\":"; number(r.selected->root_physical_block);
-        json << '}';
-    }
-    else json << "null";
-    json << ",\"outcome\":" << static_cast<unsigned>(r.outcome)
-         << ",\"outcomeName\":\"" << (r.outcome == VerificationOutcome::Complete ? "Complete" :
-             r.outcome == VerificationOutcome::Refused ? "Refused" : "Incomplete") << "\""
-         << ",\"wholeVolumeVerified\":" << (r.whole_volume_verified ? "true" : "false")
-         << ",\"payloadContentHashesVerified\":" << (r.payload_content_hashes_verified ? "true" : "false")
-         << ",\"sourceReads\":"; number(r.source_reads);
-    json << ",\"sourceReadBytes\":"; number(r.source_read_bytes);
-    json << ",\"coveredFilesystemRecords\":"; number(r.covered_filesystem_records);
-    json << ",\"coveredPhysicalExtents\":"; number(r.covered_physical_extents);
-    json << ",\"allocationCensus\":";
-    if (r.allocation_census)
-    {
-        const auto& c = *r.allocation_census;
-        json << "{\"blockSizeBytes\":"; number(c.block_size_bytes);
-        json << ",\"containerBlockCount\":"; number(c.container_block_count);
-        json << ",\"currentMetadataBlocks\":"; number(c.current_metadata_blocks);
-        json << ",\"currentPayloadBlocks\":"; number(c.current_payload_blocks);
-        json << ",\"unattributedMainBlocks\":"; number(c.unattributed_main_blocks);
-        json << ",\"unattributedInternalBlocks\":"; number(c.unattributed_internal_blocks);
-        const auto ranges = [&](const char* name, const auto& entries) {
-            json << ",\"" << name << "\":[";
-            bool first = true;
-            for (const auto& entry : entries) {
-                if (!first) json << ','; first = false;
-                json << "{\"physicalBlock\":"; number(entry.physical_block);
-                json << ",\"blockCount\":"; number(entry.block_count); json << '}';
-            }
-            json << ']';
-        };
-        ranges("unattributedMainRanges", c.unattributed_main_ranges);
-        ranges("unattributedInternalRanges", c.unattributed_internal_ranges);
-        json << '}';
-    }
-    else json << "null";
-    json << ",\"findings\":[";
-    bool first = true;
-    for (const auto& f : r.findings)
-    {
-        if (f.detail.size() > 4096) return false;
-        if (!first) json << ','; first = false;
-        json << "{\"code\":" << static_cast<unsigned>(f.code) << ",\"severity\":" << static_cast<unsigned>(f.severity)
-             << ",\"check\":" << static_cast<unsigned>(f.check) << ",\"volumeOid\":"; optional(f.volume_oid);
-        json << ",\"objectId\":"; optional(f.object_id);
-        json << ",\"physicalBlock\":"; optional(f.physical_block);
-        json << ",\"checkpointXid\":"; optional(f.checkpoint_xid);
-        json << ",\"failedSourceOffsetBytes\":"; optional(f.failed_source_offset_bytes);
-        json << ",\"detail\":\"" << EscapeJson(f.detail) << "\"}";
-    }
-    json << "],\"coverage\":[";
-    first = true;
-    for (const auto& c : r.coverage)
-    {
-        if (c.scope_detail.size() > 4096) return false;
-        if (!first) json << ','; first = false;
-        json << "{\"check\":" << static_cast<unsigned>(c.check) << ",\"implemented\":" << (c.implemented ? "true" : "false")
-             << ",\"required\":" << (c.required ? "true" : "false") << ",\"state\":" << static_cast<unsigned>(c.state)
-             << ",\"scopeDetail\":\"" << EscapeJson(c.scope_detail) << "\"}";
-    }
-    json << "],\"repair\":{\"planId\":\"" << EscapeJson(r.repair.plan_id) << "\",\"refusal\":"
-         << static_cast<unsigned>(r.repair.refusal) << ",\"nextActionableCandidate\":null}";
-    if (r.requested_scope.observe_payload_content)
-        json << ",\"observePayloadContent\":true,\"payloadInventory\":" << inventory;
-    json << '}';
-    return json.good();
-}
-
-bool BuildLiveVolumeVerificationJson(const LiveVolumeVerification& verification, std::string& contents,
-    std::size_t response_limit = kLiveVerificationResponseBytes - 256)
-{
-    using namespace apfsaccess::catalog;
-    contents.clear();
-    const auto& r = verification.report;
-    const auto& budget = r.read_budget;
-    const std::function<bool()> within_deadline = [&] { return std::chrono::steady_clock::now() < verification.deadline; };
-    const auto cap = (std::min)(response_limit, kLiveVerificationResponseBytes - 256);
-    try {
-        BoundedVerificationOutput count(cap, budget, within_deadline);
-        if (!count.Check() || r.whole_volume_verified || r.payload_content_hashes_verified) return false;
-        std::string inventory;
-        if (r.requested_scope.observe_payload_content) {
-            const auto c = std::find_if(r.coverage.begin(), r.coverage.end(), [](const auto& value) {
-                return value.check == VerificationCheck::CurrentPayloadObservation;
-            });
-            if (!r.payload_inventory || r.coverage.size() != 21 || c == r.coverage.end() || !c->implemented || !c->required ||
-                r.requested_scope.max_payload_logical_bytes != payload::MaxLogicalBytes ||
-                r.requested_scope.max_payload_entries != payload::MaxEntries ||
-                ((c->state == VerificationCheckState::Verified) != r.payload_inventory->exactComplete()) ||
-                (r.outcome == VerificationOutcome::Complete && !r.payload_inventory->exactComplete()) ||
-                (r.payload_inventory->exactComplete() && (!r.selected || r.outcome == VerificationOutcome::Refused ||
-                    std::any_of(r.findings.begin(), r.findings.end(), [](const auto& f) { return f.code != VerificationCode::CoverageMissing; })))) return false;
-            payload::Reason failure;
-            if (!payload::SerializeInventory(*r.payload_inventory, budget, within_deadline, cap, inventory, failure)) {
-                if (failure == payload::Reason::OutputLimit) budget->Refuse("VerificationResponseLimit");
-                return false;
-            }
-        } else if (r.payload_inventory || r.coverage.size() != 20) return false;
-        // Existing escaping uses a transient string. Reserve its bounded largest
-        // field before either pass; the response itself is separately charged.
-        if (r.repair.plan_id.size() > 65536 || !budget->Materialize(1, 6 * 65536 + 64)) return false;
-        std::ostream measure(&count);
-        if (!WriteLiveVolumeVerificationJson(verification, inventory, measure) || !count.Check() ||
-            !budget->Materialize(1, count.Size() + 64)) return false;
-        contents.reserve(count.Size());
-        BoundedVerificationOutput sink(cap, budget, within_deadline, &contents);
-        std::ostream output(&sink);
-        if (WriteLiveVolumeVerificationJson(verification, inventory, output) && sink.Check() && sink.Size() == count.Size()) return true;
-    } catch (...) { if (budget) budget->Refuse("VerificationResponseAllocationFailed"); }
-    contents.clear(); return false;
-}
-
 bool BuildContainerControlResponse(const ContainerControlRequest& request,
     const ContainerControlActionResult& result, std::string& contents)
 {
+    // The code is one word; an explanation after ':' would make the reader refuse the whole reply.
     contents = "APFS-CONTROL/1\n" + request.request_id + "\n" +
-        (result.success ? "ok\n" : "error\n") + result.code + "\n";
-    if (result.volume_verification)
-    {
-        const auto& prepared = *result.volume_verification;
-        if (!prepared.serialized_response.empty()) {
-            if (!result.success || (request.action != ContainerControlAction::VolumeVerify && request.action != ContainerControlAction::VolumeVerifyMetadata) || result.snapshot_inventory ||
-                prepared.response_request_id != request.request_id) { contents.clear(); return false; }
-            if (std::chrono::steady_clock::now() >= prepared.deadline || !prepared.report.read_budget || prepared.report.read_budget->Failed()) {
-                contents = "APFS-CONTROL/1\n" + request.request_id + "\nerror\n" +
-                    (std::chrono::steady_clock::now() >= prepared.deadline ? "VolumeVerificationTimedOut\n" : "VolumeVerificationReportBound\n");
-                return true;
-            }
-            if (!prepared.report.read_budget->Materialize(1, prepared.serialized_response.size() + 64)) {
-                contents = "APFS-CONTROL/1\n" + request.request_id + "\nerror\nVolumeVerificationReportBound\n";
-                return true;
-            }
-            contents = prepared.serialized_response;
-            return contents.size() <= kLiveVerificationResponseBytes;
-        }
-        std::string json;
-        if (!result.success || (request.action != ContainerControlAction::VolumeVerify && request.action != ContainerControlAction::VolumeVerifyMetadata) || result.snapshot_inventory ||
-            !BuildLiveVolumeVerificationJson(*result.volume_verification, json)) { contents.clear(); return false; }
-        contents += "volume-verification-json/1\n" + json + "\n";
-        return contents.size() <= kLiveVerificationResponseBytes;
-    }
-    if (!result.snapshot_inventory) return true;
-    if (!result.success || request.action != ContainerControlAction::SnapshotList ||
-        result.snapshot_inventory->snapshots.size() > 64) { contents.clear(); return false; }
-    const auto& inventory = *result.snapshot_inventory;
-    const auto& scope = inventory.scope;
-    std::ostringstream json;
-    json << "{\"format\":\"apfs-access-live-snapshot-inventory\",\"version\":1"
-         << ",\"containerUuid\":\"" << EscapeJson(scope.container_uuid_hex) << "\""
-         << ",\"volumeUuid\":\"" << EscapeJson(scope.volume_uuid_hex) << "\""
-         << ",\"volumeOid\":\"" << scope.volume_oid << "\""
-         << ",\"checkpointXid\":\"" << scope.checkpoint_xid << "\""
-         << ",\"storeOffsetBytes\":\"" << scope.store_offset_bytes << "\""
-         << ",\"storeSizeBytes\":\"" << scope.store_size_bytes << "\",\"snapshots\":[";
-    bool first = true;
-    for (const auto& snapshot : inventory.snapshots)
-    {
-        const auto& id = snapshot.identity;
-        if (!(id.scope == scope) || id.name_utf8.size() > 255) { contents.clear(); return false; }
-        if (!first) json << ',';
-        first = false;
-        json << "{\"xid\":\"" << id.snapshot_xid << "\",\"name\":\"" << EscapeJson(id.name_utf8)
-             << "\",\"uuid\":null,\"createTimeNs\":\"" << snapshot.metadata.create_time_ns
-             << "\",\"superblockPhysicalBlock\":\"" << id.superblock_physical_block
-             << "\",\"omapPhysicalBlock\":\"" << id.omap_physical_block
-             << "\",\"omapTreePhysicalBlock\":\"" << id.omap_tree_physical_block
-             << "\",\"rootOid\":\"" << id.root_oid
-             << "\",\"rootPhysicalBlock\":\"" << id.root_physical_block
-             << "\",\"extentrefPhysicalBlock\":\"" << id.extentref_physical_block << "\"}";
-    }
-    json << "]}";
-    // Optional typed fifth/sixth lines. Legacy four-line responses are unchanged.
-    contents += "snapshot-inventory-json/1\n" + json.str() + "\n";
-    if (contents.size() > 128 * 1024) { contents.clear(); return false; }
-    return true;
+        (result.success ? "ok\n" : "error\n") + result.code.substr(0, result.code.find(':')) + "\n";
+    contents += result.answer;
+    if (contents.size() <= 128 * 1024) return true;
+    contents.clear();
+    return false;
 }
 
 bool WriteContainerControlResponse(
@@ -32851,390 +28331,83 @@ bool WriteContainerControlResponse(
     return true;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
-std::uint64_t SnapshotControlTimeNs()
+// The snapshots of a volume as the last save left them. What still waits to be saved does not matter.
+ContainerControlActionResult SnapshotListForControl(const MountContext& ctx, apfsaccess::catalog::ContainerMountCoordinator& coordinator)
 {
-    FILETIME time{};
-    GetSystemTimeAsFileTime(&time);
-    const auto ticks =
-        (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-    return (ticks - 116444736000000000ull) * 100ull;
+    ContainerControlActionResult result{false, "SnapshotListFailed"};
+    std::vector<apfsaccess::catalog::AppleSnapshotRecord> snapshots;
+    if (!coordinator.ReadSnapshots(ctx.container_volume_oid, snapshots, result.code)) return result;
+    std::ostringstream json;
+    json << "answer-json/1\n{\"snapshots\":[";
+    for (const auto& snapshot : snapshots)
+        json << (&snapshot == snapshots.data() ? "" : ",") << "{\"xid\":\"" << snapshot.xid << "\",\"name\":\"" << EscapeJson(snapshot.name_utf8)
+             << "\",\"createTimeNs\":\"" << snapshot.create_time_ns << "\"}";
+    json << "]}\n";
+    return {true, "SnapshotList", json.str()};
 }
 
-// Admission for control-channel snapshot mutations: writable session with a
-// live journal owner, then the owner bridge (gate + currency) over the
-// session's own journal file. No caller-supplied paths or identities enter:
-// volume, journal and identity all come from the mounted session. Refusals
-// carry durable codes. Clean admission refreshes only the selected in-memory
-// store before strict inspection; snapshot preparation and WAL acceptance follow.
-bool AdmitSnapshotControlMutation(
-    MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request,
-    bool require_clean,
-    ContainerControlActionResult& result)
+// The programs that have files or folders of a volume open, and those that write files. Between two files of a
+// copy nothing is open, so a program counts as writing for a moment longer.
+ContainerControlActionResult OpenProgramsForControl(MountContext& ctx)
 {
-    result = {false, "SnapshotSessionNotWritable"};
-    if (!ctx.native_write_enabled.load(std::memory_order_acquire) ||
-        !ctx.tx_manager || ctx.tx_journal_file.empty() ||
-        (require_clean && (ctx.recovery_active || ctx.write_degraded)) ||
-        request.volume_object_id != ctx.container_volume_oid)
+    std::ostringstream json;
+    json << "answer-json/1\n{\"processIds\":[";
+    std::lock_guard<std::mutex> lock(ctx.mutex);
+    const char* between = "";
+    for (const auto& [process_id, count] : ctx.open_programs)
     {
-        return false;
+        json << between << process_id;
+        between = ",";
     }
-    std::string error;
-    LiveSnapshotInventory published;
-    if (!InspectImageSnapshotSession(ctx, coordinator, require_clean ? &published : nullptr, error,
-        !require_clean && ctx.tx_manager->HasUnappliedAcceptedWork(), require_clean))
+    json << "],\"writerIds\":[";
+    between = "";
+    const auto now = GetTickCount64();
+    std::erase_if(ctx.writing_programs, [&](const auto& program) { return program.second.open == 0 && now - program.second.last_closed > 700; });
+    for (const auto& [process_id, program] : ctx.writing_programs)
     {
-        result = {false, error.empty() ? "SnapshotOwnerRefused" : error};
-        return false;
+        json << between << process_id;
+        between = ",";
     }
-    const std::wstring journal_path = ctx.tx_journal_file.wstring();
-    bool owned = false;
-    if (require_clean)
-    {
-        owned = apfsaccess::rw::VerifySnapshotMaintenanceOwner(
-            coordinator, ctx.container_volume_oid, *ctx.tx_manager, journal_path, error);
-    }
-    else
-    {
-        owned = apfsaccess::rw::VerifySnapshotRecoveryOwner(
-            coordinator, ctx.container_volume_oid, *ctx.tx_manager, journal_path, error);
-    }
-    if (!owned)
-    {
-        result = {false, error.empty() ? "SnapshotOwnerRefused" : error};
-        return false;
-    }
-    if (require_clean)
-    {
-        // Preparation reads the mutable store directly. Refresh only after
-        // full peer/journal admission, then require strict current inspection.
-        LiveSnapshotInventory refreshed;
-        if (!coordinator.RefreshSessionForRecovery(ctx.container_volume_oid, error) ||
-            !InspectImageSnapshotSession(ctx, coordinator, &refreshed, error) || refreshed.scope != published.scope)
-        {
-            result = {false, error.empty() ? "SnapshotPublishedScopeChanged" : error};
-            return false;
-        }
-    }
-    // Currency is checked per operation below (session-flow for control ops):
-    // recover must admit debt-carrying journals before Replay validates them.
-    return true;
+    json << "]}\n";
+    return {true, "OpenPrograms", json.str()};
 }
 
-#include "NativeRawSnapshotControlHost.h"
-
-ContainerControlActionResult SnapshotCreateForControl(
-    MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request)
+// Sets or clears how large a volume may grow inside its container. Only the volume's
+// record changes; the limit shown to the person must still be the current one.
+ContainerControlActionResult VolumeQuotaForControl(MountContext& ctx,
+    apfsaccess::catalog::ContainerMountCoordinator& coordinator, const ContainerControlRequest& request)
 {
-    if (!ctx.args.initially_active || !ctx.args.readwrite) return {false, "SnapshotSessionNotWritable"};
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) return {false, "SnapshotControlBusy"};
-    if (ctx.args.enable_raw_snapshots) return RawSnapshotMutationForControl(ctx, coordinator, request, true);
-    ContainerControlActionResult admitted{};
-    if (!AdmitSnapshotControlMutation(ctx, coordinator, request, true, admitted))
+    if (ctx.args.encrypted.enabled) return {false, "VolumeQuotaUnsupported"};
+    ExternalMutationRequestScope admission(&ctx);
+    if (!admission.Acquired()) return {false, "VolumeQuotaVolumeClosing"};
+    MutationCallbackScope mutation(&ctx);
+    try
     {
-        return admitted;
+        std::string error;
+        const auto status = ChangeVolumeRecord(&ctx, [&](auto& plan, std::string& why) {
+                const auto* cp = ctx.metadata_store->AuthoritativeAppleCheckpointView();
+                if (!cp) { why = "VolumeQuotaNotReady"; return false; }
+                const auto volume = std::find_if(cp->volumes.begin(), cp->volumes.end(),
+                    [&](const auto& v) { return v.superblock.object_id == ctx.container_volume_oid; });
+                if (volume == cp->volumes.end()) { why = "VolumeQuotaNotReady"; return false; }
+                const std::uint64_t unit = cp->container.superblock.block_size;
+                const auto& space = volume->superblock.space;
+                // A partial block rounds up, so the volume never gets less than was asked for.
+                const auto blocks = request.quota_bytes / unit + (request.quota_bytes % unit != 0);
+                if (request.quota_seen_bytes != space.quota_block_count * unit) { why = "VolumeQuotaChangedMeanwhile"; return false; }
+                if (blocks == space.quota_block_count) { why = "VolumeQuotaUnchanged"; return false; }
+                if (blocks && blocks < space.allocated_block_count) { why = "VolumeQuotaBelowUsedSpace"; return false; }
+                return apfsaccess::rw::PrepareVolumeQuotaReserve(coordinator, ctx.container_volume_oid, blocks,
+                    space.reserve_block_count, plan, why);
+            },
+            [&](auto& plan, const auto&) { return apfsaccess::rw::ApplyVolumeQuotaReserve(coordinator, *ctx.tx_manager, plan); }, error);
+        if (NT_SUCCESS(status)) return {true, "VolumeQuotaSet"};
+        if (status == STATUS_DISK_FULL) return {false, "VolumeQuotaContainerFull"};
+        if (status == STATUS_NOT_SUPPORTED && !error.empty()) return {false, error};
+        return {false, status == STATUS_MEDIA_WRITE_PROTECTED ? "VolumeQuotaNotWritable" : "VolumeQuotaBusy"};
     }
-    std::string error;
-    if (!apfsaccess::rw::VerifySnapshotJournalCurrency(
-            coordinator, ctx.container_volume_oid, *ctx.tx_manager, false, error))
-    {
-        return {false, error.empty() ? "SnapshotJournalNotCurrent" : error};
-    }
-    apfsaccess::rw::SnapshotRuntimePlan plan{};
-    if (!apfsaccess::rw::PrepareSnapshotCreate(
-            coordinator, ctx.container_volume_oid, request.snapshot_name,
-            SnapshotControlTimeNs(), 0, plan, error))
-    {
-        return {false, error.empty() ? "SnapshotPrepareFailed" : error};
-    }
-    const auto outcome = apfsaccess::rw::ApplySnapshot(
-        coordinator, *ctx.tx_manager, plan);
-    if (!outcome.committed || outcome.commit_recovery_required ||
-        outcome.commit_status_code !=
-            static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::Committed))
-    {
-        return {false, outcome.error.empty() ? "SnapshotApplyFailed" : outcome.error};
-    }
-    return {true, "SnapshotCreated"};
+    catch (...) { (void)BlockUntilRecovery(ctx, L"VolumeQuotaControlException"); return {false, "VolumeQuotaNotWritable"}; }
 }
-
-ContainerControlActionResult SnapshotDeleteForControl(
-    MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request)
-{
-    if (!ctx.args.initially_active || !ctx.args.readwrite) return {false, "SnapshotSessionNotWritable"};
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) return {false, "SnapshotControlBusy"};
-    if (ctx.args.enable_raw_snapshots) return RawSnapshotMutationForControl(ctx, coordinator, request, false);
-    ContainerControlActionResult admitted{};
-    if (!AdmitSnapshotControlMutation(ctx, coordinator, request, true, admitted))
-    {
-        return admitted;
-    }
-    if (!request.has_snapshot_identity)
-    {
-        return {false, "SnapshotIdentityMissing"};
-    }
-    std::string error;
-    apfsaccess::catalog::ApfsSnapshotIdentity identity = request.snapshot_identity;
-    // Scope comes from the mounted session, never from the request: the
-    // stored checkpoint/container/volume/size are owner-known. Only the
-    // snapshot XID/name/blocks supplied by the caller are matched, exactly,
-    // against live inventory by PrepareSnapshotDelete.
-    auto* store = coordinator.FindSessionStore(ctx.container_volume_oid);
-    const auto* view = store ? store->AuthoritativeAppleCheckpointView() : nullptr;
-    const apfsaccess::catalog::AppleVolumeCheckpointView* volume = nullptr;
-    if (view)
-    {
-        for (const auto& candidate : view->volumes)
-        {
-            if (candidate.superblock.object_id == ctx.container_volume_oid)
-            {
-                volume = &candidate;
-                break;
-            }
-        }
-    }
-    if (!volume)
-    {
-        return {false, "SnapshotSessionNotReady"};
-    }
-    apfsaccess::rw::SnapshotRuntimeDeviceSource source(store->Device(),view->container.superblock);
-    if (!source.IsValid()) return {false,"SnapshotRuntimeSourceWindowInvalid"};
-    identity.scope.store_offset_bytes = 0;
-    identity.scope.store_size_bytes = source.SizeBytes();
-    identity.scope.container_uuid_hex = coordinator.ContainerUuidHex();
-    identity.scope.volume_uuid_hex = volume->superblock.uuid_hex;
-    identity.scope.volume_oid = ctx.container_volume_oid;
-    if (identity.scope.checkpoint_xid != coordinator.CheckpointXid())
-    {
-        return {false, "SnapshotRuntimeDeleteStaleIdentity"};
-    }
-    if (!apfsaccess::rw::VerifySnapshotJournalCurrency(
-            coordinator, ctx.container_volume_oid, *ctx.tx_manager, false, error))
-    {
-        return {false, error.empty() ? "SnapshotJournalNotCurrent" : error};
-    }
-    apfsaccess::rw::SnapshotRuntimePlan plan{};
-    if (!apfsaccess::rw::PrepareSnapshotDelete(
-            coordinator, identity, SnapshotControlTimeNs(), plan, error))
-    {
-        return {false, error.empty() ? "SnapshotPrepareFailed" : error};
-    }
-    const auto outcome = apfsaccess::rw::ApplySnapshot(
-        coordinator, *ctx.tx_manager, plan);
-    if (!outcome.committed || outcome.commit_recovery_required ||
-        outcome.commit_status_code !=
-            static_cast<int>(apfsaccess::rw::MetadataStore::CommitStatus::Committed))
-    {
-        return {false, outcome.error.empty() ? "SnapshotApplyFailed" : outcome.error};
-    }
-    return {true, "SnapshotDeleted"};
-}
-
-ContainerControlActionResult SnapshotRecoverForControl(
-    MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request)
-{
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) return {false, "SnapshotControlBusy"};
-    if (request.volume_object_id != ctx.container_volume_oid) return {false, "SnapshotVolumeMismatch"};
-    if (ctx.args.enable_raw_snapshots) return RawSnapshotRecoverForControl(ctx, coordinator);
-    std::string error;
-    RetainedSnapshotRecoveryProof proof;
-    if (!AdmitRetainedImageSnapshotRecovery(ctx, coordinator, proof, error))
-        return {false, error.empty() ? "SnapshotRecoveryOwnerRefused" : error};
-    if (!proof.intent) return {true, "SnapshotRecoverNoOp"};
-    if (!ReplayRetainedImageSnapshotForRecovery(ctx, coordinator, proof, error)) return {false, error};
-    return {true, "SnapshotRecovered"};
-}
-
-template<class CaptureAuthority>
-ContainerControlActionResult SnapshotListForControlWithAuthority(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request, const CaptureAuthority& capture,
-    RetainedSnapshotInventorySource::Clock::time_point deadline =
-        RetainedSnapshotInventorySource::Clock::now() + std::chrono::seconds(5))
-{
-    SnapshotControlLocks locks(ctx, true);
-    if (!locks.acquired) return {false, "SnapshotControlBusy"};
-    if (request.volume_object_id != ctx.container_volume_oid) return {false, "SnapshotVolumeMismatch"};
-    LiveSnapshotInventory inventory;
-    std::string error;
-    if (ctx.args.enable_raw_snapshots)
-    {
-        if (!request.verification_scope) return {false, "SnapshotInventoryScopeRequired"};
-        if (!InspectRawSnapshotHost(ctx, coordinator, &inventory, error))
-            return {false, error.empty() ? "SnapshotInventoryFailed" : error};
-        const auto* checkpoint = ctx.metadata_store->AuthoritativeAppleCheckpointView();
-        LiveVolumeVerificationScope expected;
-        if (!checkpoint || !DescribeVolumeVerificationSource(ctx, *ctx.metadata_store, *checkpoint, expected, error) ||
-            expected.exact != inventory.scope || request.verification_scope->exact != expected.exact ||
-            request.verification_scope->source_identity != expected.source_identity)
-            return {false, "SnapshotInventoryScopeChanged"};
-        return {true, "SnapshotInventory", std::move(inventory)};
-    }
-    const bool physical = ctx.args.enable_retained_physical_snapshot_inventory;
-    if (physical && !request.verification_scope) return {false, "SnapshotInventoryScopeRequired"};
-    if (!physical && request.verification_scope) return {false, "SnapshotImageListScopeUnexpected"};
-    if (!(physical ? InspectPhysicalSnapshotInventoryWithAuthority(ctx, coordinator, &inventory, error,
-            &*request.verification_scope, capture, deadline)
-        : InspectImageSnapshotSession(ctx, coordinator, &inventory, error, false, true)))
-        return {false, error.empty() ? "SnapshotInventoryFailed" : error};
-    return {true, "SnapshotInventory", std::move(inventory)};
-}
-
-ContainerControlActionResult SnapshotListForControl(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request)
-{
-    return SnapshotListForControlWithAuthority(ctx, coordinator, request, CaptureHeldPhysicalSnapshotInventoryAuthority);
-}
-
-struct LiveVerificationPeerProof
-{
-    MountContext* context;
-    const apfsaccess::rw::MetadataStore* store;
-    LiveVolumeVerificationScope scope;
-    apfsaccess::rw::BlockDevice::StableImageIdentity image_identity;
-    std::uint64_t journal_generation, state_epoch;
-    std::optional<std::uint64_t> store_xid;
-};
-
-bool CaptureLiveVerificationCohort(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const apfsaccess::catalog::AppleCheckpointView& published,
-    std::chrono::steady_clock::time_point deadline,
-    std::vector<LiveVerificationPeerProof>& proof, std::string& error)
-{
-    proof.clear();
-    if (ctx.container_session_contexts.empty() || ctx.container_session_contexts.size() > 100) return false;
-    for (auto* peer : ctx.container_session_contexts) {
-        if (std::chrono::steady_clock::now() >= deadline) { error = "VolumeVerificationTimedOut"; return false; }
-        if (!peer || peer->container_coordinator != &coordinator || !peer->metadata_store || !peer->tx_manager ||
-            !peer->native_write_enabled || peer->recovery_active || peer->write_degraded ||
-            &peer->metadata_store->Device() != &ctx.metadata_store->Device() ||
-            !apfsaccess::rw::VerifySnapshotRecoveryOwner(coordinator, peer->container_volume_oid,
-                *peer->tx_manager, peer->tx_journal_file.wstring(), error)) return false;
-        const auto& store = *peer->metadata_store;
-        if (!store.IsNativeWriteReady() || store.IsRecoveryRequired() || store.HasUncommittedAllocatorState() ||
-            store.PendingMutationCount() || store.PendingAllocationCount() || store.PendingDeallocationCount() ||
-            store.PendingObjectMapUpdateCount() || store.PendingBtreeRecordCount() || store.PendingPayloadByteEstimate()) return false;
-        const auto generation = peer->tx_manager->ValidatedCleanJournalGeneration();
-        const auto marks = peer->tx_manager->Watermarks();
-        if (!generation || marks.accepted_sequence != marks.apfs_durable_sequence ||
-            marks.accepted_sequence != marks.cleanup_sequence) { error = "VolumeVerificationJournalBusy"; return false; }
-        LiveVerificationPeerProof item{peer, peer->metadata_store, {}, {}, generation,
-            peer->metadata_store->StateEpoch(), peer->metadata_store->CheckpointXid()};
-        if (!DescribeVolumeVerificationSource(*peer, *peer->metadata_store, published, item.scope, error) ||
-            (!peer->metadata_store->Device().IsRawWriterAccepted() &&
-                !peer->metadata_store->Device().QueryHeldImageIdentity(item.image_identity))) return false;
-        proof.push_back(std::move(item));
-    }
-    error.clear(); return true;
-}
-
-bool SameLiveVerificationCohort(const std::vector<LiveVerificationPeerProof>& before,
-    const std::vector<LiveVerificationPeerProof>& after)
-{
-    if (before.size() != after.size()) return false;
-    for (std::size_t i = 0; i < before.size(); ++i) {
-        const auto& a = before[i]; const auto& b = after[i];
-        if (a.context != b.context || a.store != b.store || !(a.scope.exact == b.scope.exact) ||
-            a.scope.source_identity != b.scope.source_identity || a.scope.source_kind != b.scope.source_kind ||
-            !(a.image_identity == b.image_identity) || a.journal_generation != b.journal_generation ||
-            a.state_epoch != b.state_epoch || a.store_xid != b.store_xid) return false;
-    }
-    return true;
-}
-
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-std::function<void(MountContext&)> g_volume_verification_before_final_proof;
-#endif
-
-ContainerControlActionResult VolumeVerifyForControl(MountContext& ctx,
-    apfsaccess::catalog::ContainerMountCoordinator& coordinator,
-    const ContainerControlRequest& request,
-    std::chrono::milliseconds time_limit = std::chrono::milliseconds(kLiveVerificationTimeMs),
-    const apfsaccess::catalog::VerificationScope& limits = {},
-    std::size_t response_limit = kLiveVerificationResponseBytes - 256)
-{
-    const auto started = std::chrono::steady_clock::now();
-    const auto deadline = started + (std::min)(time_limit, std::chrono::milliseconds(kLiveVerificationTimeMs));
-    VolumeVerificationLocks locks(ctx);
-    if (!locks.acquired) return {false, "VolumeVerificationBusy"};
-    if (request.volume_object_id != ctx.container_volume_oid || !request.verification_scope)
-        return {false, "VolumeVerificationScopeRequired"};
-    std::string error;
-    if (!AdmitVolumeVerification(ctx, coordinator, error, deadline))
-        return {false, error.empty() ? "VolumeVerificationOwnerRefused" : error};
-    LiveVolumeVerification verification;
-    verification.deadline = deadline;
-    const std::function<bool()> within_deadline = [deadline] { return std::chrono::steady_clock::now() < deadline; };
-    const bool inspected = coordinator.InspectPublishedCheckpointForVerification(ctx.container_volume_oid,
-        [&](const apfsaccess::rw::MetadataStore& store, const apfsaccess::catalog::AppleCheckpointView& published, std::string& detail)
-        {
-            if (std::chrono::steady_clock::now() >= deadline) { detail = "VolumeVerificationTimedOut"; return false; }
-            LiveVolumeVerificationScope scope;
-            if (!DescribeVolumeVerificationSource(ctx, store, published, scope, detail)) return false;
-            if (!(scope.exact == request.verification_scope->exact) || scope.source_identity != request.verification_scope->source_identity)
-            { detail = "VolumeVerificationScopeChanged"; return false; }
-            const auto& device = store.Device();
-            std::vector<LiveVerificationPeerProof> before, after;
-            if (!CaptureLiveVerificationCohort(ctx, coordinator, published, deadline, before, detail)) return false;
-            apfsaccess::catalog::VerificationScope exact;
-            exact.exact = scope.exact;
-            exact.source_identity = scope.source_identity;
-            exact.observe_payload_content = request.action != ContainerControlAction::VolumeVerifyMetadata;
-            exact.max_reads = (std::min)(exact.max_reads, limits.max_reads);
-            exact.max_read_bytes = (std::min)(exact.max_read_bytes, limits.max_read_bytes);
-            exact.max_records = (std::min)(exact.max_records, limits.max_records);
-            exact.max_record_bytes = (std::min)(exact.max_record_bytes, limits.max_record_bytes);
-            RetainedVolumeVerificationSource source(device, exact, deadline);
-            verification.report = apfsaccess::catalog::ApfsVerifier::Verify(source, exact, within_deadline);
-            verification.source_kind = scope.source_kind;
-            if (std::chrono::steady_clock::now() >= deadline)
-            { detail = "VolumeVerificationTimedOut"; return false; }
-            verification.elapsed_ms = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - started).count());
-            std::string json;
-            if (!BuildLiveVolumeVerificationJson(verification, json, response_limit))
-            { detail = within_deadline() ? "VolumeVerificationReportBound" : "VolumeVerificationTimedOut"; return false; }
-            const auto prefix = "APFS-CONTROL/1\n" + request.request_id + "\nok\nVolumeVerificationReport\nvolume-verification-json/1\n";
-            const auto size = prefix.size() + json.size() + 1;
-            if (size > kLiveVerificationResponseBytes || !verification.report.read_budget->Materialize(1, size + 64))
-            { detail = "VolumeVerificationReportBound"; return false; }
-            verification.serialized_response.reserve(size);
-            verification.serialized_response.append(prefix).append(json).push_back('\n');
-            verification.response_request_id = request.request_id;
-#ifdef APFSACCESS_FSHOST_UNIT_TEST
-            if (g_volume_verification_before_final_proof) g_volume_verification_before_final_proof(ctx);
-#endif
-            if (!within_deadline()) { detail = "VolumeVerificationTimedOut"; return false; }
-            LiveVolumeVerificationScope current;
-            if (!DescribeVolumeVerificationSource(ctx, store, published, current, detail) || !(current.exact == scope.exact) ||
-                current.source_identity != scope.source_identity ||
-                !CaptureLiveVerificationCohort(ctx, coordinator, published, deadline, after, detail) ||
-                !SameLiveVerificationCohort(before, after))
-            { detail = "VolumeVerificationSourceChanged"; return false; }
-            if (!within_deadline()) { detail = "VolumeVerificationTimedOut"; return false; }
-            detail.clear();
-            return true;
-        }, error);
-    if (!inspected) return {false, error.empty() ? "VolumeVerificationRefused" : error};
-    ContainerControlActionResult result{true, "VolumeVerificationReport"};
-    result.volume_verification = std::move(verification);
-    return result;
-}
-#endif
 
 bool ValidateDormantActivation(const MountContext& selected,
     const std::vector<std::unique_ptr<MountContext>>& contexts,
@@ -33254,7 +28427,7 @@ bool ValidateDormantActivation(const MountContext& selected,
     if (!selected.args.readwrite || !selected.native_write_enabled || selected.write_degraded ||
         selected.recovery_active || HasBlockedRecoveryEvidence(selected) || !selected.container_coordinator)
     { error = "DormantAdmissionUnavailable"; return false; }
-    return ValidateManifestCensusAfterRecovery(*selected.container_coordinator, contexts, error);
+    return ValidateManifestCensusAfterRecovery(*selected.container_coordinator, contexts, error, true);
 }
 
 ContainerControlActionResult ActivateManifestMountForControl(
@@ -33334,25 +28507,17 @@ bool ProcessContainerControlRequest(
     {
         result = ActivateManifestMountForControl(*selected_owner, contexts, request);
     }
-    else if (request.action == ContainerControlAction::SnapshotCreate)
-    {
-        result = SnapshotCreateForControl(*selected, coordinator, request);
-    }
-    else if (request.action == ContainerControlAction::SnapshotDelete)
-    {
-        result = SnapshotDeleteForControl(*selected, coordinator, request);
-    }
-    else if (request.action == ContainerControlAction::SnapshotRecover)
-    {
-        result = SnapshotRecoverForControl(*selected, coordinator, request);
-    }
     else if (request.action == ContainerControlAction::SnapshotList)
     {
-        result = SnapshotListForControl(*selected, coordinator, request);
+        result = SnapshotListForControl(*selected, coordinator);
     }
-    else if (request.action == ContainerControlAction::VolumeVerify || request.action == ContainerControlAction::VolumeVerifyMetadata)
+    else if (request.action == ContainerControlAction::OpenPrograms)
     {
-        result = VolumeVerifyForControl(*selected, coordinator, request);
+        result = OpenProgramsForControl(*selected);
+    }
+    else if (request.action == ContainerControlAction::VolumeQuota)
+    {
+        result = VolumeQuotaForControl(*selected, coordinator, request);
     }
     else
     {
@@ -33361,8 +28526,8 @@ bool ProcessContainerControlRequest(
         result = AttachManifestMountForControl(*selected_owner, now);
     }
 
-    // The read-only query publishes only its report, without maintenance scans.
-    if (request.action != ContainerControlAction::VolumeVerify && request.action != ContainerControlAction::VolumeVerifyMetadata &&
+    // A question changes nothing the status shows.
+    if (request.action != ContainerControlAction::SnapshotList && request.action != ContainerControlAction::OpenPrograms &&
         !WriteContainerStatusFile(process_args, coordinator, contexts))
     {
         result = {false, "StatusPublishFailed"};
@@ -33394,7 +28559,6 @@ int DrainManifestContextsAfterServe(
     return exit_code;
 }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
 bool DowngradeAfterRawDevicePresenceLoss(MountContext& ctx)
 {
     if (!ctx.metadata_store ||
@@ -33420,7 +28584,6 @@ bool DowngradeAfterRawDevicePresenceLoss(MountContext& ctx)
                << L"; mount downgraded and writes disabled." << std::endl;
     return true;
 }
-#endif
 
 bool SettleFailedManifestInitialization(
     const Arguments& process_args,
@@ -33525,10 +28688,10 @@ int RunManifestServe(
     {
         MountContext& ctx = *pctx;
         WriteManifestStartupStage(process_args, "volume-setup", ctx.container_volume_oid);
-        if (!ctx.args.initially_active) continue;
         ctx.label = BuildExplorerVolumeLabel(ctx.args.volume);
         if (ctx.metadata_store && ctx.metadata_store->AuthoritativeAppleCheckpointView())
             (void)RefreshNativeVolumeLabel(ctx, false);
+        if (!ctx.args.initially_active) continue; // Mounted later, with the name set above.
         if (!ctx.api.Load(ctx.label))
         {
             std::wcerr << L"[FsHost] " << ctx.label << std::endl;
@@ -33655,9 +28818,7 @@ int RunManifestServe(
         SetConsoleCtrlHandler(CtrlHandler, TRUE);
         WriteManifestStartupStage(process_args, "control-loop-ready");
         auto last_status_tick = std::chrono::steady_clock::now();
-#ifdef APFSACCESS_HAS_RW_ENGINE
         std::vector<bool> raw_device_loss_latched(contexts.size(), false);
-#endif
         while (!g_exit.load())
         {
             if (!OwningParentIsAlive(parent_process) || !LifetimeFileExists(process_args))
@@ -33667,7 +28828,6 @@ int RunManifestServe(
             (void)ProcessContainerControlRequest(
                 process_args, coordinator, contexts);
             if (!HasActiveManifestNamespace(contexts)) break;
-#ifdef APFSACCESS_HAS_RW_ENGINE
             bool container_status_changed = false;
             for (std::size_t i = 0; i < contexts.size(); ++i)
             {
@@ -33682,7 +28842,6 @@ int RunManifestServe(
             {
                 (void)WriteContainerStatusFile(process_args, coordinator, contexts);
             }
-#endif
             const auto tick_now = std::chrono::steady_clock::now();
             if (tick_now - last_status_tick >= std::chrono::seconds(2))
             {
@@ -33730,7 +28889,6 @@ int RunManifestServe(
     (void)WriteContainerStatusFile(process_args, coordinator, contexts);
     return exit_code;
 }
-#endif
 
 bool InitializeMountNamespace(MountContext& ctx)
 {
@@ -33743,50 +28901,9 @@ bool InitializeMountNamespace(MountContext& ctx)
     root->node_kind = NodeKind::Directory;
     root->timestamp = now;
     EmplaceNodeLocked(&ctx, root);
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (ctx.metadata_store && !MergeCommittedInodeStateIntoNodeIndex(&ctx) && ctx.args.snapshot_xid) return false;
-#endif
     return EnsureDirectoryLoaded(&ctx, root);
 }
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-#include "NativeStandardSession.h"
-#include "BackupHeldMountRuntime.h"
-#endif
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-std::shared_ptr<apfsaccess::rw::BlockDevice> PrepareDirectRawKeeperSource(
-    const Arguments& args, std::string& error,
-    const std::function<std::shared_ptr<apfsaccess::rw::BlockDevice>(const Arguments&)>& open_source =
-        [](const Arguments& selected) {
-            return std::make_shared<apfsaccess::rw::BlockDevice>(selected.device, selected.device_offset_bytes);
-        })
-{
-    error.clear();
-    if (!args.readwrite || args.readonly || !IsWriteBackendMode(args.write_backend, L"Native") ||
-        !args.allow_raw_physical_write || !IsRawPhysicalDevicePath(args.device))
-    {
-        error = "RawKeeperNativeSourceRequired";
-        return {};
-    }
-    if (args.management_journal_directory.empty())
-    {
-        error = "VolumeKeeperJournalRootRequired";
-        return {};
-    }
-    auto source = open_source(args);
-    if (!source) { error = "RawKeeperSourceUnavailable"; return {}; }
-    apfsaccess::rw::MetadataStore admission_store(BuildMetadataStoreVolumeContext(args), source);
-    if (!admission_store.LoadContainerState() || !admission_store.AdmitRawDeviceWriter(error))
-    {
-        if (error.empty()) error = "RawKeeperAuthoritativeSourceRequired";
-        return {};
-    }
-    const auto admission = apfsaccess::rw::InspectHeldVolumeKeeperRaw(*source, args.management_journal_directory);
-    if (!admission.admitted) { error = admission.error; return {}; }
-    return source;
-}
-#endif
 
 #ifndef APFSACCESS_FSHOST_UNIT_TEST
 int wmain(int argc, wchar_t** argv)
@@ -33799,19 +28916,17 @@ int wmain(int argc, wchar_t** argv)
     }
     bool encrypted_context_owned = false;
     ScopeExit encrypted_early_terminal{[&]() {
-        if ((args.encrypted.enabled || args.fusion.enabled || args.system_data.enabled) && !encrypted_context_owned)
+        if ((args.encrypted.enabled) && !encrypted_context_owned)
         {
             MountContext refused; refused.args = args;
             (void)WriteTerminalMountNotReadyStatusFile(refused);
         }
     }};
-    if (args.encrypted.enabled || args.fusion.enabled || args.system_data.enabled) SetConsoleCtrlHandler(CtrlHandler, TRUE);
+    if (args.encrypted.enabled) SetConsoleCtrlHandler(CtrlHandler, TRUE);
     const bool manifest_mode = !args.container_manifest.empty();
-    if (!manifest_mode && !args.snapshot_xid && args.snapshot_name.empty() &&
-        !args.encrypted.enabled && !args.fusion.enabled && !args.system_data.enabled && !args.backup_held.enabled && !ResolveMountVolumeObjectId(args))
+    if (!manifest_mode && !args.snapshot_xid && args.snapshot_name.empty() && !args.encrypted.enabled)
     {
-        std::wcerr << L"[FsHost] Volume identity resolution failed; mount initialization cancelled."
-                   << std::endl;
+        std::wcerr << L"[FsHost] A volume is opened through --container-manifest." << std::endl;
         return 3;
     }
     HANDLE parent_process = OpenOwningParentProcess(args.parent_pid);
@@ -33831,33 +28946,17 @@ int wmain(int argc, wchar_t** argv)
                    << std::endl;
         return 14;
     }
-    // Manifest mode overrides per volume during expansion (process device
-    // is empty there and must not force every volume strict).
-    if (!manifest_mode)
+    // Changes reach the drive through a container session only. Any other writable start would lose them.
+    if (args.readwrite && args.encrypted.write_root.empty() &&
+        (!manifest_mode || !IsWriteBackendMode(args.write_backend, L"Native")))
     {
-        ApplyNonFixtureCanonicalSafetyOverrides(args);
-    }
-    if (args.readwrite && args.encrypted.write_root.empty() && args.fusion.write_root.empty() &&
-        !IsWriteBackendMode(args.write_backend, L"Overlay") &&
-        !IsWriteBackendMode(args.write_backend, L"Native"))
-    {
-        std::wcerr << L"[FsHost] --readwrite requires --write-backend Overlay or Native in this build." << std::endl;
+        std::wcerr << L"[FsHost] --readwrite requires --container-manifest and --write-backend Native." << std::endl;
         return 6;
     }
-#ifndef APFSACCESS_HAS_RW_ENGINE
-    if (args.readwrite && IsWriteBackendMode(args.write_backend, L"Native"))
-    {
-        std::wcerr << L"[FsHost] Native write backend requires APFSACCESS_HAS_RW_ENGINE build support." << std::endl;
-        return 6;
-    }
-#endif
-#ifdef APFSACCESS_HAS_RW_ENGINE
     // Container sessions: one coordinator (single raw lease) plus one
-    // per-volume argument set derived from the manifest. Legacy mode mounts
-    // exactly the wmain args.
+    // per-volume argument set derived from the manifest. A snapshot or an
+    // encrypted volume is opened with exactly the given arguments.
     std::unique_ptr<apfsaccess::catalog::ContainerMountCoordinator> container_coordinator;
-    std::shared_ptr<apfsaccess::rw::BlockDevice> direct_image_lease;
-    std::shared_ptr<apfsaccess::rw::BlockDevice> direct_raw_lease;
     std::vector<Arguments> volume_args_list;
     if (manifest_mode)
     {
@@ -33886,13 +28985,6 @@ int wmain(int argc, wchar_t** argv)
         }
         const bool managed_image_write = args.readwrite && IsWriteBackendMode(args.write_backend, L"Native") &&
             !IsRawPhysicalDevicePath(Utf8ToWide(manifest.device_path));
-        const bool raw_native_write = args.readwrite && IsWriteBackendMode(args.write_backend, L"Native") &&
-            IsRawPhysicalDevicePath(Utf8ToWide(manifest.device_path));
-        if ((managed_image_write || raw_native_write) && args.management_journal_directory.empty())
-        {
-            std::wcerr << L"[FsHost] VolumeKeeperJournalRootRequired" << std::endl;
-            return 25;
-        }
         std::string open_error;
         container_coordinator = apfsaccess::catalog::ContainerMountCoordinator::Open(
             manifest.device_path,
@@ -33910,80 +29002,21 @@ int wmain(int argc, wchar_t** argv)
             return 21;
         }
         manifest_early_terminal.CoordinatorAcquired();
-        if (managed_image_write || raw_native_write)
-        {
-            const auto admission = raw_native_write
-                ? apfsaccess::rw::InspectHeldVolumeKeeperRaw(container_coordinator->Device(), args.management_journal_directory)
-                : apfsaccess::rw::InspectHeldVolumeKeeperImage(container_coordinator->Device(),
-                    args.management_journal_directory, args.snapshot_xid != 0 || !args.snapshot_name.empty());
-            if (!admission.admitted)
-            {
-                std::wcerr << L"[FsHost] " << Utf8ToWide(admission.error) << std::endl;
-                std::vector<std::unique_ptr<MountContext>> not_started;
-                (void)SettleFailedManifestInitialization(args, *container_coordinator, not_started);
-                return 25;
-            }
-        }
         std::wcerr << L"[FsHost] Container session owner: " <<
             volume_args_list.size() << L" volume(s), uuid=" <<
             Utf8ToWide(manifest.container_uuid_hex) << L"." << std::endl;
     }
     else
     {
-        if (args.readwrite && IsWriteBackendMode(args.write_backend, L"Native") &&
-            !args.encrypted.enabled && !args.fusion.enabled && !IsRawPhysicalDevicePath(args.device))
-        {
-            if (args.management_journal_directory.empty())
-            {
-                std::wcerr << L"[FsHost] VolumeKeeperJournalRootRequired" << std::endl;
-                return 25;
-            }
-            std::string image_error;
-            direct_image_lease = apfsaccess::rw::BlockDevice::OpenExclusiveManagementImage(args.device, args.device_offset_bytes, image_error);
-            if (!direct_image_lease)
-            {
-                std::wcerr << L"[FsHost] " << Utf8ToWide(image_error) << std::endl;
-                return 25;
-            }
-            const auto admission = apfsaccess::rw::InspectHeldVolumeKeeperImage(*direct_image_lease,
-                args.management_journal_directory, args.snapshot_xid != 0 || !args.snapshot_name.empty());
-            if (!admission.admitted)
-            {
-                std::wcerr << L"[FsHost] " << Utf8ToWide(admission.error) << std::endl;
-                return 25;
-            }
-        }
-        else if (args.readwrite && IsWriteBackendMode(args.write_backend, L"Native") &&
-            IsRawPhysicalDevicePath(args.device))
-        {
-            std::string admission_error;
-            direct_raw_lease = PrepareDirectRawKeeperSource(args, admission_error);
-            if (!direct_raw_lease)
-            {
-                std::wcerr << L"[FsHost] " << Utf8ToWide(admission_error) << std::endl;
-                return 25;
-            }
-        }
         volume_args_list.push_back(args);
     }
-#else
-    if (manifest_mode)
-    {
-        std::wcerr << L"[FsHost] Container sessions require APFSACCESS_HAS_RW_ENGINE build support." << std::endl;
-        return 6;
-    }
-    std::vector<Arguments> volume_args_list;
-    volume_args_list.push_back(args);
-#endif
     std::vector<std::unique_ptr<MountContext>> session_contexts;
-#ifdef APFSACCESS_HAS_RW_ENGINE
     const auto record_startup_failure = [&args](const char* stage, const std::string& detail)
     {
         if (args.status_file.empty()) return;
         (void)WriteContainerStatusContents(args.status_file + L".startup-failure.json",
             "{\"stage\":\"" + EscapeJson(stage) + "\",\"detail\":\"" + EscapeJson(detail) + "\"}");
     };
-#endif
 #pragma warning(push)
 #pragma warning(disable:4456) // per-volume args deliberately shadows wmain args
     const int init_code = [&]() -> int
@@ -33996,17 +29029,14 @@ int wmain(int argc, wchar_t** argv)
             session_ctx->native_write_enabled = args.readwrite && IsWriteBackendMode(args.write_backend, L"Native");
             session_contexts.push_back(std::move(session_ctx));
         }
-#ifdef APFSACCESS_HAS_RW_ENGINE
         // Inspect legacy evidence before any sibling journal acquires its writer
         // lease. An owned sibling WAL must not look like unreadable legacy data.
         for (const auto& session : session_contexts)
-            if (!session->args.system_data.enabled && !session->args.backup_held.enabled) PreflightRecoveryIdentityStartup(*session);
-#endif
+            PreflightRecoveryIdentityStartup(*session);
         for (const auto& session_ctx : session_contexts)
         {
             MountContext& ctx = *session_ctx;
             const Arguments& args = ctx.args;
-#ifdef APFSACCESS_HAS_RW_ENGINE
             if (manifest_mode)
             {
                 std::wstring mount_error;
@@ -34018,8 +29048,7 @@ int wmain(int argc, wchar_t** argv)
                     return 22;
                 }
             }
-#endif
-    if (!args.encrypted.enabled && !args.fusion.enabled && !args.system_data.enabled && !InitializeSessionPaths(&ctx))
+    if (!args.encrypted.enabled && !InitializeSessionPaths(&ctx))
     {
         std::wcerr << L"[FsHost] Unable to initialize host session cache paths." << std::endl;
         return 9;
@@ -34039,36 +29068,14 @@ int wmain(int argc, wchar_t** argv)
             << L", maxDirtyTransactions=" << args.write_max_dirty_transactions
             << L", recoveryPolicy=" << args.write_recovery_policy
             << L", crashReplayMode=" << args.write_crash_replay_mode
-            << L", requireCanonicalCommit=" << (args.write_require_canonical_commit ? L"true" : L"false")
             << L", integrityCheckOnMount=" << (args.write_integrity_check_on_mount ? L"true" : L"false")
-            << L", allowLegacyScaffoldForFixtures=" << (args.allow_legacy_scaffold_for_fixtures ? L"true" : L"false")
-            << L", disallowScaffoldCommitOnNonFixture=" << (args.write_disallow_scaffold_commit_on_non_fixture ? L"true" : L"false")
-            << L", rejectScaffoldReplayBlobOnNonFixture=" << (args.write_reject_scaffold_replay_blob_on_non_fixture ? L"true" : L"false")
-            << L", requireCanonicalReplayCandidateOnNonFixture=" << (args.write_require_canonical_replay_candidate_on_non_fixture ? L"true" : L"false")
             << L", allowRawPhysicalWrite=" << (args.allow_raw_physical_write ? L"true" : L"false")
             << std::endl;
     }
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (args.readwrite && !args.encrypted.enabled && !args.fusion.enabled && !args.backup_held.enabled && !ctx.recovery_identity_blocked.load(std::memory_order_acquire))
+    if (args.readwrite && !args.encrypted.enabled && !ctx.recovery_identity_blocked.load(std::memory_order_acquire))
     {
         ctx.recovery_marker_file = BuildRecoveryMarkerPath(args);
-        if (args.enable_raw_snapshots)
-        {
-            const auto root = BuildPayloadSpoolSessionRoot(args, apfsaccess::rw::PayloadSpool::ResolveDefaultRoot());
-            ctx.raw_snapshot_startup_evidence =
-                std::make_unique<apfsaccess::fshost::NativeRawSnapshotStartupEvidence>(
-                    apfsaccess::fshost::RawSnapshotStartupEvidencePaths{ctx.recovery_marker_file.wstring(),
-                        (root / "payload-spool.idx").wstring(), (root / "payload-spool.bin").wstring()},
-                    kPayloadSpoolMaxBytes);
-            if (!ctx.raw_snapshot_startup_evidence->Ready())
-            {
-                record_startup_failure("raw-startup-evidence", ctx.raw_snapshot_startup_evidence->Failure());
-                std::wcerr << L"[FsHost] Raw snapshot startup evidence refused: "
-                    << Utf8ToWide(ctx.raw_snapshot_startup_evidence->Failure()) << std::endl;
-                return 22;
-            }
-        }
         const auto marker_result = LoadRecoveryMarkerAtStartup(ctx);
         if (marker_result.load_status == RecoveryMarkerLoadStatus::Invalid)
         {
@@ -34094,12 +29101,10 @@ int wmain(int argc, wchar_t** argv)
             }
         }
     }
-#endif
 
         (void)WriteHostStatusFile(ctx);
 
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (((args.readwrite && !args.encrypted.enabled && !args.fusion.enabled && !args.backup_held.enabled) || (manifest_mode && container_coordinator->CheckpointCensusRequired())) &&
+    if (((args.readwrite && !args.encrypted.enabled) || (manifest_mode && container_coordinator->CheckpointCensusRequired())) &&
         !ctx.recovery_identity_blocked.load(std::memory_order_acquire))
     {
         const auto wal_volume_identity = BuildWalVolumeIdentity(args);
@@ -34108,21 +29113,8 @@ int wmain(int argc, wchar_t** argv)
             apfsaccess::rw::PayloadSpool::ResolveDefaultRoot());
         ctx.tx_journal_file = spool_root / "write-ahead.wal";
         ctx.tx_manager = std::make_unique<apfsaccess::rw::TransactionManager>(args.write_safety_level);
-        if (args.enable_raw_snapshots)
-        {
-            std::string journal_error;
-            if (!ctx.tx_manager->OpenStartupJournal(ctx.tx_journal_file.wstring(), wal_volume_identity, journal_error))
-            {
-                record_startup_failure("startup-journal", journal_error);
-                std::wcerr << L"[FsHost] " << Utf8ToWide(journal_error) << std::endl;
-                return 22;
-            }
-        }
-        else
-        {
-            ctx.tx_manager->SetVolumeIdentity(wal_volume_identity);
-            ctx.tx_manager->SetJournalPath(ctx.tx_journal_file.wstring());
-        }
+        ctx.tx_manager->SetVolumeIdentity(wal_volume_identity);
+        ctx.tx_manager->SetJournalPath(ctx.tx_journal_file.wstring());
         if (manifest_mode && container_coordinator)
         {
             // Enroll the owner-derived canonical journal identity on the
@@ -34139,22 +29131,12 @@ int wmain(int argc, wchar_t** argv)
                 std::wcerr << L"[FsHost] Canonical journal enrollment unavailable; snapshot control will refuse." << std::endl;
             }
         }
-        // A readable complete Cleaned marker can outlive a failed WAL flush.
-        // Establish original evidence durability before opening/reclaiming spool.
-        if (args.backup_image.enabled && ctx.tx_manager->Watermarks().accepted_sequence != 0 &&
-            !ctx.tx_manager->FlushRetainedOriginalEvidenceDurability())
-        {
-            record_startup_failure("backup-original-barrier", "BackupOriginalJournalDurabilityUnproven");
-            std::wcerr << L"[FsHost] Backup original journal durability barrier failed." << std::endl;
-            return 22;
-        }
         const auto recovered_watermarks = ctx.tx_manager->Watermarks();
         const bool write_ahead_log_recovery_pending =
             !ctx.tx_manager->RecoveryStateValid() ||
             ctx.tx_manager->HasUnappliedAcceptedWork() ||
             recovered_watermarks.cleanup_sequence < recovered_watermarks.apfs_durable_sequence;
-        if (!args.enable_raw_snapshots)
-            (void)ArmRecoveryMarkerForPendingWriteAheadLog(ctx, write_ahead_log_recovery_pending);
+        (void)ArmRecoveryMarkerForPendingWriteAheadLog(ctx, write_ahead_log_recovery_pending);
         std::wcerr << L"[FsHost] RW journal path: " << ctx.tx_journal_file.wstring() << std::endl;
 
         ctx.payload_spool_volume_identity = WideToUtf8(wal_volume_identity);
@@ -34165,8 +29147,6 @@ int wmain(int argc, wchar_t** argv)
                 kPayloadSpoolMaxBytes,
                 kPayloadSpoolForegroundFlushBytes,
                 kPayloadSpoolForegroundFlushAppends,
-                args.enable_raw_snapshots ? 8ull * 1024ull * 1024ull : 0,
-                args.enable_raw_snapshots ? 32ull * 1024ull * 1024ull : 0,
             });
         if (ctx.payload_spool->RecoveryRequired())
         {
@@ -34177,11 +29157,9 @@ int wmain(int argc, wchar_t** argv)
             << ctx.payload_spool->SpoolFilePath().wstring()
             << std::endl;
     }
-#endif
 
-            if (args.encrypted.enabled || args.fusion.enabled || args.system_data.enabled) encrypted_context_owned = true;
+            if (args.encrypted.enabled) encrypted_context_owned = true;
         }
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (manifest_mode && container_coordinator->CheckpointCensusRequired())
         {
             std::string census_error;
@@ -34193,82 +29171,27 @@ int wmain(int argc, wchar_t** argv)
                 return 22;
             }
         }
-        if (manifest_mode && volume_args_list.front().enable_raw_snapshots)
-        {
-            std::string startup_error;
-            if (!PrepareRawSnapshotHostStartup(*container_coordinator, session_contexts, startup_error))
-            {
-                record_startup_failure("raw-cohort", startup_error);
-                std::wcerr << L"[FsHost] Raw snapshot cohort startup refused: " << Utf8ToWide(startup_error) << std::endl;
-                return 22;
-            }
-            for (const auto& session : session_contexts)
-            {
-                if (!session->raw_snapshot_restart_sequence) continue;
-                SnapshotControlLocks gates(*session, true);
-                if (!gates.acquired) return 22;
-                const auto recovered = RawSnapshotRecoverForControl(*session, *container_coordinator);
-                if (!recovered.success)
-                {
-                    record_startup_failure("raw-recovery", recovered.code);
-                    std::wcerr << L"[FsHost] Raw snapshot startup recovery refused: "
-                        << Utf8ToWide(recovered.code) << std::endl;
-                    return 22;
-                }
-            }
-        }
-#endif
         for (const auto& session_ctx : session_contexts)
         {
             MountContext& ctx = *session_ctx;
             const auto& args = ctx.args;
-#ifdef APFSACCESS_HAS_RW_ENGINE
             bool payload_spool_recovery_pending = ctx.payload_spool && ctx.payload_spool->RecoveryRequired();
             const auto recovered_watermarks = ctx.tx_manager
                 ? ctx.tx_manager->Watermarks() : apfsaccess::rw::TransactionManager::DurabilityWatermarks{};
             bool write_ahead_log_recovery_pending = ctx.tx_manager &&
                 (!ctx.tx_manager->RecoveryStateValid() || ctx.tx_manager->HasUnappliedAcceptedWork() ||
                  recovered_watermarks.cleanup_sequence < recovered_watermarks.apfs_durable_sequence);
-    if (args.system_data.enabled)
-    {
-        if (!PrepareSystemDataMount(ctx, parent_process))
-        {
-            (void)WriteTerminalMountNotReadyStatusFile(ctx);
-            std::wcerr << L"[FsHost] System/Data table route refused: "
-                << (ctx.system_data ? Utf8ToWide(ctx.system_data->error) : L"InvalidSelection") << std::endl;
-            return 27;
-        }
-    }
-    else if (args.fusion.enabled)
-    {
-        if (!PrepareFusionMount(ctx, parent_process))
-        {
-            (void)WriteTerminalMountNotReadyStatusFile(ctx);
-            std::wcerr << L"[FsHost] Fusion startup refused: " << (ctx.fusion?Utf8ToWide(ctx.fusion->error):L"InvalidSelection") << std::endl;
-            return 26;
-        }
-    }
-    else if (args.encrypted.enabled)
+    if (args.encrypted.enabled)
     {
         if (!PrepareEncryptedMountWithDiagnostic(ctx, parent_process))
         {
             (void)WriteTerminalMountNotReadyStatusFile(ctx);
             std::wcerr << L"[FsHost] Encrypted startup refused: stage="
                 << Utf8ToWide(ctx.encrypted_startup_failure_stage)
-                << L", mode=" << (args.encrypted.write_root.empty() ? L"ReadOnly" : L"ReadWrite") << std::endl;
+                << L", mode=" << (args.encrypted.write_root.empty() ? L"ReadOnly" : L"ReadWrite")
+                << L" " << Utf8ToWide(ctx.encrypted_startup_error) << std::endl;
             return 24;
         }
-    }
-    else if (args.backup_held.enabled)
-    {
-        if (!PrepareBackupHeldMount(ctx))
-        {
-            record_startup_failure("backup-held-startup", ctx.backup_held ? ctx.backup_held->error : "BackupHeldOwnerMissing");
-            (void)WriteTerminalMountNotReadyStatusFile(ctx);
-            return 22;
-        }
-        RefreshReportedVolumeInfoFromMetadata(ctx);
-        if (!ValidateDirectNativeStartup(ctx)) return 22;
     }
     else if (args.snapshot_xid || !args.snapshot_name.empty())
     {
@@ -34282,27 +29205,11 @@ int wmain(int argc, wchar_t** argv)
     }
     else
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
-        if (manifest_mode)
+        ctx.metadata_store = container_coordinator->FindSessionStore(ctx.container_volume_oid);
+        if (ctx.metadata_store == nullptr)
         {
-            // Borrow the coordinator-owned session mounted above; the same
-            // providers the legacy path sets below are wired right after.
-            ctx.metadata_store =
-                container_coordinator->FindSessionStore(ctx.container_volume_oid);
-            if (ctx.metadata_store == nullptr)
-            {
-                std::wcerr << L"[FsHost] Container session vanished before bootstrap." << std::endl;
-                return 22;
-            }
-        }
-        else
-#endif
-        {
-        auto rw_context = BuildMetadataStoreVolumeContext(args);
-        ctx.owned_metadata_store =
-            std::make_unique<apfsaccess::rw::MetadataStore>(std::move(rw_context),
-                direct_raw_lease ? direct_raw_lease : direct_image_lease);
-        ctx.metadata_store = ctx.owned_metadata_store.get();
+            std::wcerr << L"[FsHost] Container session vanished before bootstrap." << std::endl;
+            return 22;
         }
         ctx.metadata_store->SetFilePayloadProvider(
             [session_handle = session_ctx.get()](const std::wstring& path, std::uint64_t logical_size) -> std::optional<std::vector<std::byte>>
@@ -34323,6 +29230,17 @@ int wmain(int argc, wchar_t** argv)
                 // Commit callbacks run under metadata locks; read only the
                 // requested hydrated range and let sparse tail bytes stay zero.
                 return ReadHydratedPayloadRangeForPath(session_handle, path, identity, offset, destination);
+            });
+        ctx.metadata_store->SetPublicationNoteHook(
+            [session_handle = session_ctx.get()](std::uint64_t xid, const auto& superblock)
+            {
+                // Some saves hold the journal themselves. Without the note they are recognised by their contents.
+                std::unique_lock<std::mutex> journal(session_handle->tx_mutex, std::try_to_lock);
+                for (int i = 0; !journal.owns_lock() && i < 50; ++i) { Sleep(1); (void)journal.try_lock(); }
+                if (!journal.owns_lock() || !session_handle->tx_manager ||
+                    (session_handle->tx_manager->HasUnappliedAcceptedWork() &&
+                        !session_handle->tx_manager->NotePublication(xid, superblock)))
+                    std::wcerr << L"[FsHost] Saving without a note in the journal (checkpoint " << xid << L")." << std::endl;
             });
         ctx.metadata_store->SetCommitStageHook(
             [session_handle = session_ctx.get()](std::string_view stage) -> bool
@@ -34352,14 +29270,7 @@ int wmain(int argc, wchar_t** argv)
                 return false;
             },
             false);
-        // Manifest sessions arrive with container + volume state loaded by
-        // MountVolume (and the write path when requested); only the shared
-        // post-load sequence below still runs (replay, reconciliation).
-        if (!manifest_mode && !ctx.metadata_store->LoadContainerState())
-        {
-            std::wcerr << L"[FsHost] RW engine bootstrap warning: unable to parse APFS container superblock from device path '" << args.device << L"'." << std::endl;
-        }
-        else
+        // MountVolume loaded the container and volume state; replay and reconciliation follow here.
         {
             ctx.args.incompatible_features =
                 ctx.metadata_store->Context().incompatible_features;
@@ -34371,20 +29282,11 @@ int wmain(int argc, wchar_t** argv)
                 << L", totalBlocks=" << total_blocks
                 << L", checkpointXid=" << checkpoint_xid << L")." << std::endl;
 
-            if (!manifest_mode && !ctx.metadata_store->LoadVolumeState())
-            {
-                RefreshReportedVolumeInfoFromMetadata(ctx);
-                RecordVolumeStateBootstrapFailure(ctx);
-            }
-            else if (!args.readwrite)
+            if (!args.readwrite || HasBlockedRecoveryEvidence(ctx))
             {
                 RefreshReportedVolumeInfoFromMetadata(ctx);
             }
-            else if (HasBlockedRecoveryEvidence(ctx))
-            {
-                RefreshReportedVolumeInfoFromMetadata(ctx);
-            }
-            else if (ctx.native_write_enabled && !ctx.metadata_store->PrepareNativeWritePath())
+            else if (ctx.native_write_enabled && !ctx.metadata_store->EnsureNativeWritePath())
             {
                 RefreshReportedVolumeInfoFromMetadata(ctx);
                 auto recovery_reason = ctx.metadata_store->RecoveryReason();
@@ -34418,11 +29320,8 @@ int wmain(int argc, wchar_t** argv)
                 RefreshReportedVolumeInfoFromMetadata(ctx);
                 // The strict view is available only after native preparation.
                 // Refuse unsupported direct topology before replay or provider startup.
-                if (!ValidateDirectNativeStartup(ctx)) return 22;
                 const auto recovery_before_replay = ctx.metadata_store->IsRecoveryRequired();
-                const auto replay_result = args.enable_raw_snapshots
-                    ? ctx.raw_snapshot_startup_admitted && !recovery_before_replay
-                    : ctx.metadata_store->ReplayOrRecover();
+                const auto replay_result = ctx.metadata_store->ReplayOrRecover();
                 if (!replay_result)
                 {
                     const auto recovery_still_required =
@@ -34468,14 +29367,14 @@ int wmain(int argc, wchar_t** argv)
                         ctx.runtime_last_recovery_action = L"ReplayApplied";
                     }
                     std::wcerr << L"[FsHost] RW recovery replay applied successfully; checkpoint state reconciled." << std::endl;
-                    if (!args.enable_raw_snapshots) ClearRecoveredMarkerIfClean(
+                    ClearRecoveredMarkerIfClean(
                         ctx,
                         L"RecoveryMarkerClearedAfterReplay",
                         payload_spool_recovery_pending);
                 }
                 else if (replay_result)
                 {
-                    if (!args.enable_raw_snapshots) ClearRecoveredMarkerIfClean(
+                    ClearRecoveredMarkerIfClean(
                         ctx,
                         L"RecoveryMarkerClearedAfterReplay",
                         payload_spool_recovery_pending);
@@ -34530,20 +29429,10 @@ int wmain(int argc, wchar_t** argv)
             std::wcerr << L"[FsHost] Accepted-write replay completed and cleanup watermarks converged."
                 << std::endl;
         }
-        if (!args.enable_raw_snapshots)
-        {
-            std::string backup_cleanup_error;
-            if (!ReconcileCleanedBackupPayloadSpool(ctx, backup_cleanup_error))
-            {
-                record_startup_failure("backup-cleaned-spool", backup_cleanup_error);
-                return 22;
-            }
-            ReconcilePayloadSpoolRecoveryAfterMetadataBootstrap(ctx, payload_spool_recovery_pending);
-            ReconcileWriteAheadLogRecoveryAfterMetadataBootstrap(ctx, write_ahead_log_recovery_pending);
-        }
+        ReconcilePayloadSpoolRecoveryAfterMetadataBootstrap(ctx, payload_spool_recovery_pending);
+        ReconcileWriteAheadLogRecoveryAfterMetadataBootstrap(ctx, write_ahead_log_recovery_pending);
         (void)WriteHostStatusFile(ctx);
     }
-#endif
 
     if (!ctx.api.Load(ctx.label))
     {
@@ -34558,19 +29447,17 @@ int wmain(int argc, wchar_t** argv)
         return 5;
     }
 
-    if (!ctx.encrypted && !ctx.fusion && !ctx.system_data && !InitializeMountNamespace(ctx))
+    if (!ctx.encrypted && !InitializeMountNamespace(ctx))
     {
         std::wstring root_failure_reason;
         {
             std::lock_guard<std::recursive_mutex> runtime_lock(ctx.runtime_state_mutex);
             root_failure_reason = ctx.runtime_recovery_reason;
         }
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (root_failure_reason.empty() && ctx.metadata_store)
         {
             root_failure_reason = ctx.metadata_store->RecoveryReason();
         }
-#endif
         {
             std::lock_guard<std::recursive_mutex> runtime_lock(ctx.runtime_state_mutex);
             if (ctx.runtime_recovery_reason.empty())
@@ -34594,7 +29481,6 @@ int wmain(int argc, wchar_t** argv)
         if (ctx.sd) { LocalFree(ctx.sd); ctx.sd = nullptr; }
         return 5;
     }
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (manifest_mode)
     {
         std::string checkpoint_error;
@@ -34607,7 +29493,6 @@ int wmain(int argc, wchar_t** argv)
             return 22;
         }
     }
-#endif
         }
 #pragma warning(pop)
         if (manifest_mode)
@@ -34623,16 +29508,13 @@ int wmain(int argc, wchar_t** argv)
     }();
     if (init_code != 0)
     {
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (manifest_mode && container_coordinator)
         {
             (void)SettleFailedManifestInitialization(args, *container_coordinator, session_contexts);
             return init_code;
         }
-#endif
         for (const auto& done_ctx : session_contexts)
         {
-            if (done_ctx->fusion) { done_ctx->fusion->Close(); (void)WriteTerminalMountNotReadyStatusFile(*done_ctx); }
             if (done_ctx->encrypted) { done_ctx->encrypted->Close(); (void)WriteTerminalMountNotReadyStatusFile(*done_ctx); }
             CleanupHydrationSession(done_ctx.get());
         }
@@ -34649,48 +29531,33 @@ int wmain(int argc, wchar_t** argv)
         }
     };
     MountContext& ctx = *session_contexts[0];
-#ifdef APFSACCESS_HAS_RW_ENGINE
     if (manifest_mode)
     {
         return RunManifestServe(args, *container_coordinator, session_contexts, parent_process);
     }
-#endif
 
-    ctx.label = ctx.system_data ? ctx.system_data->label : ctx.fusion ? ctx.fusion->label : ctx.encrypted ? ctx.encrypted->label : ctx.args.snapshot_xid
+    ctx.label = ctx.encrypted ? ctx.encrypted->label : ctx.args.snapshot_xid
         ? L"Snapshot " + std::to_wstring(ctx.args.snapshot_xid) + L" (read-only)"
         : BuildExplorerVolumeLabel(args.volume);
-
-#ifdef APFSACCESS_HAS_RW_ENGINE
-    if (args.standard_stdio)
-    {
-        const auto result = native_standard::Run(session_contexts[0], parent_process);
-        if (ctx.sd) { LocalFree(ctx.sd); ctx.sd = nullptr; }
-        return result;
-    }
-#endif
 
     FILETIME now{};
     GetSystemTimeAsFileTime(&now);
     FSP_FSCTL_VOLUME_PARAMS vp{};
     ConfigureVolumeParamsForExplorer(ctx, now, vp);
 
-    const auto& iface = ctx.system_data ? SystemDataServeInterface() : ctx.fusion ? FusionServeInterface() : ctx.encrypted
+    const auto& iface = ctx.encrypted
         ? ctx.encrypted->writer ? EncryptedWritableServeInterface() : EncryptedServeInterface() : ContainerServeInterface();
 
     ScopeExit encrypted_terminal{[&]() {
-        if (ctx.system_data) { ctx.system_data->Close(); ctx.mount_ready=false; (void)WriteTerminalMountNotReadyStatusFile(ctx); }
-        if (ctx.fusion) { ctx.fusion->Close(); ctx.mount_ready=false; (void)WriteTerminalMountNotReadyStatusFile(ctx); }
         if (ctx.encrypted) { ctx.encrypted->Close(); encrypted_mount::Wipe(ctx.label); ctx.mount_ready=false; (void)WriteTerminalMountNotReadyStatusFile(ctx); }
     }};
-    if (ctx.system_data && ctx.system_data->cancelled.load()) return 27;
-    if (ctx.fusion && ctx.fusion->cancelled->load()) return 26;
     if (ctx.encrypted && ctx.encrypted->cancelled->load()) return 24;
 
     if (!OwningParentIsAlive(parent_process) || !PrepareLifetimeFile(args))
     {
         if (ctx.sd) LocalFree(ctx.sd);
         std::wcerr << L"[FsHost] Mount startup was cancelled before publication." << std::endl;
-        return ctx.system_data ? 27 : ctx.fusion ? 26 : ctx.encrypted ? 24 : 0;
+        return ctx.encrypted ? 24 : 0;
     }
 
     NTSTATUS st = ctx.api.Create(const_cast<PWSTR>(L"" FSP_FSCTL_DISK_DEVICE_NAME), &vp, &iface, &ctx.fs);
@@ -34732,10 +29599,9 @@ int wmain(int argc, wchar_t** argv)
     ctx.winfsp_lifecycle_phase.store(
         WinFspLifecyclePhase::Dispatching,
         std::memory_order_release);
-#ifdef APFSACCESS_HAS_RW_ENGINE
     try
     {
-        if (!ctx.encrypted && !ctx.fusion && !ctx.system_data) StartDeferredCommitWorker(&ctx);
+        if (!ctx.encrypted) StartDeferredCommitWorker(&ctx);
     }
     catch (...)
     {
@@ -34747,12 +29613,9 @@ int wmain(int argc, wchar_t** argv)
         }
         return 25;
     }
-#endif
     bool shell_drive_announced = false;
     if (OwningParentIsAlive(parent_process) && LifetimeFileExists(args) &&
-        (!ctx.system_data || !ctx.system_data->cancelled.load()) &&
-        (!ctx.encrypted || !ctx.encrypted->cancelled->load()) &&
-        (!ctx.fusion || !ctx.fusion->cancelled->load()))
+        (!ctx.encrypted || !ctx.encrypted->cancelled->load()))
     {
         ctx.mount_ready.store(true, std::memory_order_release);
         (void)WriteHostStatusFile(ctx);
@@ -34771,17 +29634,14 @@ int wmain(int argc, wchar_t** argv)
 
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
     bool raw_device_loss_latched = false;
+    std::string open_programs;
     while (!g_exit.load())
     {
-        if (ctx.system_data)
+        // An encrypted image has no control endpoint to ask, so the answer is always there.
+        if (ctx.encrypted)
         {
-            (void)SystemDataCall(ctx.fs,"SystemDataHealth",[](MountContext&,system_data_mount::State&){return STATUS_SUCCESS;});
-            if (ctx.system_data->cancelled.load()) break;
-        }
-        if (ctx.fusion)
-        {
-            (void)FusionCall(ctx.fs,"FusionHealth",[](MountContext&,fusion_mount::State&){return STATUS_SUCCESS;});
-            if (ctx.fusion->cancelled->load()) break;
+            auto now = OpenProgramsForControl(ctx).answer;
+            if (now != open_programs && WriteContainerStatusContents(args.status_file + L".programs", now)) open_programs = std::move(now);
         }
         if (ctx.encrypted && ctx.encrypted->source && !ctx.encrypted->source->VerifyUnchanged())
         { ctx.encrypted->failed=true; ctx.encrypted->Cancel(); }
@@ -34794,14 +29654,12 @@ int wmain(int argc, wchar_t** argv)
         {
             break;
         }
-#ifdef APFSACCESS_HAS_RW_ENGINE
         if (!raw_device_loss_latched && ctx.metadata_store &&
             DowngradeAfterRawDevicePresenceLoss(ctx))
         {
             raw_device_loss_latched = true;
             (void)WriteHostStatusFile(ctx);
         }
-#endif
         if (ctx.callback_status_publish_pending.load(std::memory_order_acquire))
         {
             WriteCallbackWatchdogFile(ctx);

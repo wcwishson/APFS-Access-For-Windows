@@ -24,7 +24,7 @@ bool NativeScratchEmpty(const Store& store)
 {
     return !store.PendingMutationCount() && !store.PendingObjectMapUpdateCount() &&
         !store.PendingAllocationCount() && !store.PendingSpacemanAllocationIndexCount() &&
-        !store.PendingDeallocationCount() && !store.PendingBtreeRecordCount() &&
+        !store.PendingDeallocationCount() &&
         !store.PendingPayloadObjectSummaryCount() && !store.PendingPayloadDirtyByteEstimate();
 }
 
@@ -160,6 +160,7 @@ struct OriginalSiblingRecoveryPeers
         // bootstrap still takes the complete original peer set's real gates.
         selected.container_session_contexts = {&selected, &sibling};
         sibling.container_session_contexts = selected.container_session_contexts;
+        ShareMutationGate(selected.container_session_contexts);
     }
     ~OriginalSiblingRecoveryPeers()
     {
@@ -226,9 +227,7 @@ struct CapacityFixture : NativeCompressionManifest266Fixture
         if (!SortAppleBtreeRecords(records, AppleBtreeKeyOrder::FileSystemCaseSensitive, error) ||
             !SortAppleBtreeRecords(volume.extentref_records, AppleBtreeKeyOrder::PhysicalExtent, error) ||
             !WriteFileBytes(fixture.image.path, apfsaccess::testfixture::BuildStoreImage(builder)) || !fixture.Initialize(true)) return false;
-        fixture.context->args.write_require_canonical_commit = true;
         sibling.args = ManifestSessionArgs(fixture.image.path, 102, Utf8ToWide(fixture.coordinator->ContainerUuidHex()), L"private-beta-279", true);
-        sibling.args.write_require_canonical_commit = true; sibling.args.allow_legacy_scaffold_for_fixtures = false;
         std::wstring mount_error;
         return Require(MountManifestSession(*fixture.coordinator, sibling.args, sibling, mount_error),
             "refusal279: large valid compressed source has a real second-volume session");
@@ -279,7 +278,7 @@ bool TestNativeCompressionManifestOlderQueueRefusal279()
             !before.Unchanged(f)) return false;
         {
             OriginalSiblingRecoveryPeers recovery_peers(f);
-            if (!Require(ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(f.sibling) &&
+            if (!Require(RecoverForTest(f.sibling) &&
                     f.sibling.metadata_store->LookupCommittedInodeByPath(L"\\accepted-sibling-279") &&
                     !f.sibling.tx_manager->HasUnappliedAcceptedWork() &&
                     f.sibling.tx_manager->Watermarks().cleanup_sequence == sibling_marks.accepted_sequence && SameQueue(c, queue),

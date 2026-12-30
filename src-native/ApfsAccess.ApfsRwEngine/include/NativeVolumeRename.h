@@ -14,8 +14,6 @@ struct NativeVolumeRename
 {
     bool quota_reserve = false;
     std::uint64_t quota_blocks = 0, reserve_blocks = 0;
-    std::string image_identity;
-    std::string space_census_sha256;
     std::uint64_t checkpoint = 0;
     std::uint64_t volume = 0;
     std::string container_uuid;
@@ -64,13 +62,8 @@ inline std::vector<std::byte> EncodeNativeVolumeRename(const NativeVolumeRename&
     const auto put = [&](std::uint64_t n) {
         for (unsigned i = 0; i != 8; ++i) bytes.push_back(std::byte((n >> (8 * i)) & 255));
     };
-    put(value.quota_reserve ? 0x31535251 : 0x314e5256); put(value.checkpoint); put(value.volume);
-    if (value.quota_reserve) {
-        put(value.quota_blocks); put(value.reserve_blocks); put(value.image_identity.size());
-        for (unsigned char c : value.image_identity) bytes.push_back(std::byte(c));
-        put(value.space_census_sha256.size());
-        for (unsigned char c : value.space_census_sha256) bytes.push_back(std::byte(c));
-    }
+    put(value.quota_reserve ? 0x32535251 : 0x314e5256); put(value.checkpoint); put(value.volume);
+    if (value.quota_reserve) { put(value.quota_blocks); put(value.reserve_blocks); }
     for (const auto* s : {&value.container_uuid, &value.volume_uuid, &value.old_label, &value.new_label})
     {
         put(s->size());
@@ -93,21 +86,20 @@ inline bool DecodeNativeVolumeMetadata(std::span<const std::byte> bytes, NativeV
         return n;
     };
     const auto magic = get();
-    if (magic != 0x314e5256 && magic != 0x31535251) return false;
+    // QRS1 also carried an image identity and a census digest; the superblock
+    // preimage below already binds the operation to one state of one volume.
+    const bool first_quota_format = magic == 0x31535251;
+    if (magic != 0x314e5256 && magic != 0x32535251 && !first_quota_format) return false;
     NativeVolumeRename value;
-    value.quota_reserve = magic == 0x31535251;
+    value.quota_reserve = magic != 0x314e5256;
     value.checkpoint = get(); value.volume = get();
     if (value.quota_reserve) {
         value.quota_blocks = get(); value.reserve_blocks = get();
-        const auto size = get();
-        if (!valid || size != 80 || size > bytes.size() - at) return false;
-        value.image_identity.assign(reinterpret_cast<const char*>(bytes.data()+at), size); at += size;
-        if (value.image_identity.find_first_not_of("0123456789abcdef") != std::string::npos ||
-            (value.quota_blocks && value.reserve_blocks > value.quota_blocks)) return false;
-        const auto digest_size=get();
-        if(!valid || digest_size!=64 || digest_size>bytes.size()-at)return false;
-        value.space_census_sha256.assign(reinterpret_cast<const char*>(bytes.data()+at),digest_size);at+=digest_size;
-        if(value.space_census_sha256.find_first_not_of("0123456789abcdef")!=std::string::npos)return false;
+        if (value.quota_blocks && value.reserve_blocks > value.quota_blocks) return false;
+        if (first_quota_format) for (const std::uint64_t expected : {80, 64}) {
+            if (get() != expected || !valid || expected > bytes.size() - at) return false;
+            at += static_cast<std::size_t>(expected);
+        }
     }
     for (auto* s : {&value.container_uuid, &value.volume_uuid, &value.old_label, &value.new_label})
     {

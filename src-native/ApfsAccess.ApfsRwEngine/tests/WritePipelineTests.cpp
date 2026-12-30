@@ -115,38 +115,6 @@ bool TestDeferredCloseCancellationPolicy()
                "non-close delete boundary should cancel deferred close");
 }
 
-bool TestStagingPolicy()
-{
-    using apfsaccess::rw::WritePipeline;
-
-    const auto disabled = WritePipeline::StageForegroundMutation({ false, true, 0, 128 });
-    if (!Require(!disabled.should_stage && !disabled.should_drain_dirty_limit, "disabled native writes should not stage"))
-    {
-        return false;
-    }
-
-    const auto under_limit = WritePipeline::StageForegroundMutation({ true, true, 7, 128 });
-    if (!Require(under_limit.should_stage && !under_limit.should_drain_dirty_limit, "under dirty limit should stage"))
-    {
-        return false;
-    }
-
-    const auto at_limit = WritePipeline::StageForegroundMutation({ true, true, 128, 128 });
-    if (!Require(!at_limit.should_stage && at_limit.should_drain_dirty_limit, "dirty limit should request drain"))
-    {
-        return false;
-    }
-
-    const auto payload = WritePipeline::StagePayloadRange({ true, true, true, 4096, true });
-    if (!Require(payload.should_write_through, "prepared payload should write through when all gates are open"))
-    {
-        return false;
-    }
-
-    const auto empty_payload = WritePipeline::StagePayloadRange({ true, true, true, 0, true });
-    return Require(!empty_payload.should_write_through, "empty payload should not write through");
-}
-
 bool TestBarrierAndDrainPolicy()
 {
     using apfsaccess::rw::WritePipeline;
@@ -208,23 +176,6 @@ bool TestHydrationWritePolicy()
         return false;
     }
     if (!Require(write_back_spool.should_stage_payload_spool, "spool-backed write should stage payload"))
-    {
-        return false;
-    }
-
-    const auto mirrored_write_back = WritePipeline::PlanForegroundPayloadStorage({
-        true,
-        true,
-        true,
-        true,
-        false,
-        64 * 1024,
-        true,
-    });
-    if (!Require(mirrored_write_back.should_stage_payload_spool,
-            "hydration mirror should retain authoritative payload-spool staging") ||
-        !Require(mirrored_write_back.should_write_hydration_file,
-            "hydration mirror should also populate the non-authoritative hydration file"))
     {
         return false;
     }
@@ -320,26 +271,16 @@ bool TestDirtyStatusSuppressesStaleDeferredCloseWhenClean()
            Require(status.deferred_close_commit_count == 3, "clean dirty snapshot should keep cumulative deferred count");
 }
 
-bool TestAbortOrFailClosedPolicy()
-{
-    using apfsaccess::rw::WritePipeline;
-
-    const auto decision = WritePipeline::AbortOrFailClosed({ true, true });
-    return Require(decision.should_abort, "abort request should be preserved") &&
-           Require(decision.should_fail_closed, "fail-closed policy should be preserved");
-}
 }
 
 int main()
 {
     if (!TestCommitRequestClassification() ||
         !TestDeferredCloseCancellationPolicy() ||
-        !TestStagingPolicy() ||
         !TestBarrierAndDrainPolicy() ||
         !TestHydrationWritePolicy() ||
         !TestDirtyStatusSnapshot() ||
-        !TestDirtyStatusSuppressesStaleDeferredCloseWhenClean() ||
-        !TestAbortOrFailClosedPolicy())
+        !TestDirtyStatusSuppressesStaleDeferredCloseWhenClean())
     {
         return 1;
     }

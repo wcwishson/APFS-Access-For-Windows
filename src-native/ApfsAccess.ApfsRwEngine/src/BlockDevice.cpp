@@ -1,5 +1,4 @@
 #include "BlockDevice.h"
-#include "SoftwareTransitionHeldImageAuthority.h"
 #include "VolumePhysicalInstanceInternal.h"
 
 #include <algorithm>
@@ -316,25 +315,6 @@ bool QueryHeldReadWriteHandle(HANDLE handle, ULONG expected_handles)
         query_object(handle, ObjectBasicInformation, &information, sizeof(information), nullptr) >= 0 &&
         (information.GrantedAccess & access) == access &&
         information.HandleCount == expected_handles;
-}
-
-bool IsExclusiveRepairImageHandle(HANDLE handle)
-{
-    if (!QueryHeldReadWriteHandle(handle, 1)) return false;
-    // Only ordinary files reach this check. Probe the held object at adoption,
-    // never a pathname, and accept only an explicit sharing refusal.
-    for (const DWORD access : std::array<DWORD, 3>{FILE_READ_DATA, FILE_WRITE_DATA, DELETE})
-    {
-        const auto probe = ReOpenFile(handle, access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
-        if (probe != INVALID_HANDLE_VALUE)
-        {
-            CloseHandle(probe);
-            return false;
-        }
-        if (GetLastError() != ERROR_SHARING_VIOLATION) return false;
-    }
-    return true;
 }
 
 struct ThreadLocalOverlappedEvent
@@ -3199,6 +3179,13 @@ bool BlockDevice::EnsureMergedBatchScratch(std::size_t bytes, std::size_t preser
         return true;
     }
 
+    // A batch that keeps earlier merged chunks grows one chunk at a time; grow
+    // by half again so a large commit (hundreds of 1 MiB chunks) copies its
+    // merged bytes a bounded number of times instead of once per chunk.
+    if (preserve_bytes > 0 && merged_batch_scratch_capacity_ <= (std::numeric_limits<std::size_t>::max)() / 3 * 2)
+    {
+        bytes = (std::max)(bytes, merged_batch_scratch_capacity_ + merged_batch_scratch_capacity_ / 2);
+    }
     auto scratch = std::make_unique_for_overwrite<std::byte[]>(bytes);
     if (preserve_bytes > 0 && merged_batch_scratch_)
     {
@@ -3273,35 +3260,6 @@ std::shared_ptr<BlockDevice> BlockDevice::OpenStableReadOnlyImage(
     device->regular_file_.store(true, std::memory_order_release);
     return device;
 }
-
-std::shared_ptr<BlockDevice> BlockDevice::AdoptExclusiveRepairImage(
-    std::wstring path, HANDLE handle, std::string& error)
-{
-    auto device = std::make_shared<BlockDevice>(std::move(path), 0);
-    device->read_handle_.store(handle);
-    FILE_ID_INFO identity{}; FILE_STANDARD_INFO standard{};
-    if (!QueryRegularFileIdentity(handle, identity) ||
-        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) ||
-        standard.DeletePending || standard.NumberOfLinks != 1 || standard.EndOfFile.QuadPart <= 0 ||
-        standard.EndOfFile.QuadPart > 256ll * 1024 * 1024) {
-        error = "Exclusive bounded ordinary image required"; return nullptr;
-    }
-    const bool exclusive_source = IsExclusiveRepairImageHandle(handle);
-    HANDLE writer = INVALID_HANDLE_VALUE;
-    if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &writer,
-        0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        error = "Cannot duplicate held repair image"; return nullptr;
-    }
-    device->write_handle_.store(writer);
-    device->regular_file_.store(true); device->writable_.store(true);
-    device->AdvanceWriteSourceGenerationLocked();
-    device->exclusive_write_image_identity_ = identity;
-    device->exclusive_write_image_size_bytes_ = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
-    device->exclusive_write_image_ = exclusive_source;
-    return device;
-}
-
-#include "BlockDeviceSoftwareTransitionImage.inc"
 
 bool BlockDevice::RevalidateStableReadOnlyImage() const
 {
@@ -3405,8 +3363,7 @@ bool BlockDevice::AdmitExclusiveRawWriterImpl(std::uint64_t limit_bytes, std::st
     {
         return fail("RawWriterPathNotPhysicalDrive");
     }
-    if (qualified_interface && (path_.size() > 4096 || path_.find(L'\0') != std::wstring::npos ||
-        path_.size() <= 12 || _wcsnicmp(path_.c_str(), L"\\\\?\\USBSTOR#", 12) != 0))
+    if (qualified_interface && !physical_instance::IsDiskInterface(path_))
         return fail("RawWriterQualifiedInterfaceInvalid");
     if (write_handle_.load(std::memory_order_acquire) != INVALID_HANDLE_VALUE ||
         raw_writer_accepted_.load(std::memory_order_acquire))
@@ -3588,24 +3545,6 @@ bool BlockDevice::AdmitExclusiveRawWriterImpl(std::uint64_t limit_bytes, std::st
     return true;
 }
 
-bool BlockDevice::QueryRegularImageIdentity(std::string& out) const
-{
-    out.clear();
-    if (!IsRegularFile()) return false;
-    const auto handle = EnsureReadHandle();
-    FILE_ID_INFO id{}; FILE_STANDARD_INFO info{};
-    if (handle == INVALID_HANDLE_VALUE ||
-        !GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id)) ||
-        !GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof(info)) ||
-        info.Directory || info.DeletePending || info.EndOfFile.QuadPart <= 0) return false;
-    const char hex[] = "0123456789abcdef";
-    const auto append = [&](std::uint64_t n) { for (int i=15; i>=0; --i) out.push_back(hex[(n>>(i*4))&15]); };
-    append(id.VolumeSerialNumber);
-    for (auto b : id.FileId.Identifier) { out.push_back(hex[b>>4]); out.push_back(hex[b&15]); }
-    append(base_offset_bytes_); append(static_cast<std::uint64_t>(info.EndOfFile.QuadPart));
-    return true;
-}
-
 bool BlockDevice::QueryStableReadOnlyImageIdentity(StableImageIdentity& out) const
 {
     out = {};
@@ -3621,23 +3560,6 @@ bool BlockDevice::QueryStableReadOnlyImageIdentity(StableImageIdentity& out) con
         standard.EndOfFile.QuadPart < 0 || standard.DeletePending ||
         !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)))
         return false;
-    out.volume_serial = id.VolumeSerialNumber;
-    std::memcpy(out.file_id.data(), id.FileId.Identifier, out.file_id.size());
-    out.size_bytes = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
-    out.creation_time = static_cast<std::uint64_t>(basic.CreationTime.QuadPart);
-    out.write_time = static_cast<std::uint64_t>(basic.LastWriteTime.QuadPart);
-    return true;
-}
-
-bool BlockDevice::QueryHeldImageIdentity(StableImageIdentity& out) const
-{
-    out = {};
-    FILE_ID_INFO id{}; FILE_STANDARD_INFO standard{}; FILE_BASIC_INFO basic{};
-    const auto handle = read_handle_.load(std::memory_order_acquire);
-    if (!QueryRegularFileIdentity(handle, id) ||
-        !GetFileInformationByHandleEx(handle, FileStandardInfo, &standard, sizeof(standard)) ||
-        standard.EndOfFile.QuadPart < 0 || standard.DeletePending ||
-        !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) return false;
     out.volume_serial = id.VolumeSerialNumber;
     std::memcpy(out.file_id.data(), id.FileId.Identifier, out.file_id.size());
     out.size_bytes = static_cast<std::uint64_t>(standard.EndOfFile.QuadPart);
@@ -3701,8 +3623,7 @@ std::optional<BlockDevice::WriteSourceObservation> BlockDevice::CaptureExclusive
     {
         FILE_ID_INFO reader_id{}, writer_id{};
         FILE_STANDARD_INFO standard{};
-        const auto held_handles = SoftwareTransitionHeldImageAuthority::ExpectedHandleCount(*this, reader, writer);
-        if (!held_handles || !QueryHeldReadWriteHandle(reader, *held_handles) || !QueryHeldReadWriteHandle(writer, *held_handles) ||
+        if (!QueryHeldReadWriteHandle(reader, 2) || !QueryHeldReadWriteHandle(writer, 2) ||
             !GetFileInformationByHandleEx(reader, FileIdInfo, &reader_id, sizeof(reader_id)) ||
             !GetFileInformationByHandleEx(writer, FileIdInfo, &writer_id, sizeof(writer_id)) ||
             reader_id.VolumeSerialNumber != exclusive_write_image_identity_.VolumeSerialNumber ||

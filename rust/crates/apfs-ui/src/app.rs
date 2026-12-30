@@ -1,0 +1,623 @@
+//! Connects the window and the tray to the service: draws every change and carries out what the
+//! person at the PC asks for. Work runs on its own thread, one at a time; the window stays alive.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use apfs_backend::CancelToken;
+use apfs_ipc::constants::{commands, modes};
+use apfs_ipc::messages::{ApfsControlTarget, ControlOperationRequestPayload, DriveLetterPreferenceRequestPayload, OperationResultPayload};
+use apfs_ipc::selected_target;
+use apfs_launcher::update::{self, Release};
+use apfs_json::NetDateTime as DateTime;
+use apfs_model::models::{DeviceInventory, MountAccessMode, MountedVolumeState, VolumeInfo};
+use apfs_model::net::Guid;
+use apfs_model::encrypted::EncryptedImageProfile;
+use apfs_service::status::Update;
+use apfs_service::Service;
+use serde_json::{json, Value};
+
+use crate::desktop;
+use crate::drives::DriveQuestion;
+use crate::images::{self, OpenSnapshot};
+use crate::settings::{launcher, Store, ThemeMode};
+use crate::shell::{HostCommand, HostEvent, HostHandle, TrayIconKind, TrayItem};
+use crate::view::{self, State};
+
+const GITHUB: &str = "https://github.com/wcwishson/APFS-Access-For-Windows";
+/// The longest an operation may take; the service allows no more.
+const OPERATION_MINUTES: i64 = 5;
+/// How often to look whether Windows changed between light and dark.
+const THEME_CHECK: Duration = Duration::from_secs(5);
+
+const LOOKING: &str = "Looking for an update…";
+
+/// What the open dialog is about.
+#[derive(Clone)]
+pub(crate) enum Question {
+    Letter(Subject),
+    MountAgain(Subject),
+    Drive(DriveQuestion),
+    OpenImage(Vec<(String, EncryptedImageProfile)>),
+    Unlock(Subject),
+    /// Ejecting although programs have files open: the action as it was chosen.
+    GoOnAnyway(Vec<String>),
+}
+
+/// The volume an action is about, as it was observed when the person chose it.
+#[derive(Clone)]
+pub(crate) struct Subject {
+    pub(crate) target: ApfsControlTarget,
+    pub(crate) name: String,
+}
+
+#[derive(Default)]
+struct Drawn {
+    page: String,
+    tray: Option<(TrayIconKind, String)>,
+    menu: Vec<TrayItem>,
+}
+
+pub struct App {
+    pub(crate) service: Arc<Service>,
+    handle: HostHandle,
+    store: Store,
+    pub(crate) state: Mutex<State>,
+    question: Mutex<Option<(String, Question)>>,
+    drawn: Mutex<Drawn>,
+    /// The downloaded release that takes over when the service has ended.
+    installing: Mutex<Option<Release>>,
+    pub(crate) snapshot: Mutex<Option<OpenSnapshot>>,
+}
+
+/// Where releases are published. A test build may ask a server on this PC instead.
+fn releases() -> String {
+    std::env::var("APFSACCESS_TEST_RELEASES").ok().filter(|_| cfg!(feature = "test-window")).unwrap_or_else(|| update::RELEASES.into())
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What finished work has to say: a short note, or a problem to read.
+pub(crate) type Finished = Result<String, String>;
+
+impl App {
+    pub fn start(service: Arc<Service>, handle: HostHandle, store: Store) -> Arc<App> {
+        let settings = store.load();
+        let state = State {
+            status: service.engine.status.latest().1,
+            starts_with_windows: store.starts_with_windows(),
+            dark: settings.theme.is_dark(),
+            settings,
+            busy: None,
+            update: None,
+            toast: if update::is_running() { (1, format!("APFS Access was updated to {}.", view::version(env!("CARGO_PKG_VERSION")))) } else { (0, String::new()) },
+            dialog: None,
+            is_open: false,
+            drives: Vec::new(),
+            sheet: None,
+        };
+        let app = Arc::new(App {
+            service,
+            handle,
+            store,
+            state: Mutex::new(state),
+            question: Mutex::default(),
+            drawn: Mutex::default(),
+            installing: Mutex::default(),
+            snapshot: Mutex::default(),
+        });
+        app.draw();
+        let watching = app.clone();
+        std::thread::spawn(move || watching.watch());
+        let drives = app.clone();
+        std::thread::spawn(move || drives.watch_drives());
+        let updating = app.clone();
+        std::thread::spawn(move || updating.look_for_updates());
+        app
+    }
+
+    /// Follows the service until it ends, whoever asked for that.
+    fn watch(&self) {
+        let mut seen = 0;
+        loop {
+            match self.service.engine.status.wait_after(seen, THEME_CHECK) {
+                Update::Status(version, status) => {
+                    seen = version;
+                    let is_other = {
+                        let before = &lock(&self.state).status;
+                        before.mount_points != status.mount_points || view::devices(before).len() != view::devices(&status).len()
+                    };
+                    self.change(|state| state.status = *status);
+                    if is_other {
+                        self.service.drives_changed();
+                    }
+                }
+                Update::None => {
+                    let dark = lock(&self.state).settings.theme.is_dark();
+                    self.change(|state| state.dark = dark);
+                }
+                Update::Stopping(_) => {
+                    // An opened snapshot closes, and its folder goes with it.
+                    lock(&self.snapshot).take();
+                    if let Some(release) = lock(&self.installing).take() {
+                        let started = std::env::current_exe().and_then(|program| update::start(&program, &release, &launcher()));
+                        if let Err(error) = started {
+                            apfs_win::dialog::message(&format!("The update was not installed. {error}"));
+                        }
+                    }
+                    self.handle.send(HostCommand::Quit);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Looks for a newer release now and then, without disturbing anybody.
+    fn look_for_updates(&self) {
+        const FIRST: Duration = Duration::from_secs(15);
+        const LATER: Duration = Duration::from_secs(6 * 60 * 60);
+        std::thread::sleep(FIRST);
+        if !update::is_running() {
+            update::clean(&launcher());
+        }
+        loop {
+            // A download that was not installed yet is offered again after every start.
+            let is_waiting = update::handed_over(&launcher(), env!("CARGO_PKG_VERSION")).is_some();
+            if (is_waiting || self.store.is_update_check_due()) && self.fetch_update().is_ok() {
+                let _ = self.store.update_was_checked();
+            }
+            std::thread::sleep(LATER);
+        }
+    }
+
+    /// A newer version was started and wants the place of this one. With a launcher it is
+    /// installed like a download; without one this copy only ends. Open files are asked about.
+    pub fn make_way(self: &Arc<Self>) {
+        let newer = update::handed_over(&launcher(), env!("CARGO_PKG_VERSION"));
+        let wanted = if newer.is_some() { "install-update" } else { "quit" };
+        if let Some(newer) = newer {
+            self.change(|state| state.update = Some(newer));
+        }
+        self.act(&[wanted]);
+    }
+
+    /// Downloads a newer release if there is one, and offers it in the window and the menus.
+    fn fetch_update(&self) -> Finished {
+        // Whatever the downloaded file is called; only the unpacked folder has no single file to replace.
+        let launcher = launcher();
+        if std::env::current_exe().is_ok_and(|own| own == launcher) {
+            return Err("This copy comes from the ZIP package. Download the new ZIP from the GitHub page to update.".into());
+        }
+        let text = |error: std::io::Error| error.to_string();
+        let Some(release) = update::find(&releases(), env!("CARGO_PKG_VERSION"), &launcher).map_err(text)? else {
+            return Ok("APFS Access is up to date.".into());
+        };
+        // Only the person's own request is shown; another operation keeps its text.
+        let is_shown = lock(&self.state).busy.as_deref() == Some(LOOKING);
+        let mut shown = 0;
+        let mut progress = |percent| {
+            if is_shown && percent != shown {
+                shown = percent;
+                self.change(|state| state.busy = Some(format!("Downloading update: {percent}%")));
+            }
+        };
+        update::download(&release, &launcher, &mut progress).map_err(text)?;
+        let note = format!("APFS Access {} is ready. Click \"{}\" to install it.", view::version(&release.version), view::RELAUNCH);
+        self.change(|state| state.update = Some(release));
+        Ok(note)
+    }
+
+    pub(crate) fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut lock(&self.state));
+        self.draw();
+    }
+
+    /// Sends what looks different from the last time.
+    fn draw(&self) {
+        // Held throughout, so that frames arrive in the order of the states they show.
+        let mut drawn = lock(&self.drawn);
+        let (page, dark, tray, menu) = {
+            let state = lock(&self.state);
+            (view::page(&state).to_string(), state.dark, view::tray(&state.status), view::tray_menu(&state))
+        };
+        if drawn.page != page {
+            self.handle.send(HostCommand::Render { json: page.clone(), dark });
+            drawn.page = page;
+        }
+        if drawn.tray.as_ref() != Some(&tray) {
+            self.handle.send(HostCommand::SetTray { icon: tray.0, tooltip: tray.1.clone() });
+            drawn.tray = Some(tray);
+        }
+        // An unchanged menu is left alone: replacing it would close it under the mouse.
+        if drawn.menu != menu {
+            self.handle.send(HostCommand::SetTrayMenu(menu.clone()));
+            drawn.menu = menu;
+        }
+    }
+
+    pub(crate) fn note(&self, text: impl Into<String>) {
+        let text = text.into();
+        self.change(|state| state.toast = (state.toast.0 + 1, text));
+    }
+
+    pub(crate) fn ask(&self, mut dialog: Value, question: Option<Question>) {
+        let id = Guid::new_v4().to_n();
+        dialog["id"] = json!(id);
+        if dialog["close"].is_null() {
+            dialog["close"] = json!(if question.is_some() { "Cancel" } else { "Close" });
+        }
+        *lock(&self.question) = question.map(|question| (id, question));
+        self.change(|state| state.dialog = Some(dialog));
+        self.handle.send(HostCommand::ShowQuietly);
+    }
+
+    pub(crate) fn tell(&self, title: &str, text: &str) {
+        self.ask(json!({ "title": title, "text": text, "fields": [], "confirm": null, "danger": false }), None);
+    }
+
+    pub fn on_event(self: &Arc<Self>, event: HostEvent) {
+        match event {
+            HostEvent::TrayClicked => {
+                self.handle.send(HostCommand::Show);
+            }
+            HostEvent::WindowFailed(error) => apfs_win::dialog::message(&format!(
+                "The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands.\n\nInstall or repair the Microsoft Edge WebView2 Runtime and try again.\n\n{error}"
+            )),
+            HostEvent::Shown(is_open) => {
+                self.change(|state| {
+                    state.is_open = is_open;
+                    if !is_open {
+                        // The next window must not repeat it.
+                        state.toast.1.clear();
+                    }
+                });
+                self.service.drives_changed();
+            }
+            HostEvent::Dialog { id, values } => self.answer(&id, values),
+            HostEvent::Action(id) => self.act(&id.split(view::PART).collect::<Vec<_>>()),
+        }
+    }
+
+    fn act(self: &Arc<Self>, parts: &[&str]) {
+        match *parts {
+            // All of these disconnect a mounted volume, some only for a moment.
+            ["eject" | "eject-device" | "eject-all" | "eject-everything" | "quit" | "install-update", ..] | ["mount" | "mount-ro" | "fix" | "letter-now", _, _] => {
+                if !self.take_on("Looking for open files…") {
+                    return;
+                }
+                let (app, parts) = (self.clone(), parts.iter().map(|part| part.to_string()).collect());
+                std::thread::spawn(move || app.go_on_unless_used(parts));
+            }
+            _ => self.act_now(parts),
+        }
+    }
+
+    /// Ejects (quitting and updating do that too), or asks first when a program still has files open
+    /// there. Looking for them is the work that was taken on; whatever comes next draws the page.
+    fn go_on_unless_used(self: &Arc<Self>, parts: Vec<String>) {
+        let parts_now: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let is_meant = |m: &MountedVolumeState| match *parts_now {
+            ["eject" | "mount" | "mount-ro" | "fix" | "letter-now", _, volume] => m.volume_id == volume,
+            [_, device] => m.device_id.as_deref() == Some(device),
+            [_, device, uuid] => m.device_id.as_deref() == Some(device) && m.catalog_container_uuid.as_deref() == Some(uuid),
+            _ => true,
+        };
+        let used = self.service.volumes_in_use(is_meant);
+        lock(&self.state).busy = None;
+        if used.is_empty() {
+            return self.act_now(&parts_now);
+        }
+        let verb = match parts_now[0] {
+            "quit" => "Quit",
+            "install-update" => "Update",
+            "mount" | "mount-ro" => "Mount again",
+            "fix" => "Fix",
+            "letter-now" => "Change the letter",
+            "eject" if self.find(parts_now[1], parts_now[2]).is_some_and(|(_, v)| v.registered_image.is_some()) => "Lock",
+            _ => "Eject",
+        };
+        self.ask(
+            json!({
+                "title": format!("{verb} while files are open?"),
+                "text": format!("{} Changes that are not saved there yet would be lost. It is better to close the files first.", used.join(" ")),
+                "fields": [], "confirm": format!("{verb} anyway"), "danger": true,
+            }),
+            Some(Question::GoOnAnyway(parts)),
+        );
+    }
+
+    fn act_now(self: &Arc<Self>, parts: &[&str]) {
+        match *parts {
+            ["show"] => {
+                self.handle.send(HostCommand::Show);
+            }
+            ["quit"] => self.ask_to_quit(),
+            [verb, drive] if verb.starts_with("drive-") => self.act_on_drive(verb, drive, ""),
+            [verb, drive, container] if verb.starts_with("drive-") => self.act_on_drive(verb, drive, container),
+            ["rescan"] => self.work("Looking for APFS drives…", "Looking for drives failed", |app| {
+                app.service.engine.poll(&CancelToken::none()).map(|()| String::new()).map_err(|e| e.to_string())
+            }),
+            ["theme-system"] => self.set_theme(ThemeMode::System),
+            ["theme-light"] => self.set_theme(ThemeMode::Light),
+            ["theme-dark"] => self.set_theme(ThemeMode::Dark),
+            ["start-minimized"] => {
+                lock(&self.state).settings.start_minimized ^= true;
+                self.save();
+            }
+            ["start-with-windows"] => {
+                let wanted = !lock(&self.state).starts_with_windows;
+                let saved = self.store.set_starts_with_windows(wanted);
+                let now = self.store.starts_with_windows();
+                self.change(|state| state.starts_with_windows = now);
+                if let Err(error) = saved {
+                    self.tell("The setting was not saved", &error.to_string());
+                }
+            }
+            ["copy-report"] => {
+                let report = view::report(&lock(&self.state).status);
+                self.copy("GitHub report", &report);
+            }
+            ["copy-status"] => {
+                let status = serde_json::to_string_pretty(&lock(&self.state).status).unwrap_or_default();
+                self.copy("technical details", &status);
+            }
+            ["check-update"] => {
+                // The answer appears in the window.
+                self.handle.send(HostCommand::ShowQuietly);
+                self.work(LOOKING, "The update could not be downloaded", App::fetch_update)
+            }
+            // The replacement starts when the service has ended; see `watch`.
+            ["install-update"] => self.work("Updating. APFS Access starts again by itself…", "The update was not installed", |app| {
+                *lock(&app.installing) = lock(&app.state).update.clone();
+                app.service.quit().map(|()| String::new()).inspect_err(|_| *lock(&app.installing) = None)
+            }),
+            ["open-github"] => self.open(GITHUB),
+            ["open-image"] => self.choose_image(),
+            ["open-snapshot", image, container, object, xid] => self.open_snapshot(image, container, object, xid),
+            ["delete-snapshot", volume, number, name] => self.ask_snapshot_deletion(volume, number, name),
+            ["eject-everything"] => self.eject_everything(),
+            ["eject-device", device] => self.for_group("Ejecting APFS drive…", commands::DEVICE_EJECT, device, None, None),
+            ["mount-all", device, uuid] => {
+                self.for_group("Mounting all volumes…", commands::CONTAINER_MOUNT, device, Some(uuid), Some(modes::READ_WRITE))
+            }
+            ["eject-all", device, uuid] => {
+                self.for_group("Ejecting all volumes…", commands::CONTAINER_UNMOUNT, device, Some(uuid), None)
+            }
+            [verb, device, volume] => match self.find(device, volume) {
+                Some((device, volume)) => self.act_on(verb, &device, &volume),
+                None => self.note("This volume is no longer connected."),
+            },
+            _ => {}
+        }
+    }
+
+    fn find(&self, device: &str, volume: &str) -> Option<(DeviceInventory, VolumeInfo)> {
+        let state = lock(&self.state);
+        let device = view::devices(&state.status).iter().find(|d| d.device.device_id == device)?;
+        Some((device.clone(), device.volumes.iter().find(|v| v.volume_id == volume)?.clone()))
+    }
+
+    fn act_on(self: &Arc<Self>, verb: &str, device: &DeviceInventory, volume: &VolumeInfo) {
+        let mount = view::mount_of(&lock(&self.state).status, &volume.volume_id).cloned();
+        if let ("open", Some(mount)) = (verb, &mount) {
+            return self.open(&mount.mount_point);
+        }
+        let target = match selected_target::create(device, volume) {
+            Ok(target) => target,
+            Err(error) => return self.tell("This volume cannot be used", &error.to_string()),
+        };
+        let subject = Subject { target, name: volume.volume_name.clone() };
+        let name = subject.name.clone();
+        let mount_as = |mode: &'static str| {
+            let subject = subject.clone();
+            let title = format!("{name} could not be mounted");
+            self.work("Opening drive…", &title, move |app| {
+                app.run(commands::MOUNT, &subject.target, Some(mode)).map(|_| format!("{} is ready.", subject.name))
+            })
+        };
+        match verb {
+            "mount" => mount_as(modes::READ_WRITE),
+            "mount-ro" => mount_as(modes::READ_ONLY),
+            // Another drive may have got the number of the one that was opened before.
+            "unlock" if view::is_drive(volume) => self.unlock_on_drive(volume),
+            "unlock" => self.ask(images::unlock_dialog(&device.device.display_name), Some(Question::Unlock(subject))),
+            "eject" if subject.target.registered_image.is_some() => self.work("Locking…", "The volume could not be locked", move |app| {
+                app.run(commands::LOCK, &subject.target, None).map(|_| "The volume is locked.".into())
+            }),
+            "eject" => self.work("Ejecting APFS drive…", &format!("{name} could not be ejected"), move |app| {
+                app.run(commands::EJECT, &subject.target, None).map(|_| format!("{} was safely ejected.", subject.name))
+            }),
+            "remove" => self.work("Removing…", "The image was not removed", move |app| {
+                app.service.remove_image(&subject.target.device_id).map(|()| "Removed from the list. The file is still there.".into()).map_err(|refusal| refusal.message)
+            }),
+            "letter-now" => self.work("Changing the drive letter…", "The drive letter was not changed", move |app| {
+                let is_read_only = mount.is_some_and(|m| m.access_mode == MountAccessMode::ReadOnly);
+                app.run(commands::EJECT, &subject.target, None)?;
+                app.run(commands::MOUNT, &subject.target, Some(if is_read_only { modes::READ_ONLY } else { modes::READ_WRITE })).map(|_| format!("{} is ready.", subject.name))
+            }),
+            "fix" => self.work("Fixing…", &format!("{name} still needs attention"), move |app| {
+                app.run(commands::FIX, &subject.target, None).map(|_| format!("{} is healthy.", subject.name))
+            }),
+            "snapshots" => self.work("Reading snapshots…", "The snapshots could not be read", move |app| app.show_snapshots(&subject)),
+            "letter" => self.ask_letter(volume, subject),
+            "rename" => self.ask_name(&volume.volume_id, &name),
+            "limit" => {
+                let state = lock(&self.state);
+                let space = view::observed(Some(volume), view::mount_of(&state.status, &volume.volume_id));
+                let seen = space.and_then(|s| s.volume.quota.as_ref()).map_or(0, |quota| quota.bytes);
+                drop(state);
+                self.ask_limit(&volume.volume_id, &name, seen);
+            }
+            _ => {}
+        }
+    }
+
+    fn ask_letter(&self, volume: &VolumeInfo, subject: Subject) {
+        let Some(preference) = volume.drive_letter_preference.as_ref().filter(|p| p.can_edit) else {
+            return self.note("The drive letter of this volume cannot be changed.");
+        };
+        let current = preference.preferred_letter.as_ref().or(preference.actual_letter.as_ref());
+        let letters: Vec<String> = preference.allowed_letters.chars().filter(char::is_ascii_alphabetic).map(String::from).collect();
+        let options: Vec<Value> = letters.iter().map(|letter| json!([letter, format!("{letter}:")])).collect();
+        let value = current.or(letters.first()).cloned().unwrap_or_default();
+        self.ask(
+            json!({
+                "title": format!("Drive letter for {}", subject.name),
+                "text": "This volume gets the letter every time it is mounted, as long as the letter is free.",
+                "fields": [{ "key": "letter", "label": "Letter", "value": value, "options": options }],
+                "confirm": "Save", "danger": false,
+            }),
+            Some(Question::Letter(subject)),
+        );
+    }
+
+    fn answer(self: &Arc<Self>, id: &str, values: Option<Vec<(String, String)>>) {
+        if lock(&self.state).dialog.as_ref().is_none_or(|dialog| dialog["id"] != json!(id)) {
+            return;
+        }
+        // The dialog about an open snapshot closes it.
+        lock(&self.snapshot).take();
+        lock(&self.state).dialog = None;
+        let question = lock(&self.question).take().filter(|(asked, _)| asked == id);
+        // What follows an answer draws the page itself, so that a sheet can go on without closing.
+        let (Some((_, question)), Some(values)) = (question, values) else { return self.draw() };
+        let value = |key: &str| values.iter().find(|(name, _)| name == key).map(|(_, value)| value.trim().to_string()).unwrap_or_default();
+        // A password may begin or end with a space.
+        let secret = values.iter().find(|(name, _)| name == "password").map(|(_, value)| value.clone()).unwrap_or_default();
+        match question {
+            Question::GoOnAnyway(parts) => self.act_now(&parts.iter().map(String::as_str).collect::<Vec<_>>()),
+            Question::Letter(subject) => self.prefer_letter(subject, value("letter")),
+            Question::MountAgain(subject) => self.act(&["letter-now", &subject.target.device_id, &subject.target.volume_id]),
+            Question::Drive(question) => self.answer_about_drive(question, value),
+            Question::OpenImage(volumes) => {
+                let chosen = value("volume").parse().unwrap_or(0);
+                self.open_encrypted(volumes, chosen, !value("changes").is_empty(), &secret)
+            }
+            Question::Unlock(subject) => self.unlock(subject.target, &secret),
+        }
+    }
+
+    fn prefer_letter(self: &Arc<Self>, subject: Subject, letter: String) {
+        self.work("Saving preferred letter…", "The drive letter was not saved", move |app| {
+            let target = &subject.target;
+            let request = DriveLetterPreferenceRequestPayload {
+                device_id: target.device_id.clone(),
+                volume_id: target.volume_id.clone(),
+                volume_uuid: target.volume_uuid.clone().unwrap_or_default(),
+                letter: letter.clone(),
+                target: Some(target.clone()),
+            };
+            app.service.prefer_letter(&request, &CancelToken::none()).map_err(|refusal| refusal.message)?;
+            let now = view::mount_of(&app.service.engine.status.latest().1, &target.volume_id).and_then(view::letter_of);
+            if now.is_some_and(|now| !letter.eq_ignore_ascii_case(&now.to_string())) {
+                app.ask(
+                    json!({
+                        "title": format!("Use {letter}: now?"),
+                        "text": format!("{} is ejected for a moment and comes back as {letter}:. Close files and folders on it first. Otherwise the new letter is used next time.", subject.name),
+                        "fields": [], "confirm": "Change now", "danger": false, "close": "Next time",
+                    }),
+                    Some(Question::MountAgain(subject)),
+                );
+            }
+            Ok(format!("{letter}: is saved."))
+        });
+    }
+
+
+    /// One command for a whole container or drive.
+    fn for_group(self: &Arc<Self>, busy: &str, command: &'static str, device: &str, uuid: Option<&str>, mode: Option<&'static str>) {
+        let target = ApfsControlTarget { container_uuid: uuid.map(str::to_string), ..ApfsControlTarget::new(device, "") };
+        let done = if mode.is_some() { "All volumes are mounted." } else { "Safely ejected." };
+        self.work(busy, "Not every volume followed", move |app| app.run(command, &target, mode).map(|_| done.into()));
+    }
+
+    fn eject_everything(self: &Arc<Self>) {
+        let devices: Vec<String> = {
+            let state = lock(&self.state);
+            let is_used = |d: &&DeviceInventory| d.volumes.iter().any(|v| view::mount_of(&state.status, &v.volume_id).is_some());
+            view::devices(&state.status).iter().filter(is_used).map(|d| d.device.device_id.clone()).collect()
+        };
+        self.work("Ejecting APFS drives…", "Not every drive could be ejected", move |app| {
+            let eject = |id: &String| app.run(commands::DEVICE_EJECT, &ApfsControlTarget::new(id.clone(), ""), None).err();
+            let failed: Vec<String> = devices.iter().filter_map(eject).collect();
+            if failed.is_empty() { Ok("All APFS drives were safely ejected.".into()) } else { Err(failed.join("\n\n")) }
+        });
+    }
+
+    pub(crate) fn run(&self, command: &str, target: &ApfsControlTarget, mode: Option<&str>) -> Result<OperationResultPayload, String> {
+        self.submit(request(command, target, mode))
+    }
+
+    fn submit(&self, request: ControlOperationRequestPayload) -> Result<OperationResultPayload, String> {
+        let result = self.service.submit(request);
+        if result.success { Ok(result) } else { Err(result.diagnostic.unwrap_or(result.code)) }
+    }
+
+    /// Marks the app as busy with this; false when it already is with something else.
+    fn take_on(&self, what: &str) -> bool {
+        let mut state = lock(&self.state);
+        if state.busy.is_some() {
+            let is_open = state.is_open;
+            drop(state);
+            if !is_open {
+                self.handle.send(HostCommand::ShowQuietly);
+            }
+            self.note("Please wait until the current operation is done.");
+            return false;
+        }
+        state.busy = Some(what.into());
+        drop(state);
+        self.draw();
+        true
+    }
+
+    /// Does one thing at a time; `failure` is the title for a problem.
+    pub(crate) fn work(self: &Arc<Self>, busy: &str, failure: &str, work: impl FnOnce(&App) -> Finished + Send + 'static) {
+        if !self.take_on(busy) {
+            return;
+        }
+        let (app, failure) = (self.clone(), failure.to_string());
+        std::thread::spawn(move || {
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&app)));
+            app.change(|state| state.busy = None);
+            match finished.unwrap_or_else(|_| Err("The operation ended unexpectedly.".into())) {
+                Ok(note) if note.is_empty() => {}
+                Ok(note) => app.note(note),
+                Err(error) => app.tell(&failure, &view::explain(&error)),
+            }
+        });
+    }
+
+    fn set_theme(&self, theme: ThemeMode) {
+        self.change(|state| {
+            state.settings.theme = theme;
+            state.dark = theme.is_dark();
+        });
+        self.save();
+    }
+
+    fn save(&self) {
+        let settings = lock(&self.state).settings.clone();
+        self.draw();
+        if let Err(error) = self.store.save(&settings) {
+            self.tell("The setting was not saved", &error.to_string());
+        }
+    }
+
+    fn copy(&self, what: &str, text: &str) {
+        self.note(if desktop::copy(text) { format!("Copied {what}.") } else { "Another program is using the clipboard. Try again.".into() });
+    }
+
+    fn open(&self, what: &str) {
+        if let Err(error) = desktop::open(what) {
+            self.tell("It could not be opened", &error.to_string());
+        }
+    }
+}
+
+pub(crate) fn request(command: &str, target: &ApfsControlTarget, mode: Option<&str>) -> ControlOperationRequestPayload {
+    let expires = DateTime::utc_now().add_minutes(OPERATION_MINUTES);
+    ControlOperationRequestPayload::new(Guid::new_v4().to_d(), command, Some(target.clone()), mode.map(str::to_string), Some(expires))
+}

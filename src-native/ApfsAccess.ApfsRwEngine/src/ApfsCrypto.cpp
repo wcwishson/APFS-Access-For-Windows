@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
+#include <array>
 #include <cstring>
 #include <utility>
 
@@ -74,16 +75,9 @@ public:
 
     CryptoResult Init(std::span<const std::byte> key, bool gcm = false) noexcept
     {
-        auto status = Cng([&] { return BCryptOpenAlgorithmProvider(&algorithm_.handle,
-            BCRYPT_AES_ALGORITHM, MS_PRIMITIVE_PROVIDER, 0); });
-        if (status < 0) return Fail(CryptoError::ProviderFailure, status);
-        const auto* mode = gcm ? BCRYPT_CHAIN_MODE_GCM : BCRYPT_CHAIN_MODE_ECB;
-        status = Cng([&] { return BCryptSetProperty(algorithm_.handle, BCRYPT_CHAINING_MODE,
-            reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(mode)),
-            gcm ? sizeof(BCRYPT_CHAIN_MODE_GCM) : sizeof(BCRYPT_CHAIN_MODE_ECB), 0); });
-        if (status < 0) return Fail(CryptoError::ProviderFailure, status);
+        const auto algorithm = gcm ? BCRYPT_AES_GCM_ALG_HANDLE : BCRYPT_AES_ECB_ALG_HANDLE;
         DWORD object_bytes = 0, received = 0;
-        status = Cng([&] { return BCryptGetProperty(algorithm_.handle, BCRYPT_OBJECT_LENGTH,
+        auto status = Cng([&] { return BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
             reinterpret_cast<PUCHAR>(&object_bytes), sizeof(object_bytes), &received, 0); });
         if (status < 0) return Fail(CryptoError::ProviderFailure, status);
         if (received != sizeof(object_bytes) || object_bytes == 0)
@@ -91,24 +85,26 @@ public:
         auto storage = SecureBytes::Allocate(object_bytes);
         if (!storage) return storage;
         object_ = std::move(storage.bytes);
-        status = Cng([&] { return BCryptGenerateSymmetricKey(algorithm_.handle, &key_,
+        status = Cng([&] { return BCryptGenerateSymmetricKey(algorithm, &key_,
             Output(object_.Bytes()), object_bytes, Input(key), static_cast<ULONG>(key.size()), 0); });
         if (status < 0) return Fail(CryptoError::ProviderFailure, status);
         return {};
     }
 
-    NTSTATUS Block(std::span<const std::byte> input, std::span<std::byte> output,
+    // Independent 16-byte blocks; input and output may be the same memory.
+    NTSTATUS Blocks(std::span<const std::byte> input, std::span<std::byte> output,
         bool encrypt) noexcept
     {
         ULONG written = 0;
+        const auto size = static_cast<ULONG>(input.size());
         auto status = Cng([&] {
             return encrypt
-                ? BCryptEncrypt(key_, Input(input), 16, nullptr, nullptr, 0,
-                    Output(output), 16, &written, 0)
-                : BCryptDecrypt(key_, Input(input), 16, nullptr, nullptr, 0,
-                    Output(output), 16, &written, 0);
+                ? BCryptEncrypt(key_, Input(input), size, nullptr, nullptr, 0,
+                    Output(output), size, &written, 0)
+                : BCryptDecrypt(key_, Input(input), size, nullptr, nullptr, 0,
+                    Output(output), size, &written, 0);
         });
-        if (status >= 0 && written != 16) status = static_cast<NTSTATUS>(0xC0000001UL);
+        if (status >= 0 && written != size) status = static_cast<NTSTATUS>(0xC0000001UL);
         return status;
     }
 
@@ -142,7 +138,6 @@ public:
     }
 private:
     // Destruction order: key handle, owned object bytes, algorithm handle.
-    Algorithm algorithm_;
     SecureBytes object_;
     BCRYPT_KEY_HANDLE key_ = nullptr;
 };
@@ -304,7 +299,7 @@ CryptoResult Rfc3394Unwrap(std::span<const std::byte> kek,
             for (unsigned k = 0; k < 8; ++k)
                 input[7 - k] ^= static_cast<std::byte>((t >> (8 * k)) & 0xff);
             std::memcpy(input.data() + 8, buffer.data() + i * 8, 8);
-            const auto status = aes.Block(input, output, false);
+            const auto status = aes.Blocks(input, output, false);
             if (status < 0) return Fail(CryptoError::ProviderFailure, status);
             std::memcpy(buffer.data(), output.data(), 8);
             std::memcpy(buffer.data() + i * 8, output.data() + 8, 8);
@@ -331,48 +326,78 @@ CryptoResult Aes256GcmOpen(std::span<const std::byte> key, std::span<const std::
     return GcmTransform(key, nonce, record, aad, false);
 }
 
+namespace
+{
+// Whole data units of the same size, one 16-byte tweak for each.
+CryptoResult XtsUnits(std::span<const std::byte> key, std::span<const std::byte> tweaks,
+    std::span<const std::byte> data, bool encrypt) noexcept
+{
+    if ((key.size() != 32 && key.size() != 64) || Equal(key.first(key.size() / 2), key.subspan(key.size() / 2)))
+        return Fail(CryptoError::InvalidArgument);
+    Aes data_key, tweak_key;
+    auto init = data_key.Init(key.first(key.size() / 2));
+    if (init) init = tweak_key.Init(key.subspan(key.size() / 2));
+    if (!init) return init;
+    auto scratch = SecureBytes::Allocate(tweaks.size() + data.size());
+    if (!scratch) return scratch;
+    const auto first = scratch.bytes.Bytes().first(tweaks.size());
+    const auto pads = scratch.bytes.Bytes().subspan(tweaks.size());
+    auto status = tweak_key.Blocks(tweaks, first, true);
+    if (status < 0) return Fail(CryptoError::ProviderFailure, status);
+    const auto unit_bytes = data.size() / (tweaks.size() / 16);
+    for (std::size_t at = 0; at < data.size(); at += 16)
+    {
+        std::uint64_t low, high;
+        if (at % unit_bytes == 0)
+        {
+            std::memcpy(&low, first.data() + at / unit_bytes * 16, 8);
+            std::memcpy(&high, first.data() + at / unit_bytes * 16 + 8, 8);
+        }
+        else
+        {
+            // IEEE 1619: the pad before, times x in GF(2^128).
+            std::memcpy(&low, pads.data() + at - 16, 8);
+            std::memcpy(&high, pads.data() + at - 8, 8);
+            const auto carry = high >> 63;
+            high = (high << 1) | (low >> 63);
+            low = (low << 1) ^ (0x87U & (0U - carry));
+        }
+        std::memcpy(pads.data() + at, &low, 8);
+        std::memcpy(pads.data() + at + 8, &high, 8);
+    }
+    auto result = SecureBytes::Allocate(data.size());
+    if (!result) return result;
+    const auto output = result.bytes.Bytes();
+    for (std::size_t i = 0; i < data.size(); ++i) output[i] = data[i] ^ pads[i];
+    status = data_key.Blocks(output, output, encrypt);
+    if (status < 0) return Fail(CryptoError::ProviderFailure, status);
+    for (std::size_t i = 0; i < data.size(); ++i) output[i] ^= pads[i];
+    return result;
+}
+}
+
 CryptoResult XtsTransform(std::span<const std::byte> combined_key,
     std::span<const std::byte> tweak_input, std::span<const std::byte> data_unit,
     XtsDirection direction) noexcept
 {
-    if ((combined_key.size() != 32 && combined_key.size() != 64) ||
-        tweak_input.size() != 16 || data_unit.size() < 16 || data_unit.size() % 16 != 0 ||
+    if (tweak_input.size() != 16 || data_unit.size() < 16 || data_unit.size() % 16 != 0 ||
         (direction != XtsDirection::Encrypt && direction != XtsDirection::Decrypt))
         return Fail(CryptoError::InvalidArgument);
     if (data_unit.size() > kMaxXtsDataUnitBytes) return Fail(CryptoError::ResourceLimit);
-    const auto half = combined_key.size() / 2;
-    if (Equal(combined_key.first(half), combined_key.subspan(half)))
+    return XtsUnits(combined_key, tweak_input, data_unit, direction == XtsDirection::Encrypt);
+}
+
+CryptoResult XtsSectors(std::span<const std::byte> volume_key, std::uint64_t first_sector,
+    std::span<const std::byte> data, XtsDirection direction) noexcept
+{
+    const auto count = data.size() / 512;
+    if (!count || data.size() % 512 || count - 1 > UINT64_MAX - first_sector)
         return Fail(CryptoError::InvalidArgument);
-    Aes data_key, tweak_key;
-    auto init = data_key.Init(combined_key.first(half));
-    if (!init) return init;
-    init = tweak_key.Init(combined_key.subspan(half));
-    if (!init) return init;
-    auto scratch = SecureBytes::Allocate(32);
-    if (!scratch) return scratch;
-    auto tweak = scratch.bytes.Bytes().first(16);
-    auto input = scratch.bytes.Bytes().subspan(16, 16);
-    auto status = tweak_key.Block(tweak_input, tweak, true);
-    if (status < 0) return Fail(CryptoError::ProviderFailure, status);
-    auto result = SecureBytes::Allocate(data_unit.size());
-    if (!result) return result;
-    for (std::size_t offset = 0; offset < data_unit.size(); offset += 16)
-    {
-        for (std::size_t i = 0; i < 16; ++i) input[i] = data_unit[offset + i] ^ tweak[i];
-        auto output = result.bytes.Bytes().subspan(offset, 16);
-        status = data_key.Block(input, output, direction == XtsDirection::Encrypt);
-        if (status < 0) return Fail(CryptoError::ProviderFailure, status);
-        for (std::size_t i = 0; i < 16; ++i) output[i] ^= tweak[i];
-        // IEEE 1619 little-endian GF(2^128) multiplication by x.
-        unsigned carry = 0;
-        for (std::size_t i = 0; i < 16; ++i)
-        {
-            const auto value = std::to_integer<unsigned>(tweak[i]);
-            tweak[i] = static_cast<std::byte>(((value << 1) | carry) & 0xff);
-            carry = value >> 7;
-        }
-        tweak[0] ^= static_cast<std::byte>(0x87U & (0U - carry));
-    }
-    return result;
+    if (count > kMaxXtsDataUnitBytes / 512) return Fail(CryptoError::ResourceLimit);
+    std::array<std::uint64_t, kMaxXtsDataUnitBytes / 512 * 2> tweaks{};
+    for (std::size_t i = 0; i < count; ++i) tweaks[i * 2] = first_sector + i;
+    return XtsUnits(volume_key, std::as_bytes(std::span(tweaks)).first(count * 16), data,
+        direction == XtsDirection::Encrypt);
 }
 } // namespace apfsaccess::crypto
+

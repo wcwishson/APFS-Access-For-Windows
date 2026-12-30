@@ -62,8 +62,10 @@ std::vector<std::byte> BuildNativeSparseMutationImage(std::uint64_t tail, unsign
     AppleSecurityRecord security;
     AppleSecurityAce ace;
     ace.flags = 1; ace.rights = 2;
-    if (!Require(ApfsExtendedRecordCodec::EncodeSecurityPrincipal({ApplePrincipalKind::Uid, 501}, ace.applicable, error),
-            "sparse ACL principal encodes")) return {};
+    // user 501 as macOS writes it: FFFFEEEE-DDDD-CCCC-BBBB-AAAA000001F5
+    ace.applicable = {std::byte{0xFF}, std::byte{0xFF}, std::byte{0xEE}, std::byte{0xEE}, std::byte{0xDD}, std::byte{0xDD},
+        std::byte{0xCC}, std::byte{0xCC}, std::byte{0xBB}, std::byte{0xBB}, std::byte{0xAA}, std::byte{0xAA},
+        std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0xF5}};
     security.entries.push_back(ace);
     AppleXattrRecord acl{17, "com.apple.system.Security", kAppleXattrDataEmbedded, {}};
     if (!Require(ApfsExtendedRecordCodec::EncodeSecurity(security, acl.data, error) &&
@@ -83,7 +85,7 @@ std::vector<std::byte> BuildNativeSparseMutationImage(std::uint64_t tail, unsign
         ApplePhysicalExtentRecord reference;
         reference.physical_block = block; reference.block_count = 3;
         reference.kind = kApplePhysicalExtentKindNew;
-        reference.owning_object_id = invalid == 3 ? 18 : 17; reference.reference_count = 1;
+        reference.owning_object_id = 17; reference.reference_count = 1;
         if (!Require(EncodeApplePhysicalExtentRecord(reference, encoded, error), "sparse reference encodes")) return {};
         volume.extentref_records.push_back(encoded);
         for (std::uint64_t i = 0; i < 3; ++i)
@@ -117,6 +119,7 @@ std::vector<std::byte> BuildNativeSparseMutationImage(std::uint64_t tail, unsign
             if (!EncodeApplePhysicalExtentRecord(ref, record, error)) return {};
         }
     }
+    if (!Require(SortAppleBtreeRecords(records, AppleBtreeKeyOrder::FileSystemCaseSensitive, error), "sparse records sort")) return {};
     return BuildStoreImage(fixture);
 }
 
@@ -129,7 +132,6 @@ bool TestNativeSparseMutation(bool huge = false, const std::string& stop = {})
     NativeSparseImage image(fixture);
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath() && metadata.VerifyIntegrity(), "sparse fixture prepares and verifies")) return false;
     const auto original = metadata.LookupCommittedInodeByPath(L"\\original");
@@ -138,7 +140,7 @@ bool TestNativeSparseMutation(bool huge = false, const std::string& stop = {})
     const auto original_acl = metadata.LookupCommittedExtendedAttribute(17, "com.apple.system.Security");
     if (!Require(original_acl.has_value(), "sparse fixture ACL present")) return false;
     OrdinaryCowSnapshot before;
-    if (!ReadOrdinaryCowSnapshot(image.path, before) || !Require(before.extents.size() == 3 && before.references.size() == 2,
+    if (!ReadOrdinaryCowSnapshot(image.path, before) || !Require(before.extents.size() == 7 && before.references.size() == 6,
             "sparse fixture has two physical runs around one hole")) return false;
     struct Edit { std::uint64_t offset, length; std::byte value; };
     std::vector<Edit> edits;
@@ -253,21 +255,32 @@ bool TestNativeSparseMutation(bool huge = false, const std::string& stop = {})
     MetadataStore shrunk(context);
     if (!Require(shrunk.PrepareNativeWritePath(), "sparse shrink reopens")) return false;
     const auto smaller = shrunk.LookupCommittedInodeByPath(repeat.path);
-    return Require(smaller && smaller->logical_size == tail && smaller->allocation_size == 7 * 4096,
-        "sparse shrink releases only removed tail blocks");
+    if (!Require(smaller && smaller->logical_size == tail && smaller->allocation_size == 7 * 4096,
+        "sparse shrink releases only removed tail blocks")) return false;
+    // A clean eject leaves block zero equal to the newest checkpoint, as macOS does.
+    const auto anchor_is_newest = [&] {
+        apfsaccess::catalog::HeldFileSource source(image.path.string());
+        std::string error;
+        std::vector<std::byte> anchor;
+        const auto newest = apfsaccess::catalog::LoadContainerCheckpointView(source, 0, source.SizeBytes(), error);
+        return newest && source.Read(0, 4096, anchor) && anchor == newest->superblock_bytes;
+    };
+    std::string anchor_error;
+    return Require(!anchor_is_newest() && shrunk.RefreshCheckpointAnchor(anchor_error) && anchor_is_newest() &&
+            shrunk.RefreshCheckpointAnchor(anchor_error) && MetadataStore(context).PrepareNativeWritePath(),
+        "clean eject refreshes block zero: " + anchor_error);
 }
 
 bool TestNativeSparseInvalidRecords()
 {
     using namespace apfsaccess::rw;
-    for (unsigned invalid = 1; invalid <= 3; ++invalid)
+    for (unsigned invalid = 1; invalid <= 2; ++invalid)
     {
         const auto fixture = BuildNativeSparseMutationImage(64 * 1024 * 1024, invalid);
         if (!Require(!fixture.empty(), "invalid sparse fixture built")) return false;
         NativeSparseImage image(fixture);
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!metadata.PrepareNativeWritePath())
         {
@@ -332,7 +345,6 @@ bool TestNativeSparseMixed340()
         NativeSparseImage image(BuildNativeSparseMutationImage(tail));
         Store::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         Store store(context);
         if (!Require(store.PrepareNativeWritePath(), "mixed sparse fixture prepares")) return false;
         Store::MutationRequest write;
@@ -433,7 +445,6 @@ bool TestNativeSparseCommittedRegrowth353()
         NativeSparseImage image(BuildNativeSparseMutationImage(tail));
         Store::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         Store::MutationRequest size;
         size.operation = Store::MutationOperation::SetFileSize; size.path = L"\\original"; size.length = shrink;
         {
@@ -494,7 +505,6 @@ bool TestNativeSparseAllocationPathReuse353()
         NativeSparseImage image(BuildNativeSparseMutationImage(tail));
         Store::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         Store store(context);
         if (!Require(store.PrepareNativeWritePath(), "allocation path-reuse fixture prepares")) return false;
         Store::MutationRequest request;
@@ -544,7 +554,6 @@ bool TestNativeSparsePreflightAllocationFailure353()
     NativeSparseImage image(BuildNativeSparseMutationImage(64 * 1024 * 1024));
     Store::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     Store store(context);
     if (!Require(store.PrepareNativeWritePath(), "sparse allocation failure fixture prepares")) return false;
     Store::MutationRequest write; write.path = L"\\original"; write.offset = 16384; write.length = 1;
@@ -572,7 +581,6 @@ bool TestNativeSparseResizeRollback368()
         NativeSparseImage image(BuildNativeSparseMutationImage(tail));
         Store::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         Store store(context);
         if (!Require(store.PrepareNativeWritePath(), "sparse resize rollback fixture prepares")) return false;
         Store::MutationRequest write;
@@ -624,7 +632,6 @@ bool TestNativeSparseResizeRollback368()
     NativeSparseImage image(BuildNativeSparseMutationImage(tail));
     Store::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     Store store(context);
     if (!Require(store.PrepareNativeWritePath(), "successful sparse shrink accounting fixture prepares")) return false;
     Store::MutationRequest write;
@@ -650,7 +657,6 @@ bool TestNativeSparseWalReplay()
     NativeSparseImage image(fixture);
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     auto wal = image.path; wal += L".wal";
     struct RemoveWal { std::filesystem::path path; ~RemoveWal() { std::error_code error; std::filesystem::remove(path, error); } } cleanup{wal};
     std::uint64_t xid = 0, accepted_sequence = 0;

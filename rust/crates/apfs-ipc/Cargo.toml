@@ -1,0 +1,31 @@
+[package]
+name = "apfs-ipc"
+description = "APFS Access control-pipe protocol: wire records, codec and validation, fingerprints, pipe framing, endpoint authentication and credential transports (port of ApfsAccess.Ipc)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# An in-memory pipe for the integration tests.
+test-support = []
+
+[dev-dependencies]
+apfs-ipc = { path = ".", features = ["test-support"] }
+
+[dependencies]
+apfs-json = { path = "../apfs-json" }
+apfs-model = { path = "../apfs-model" }
+serde.workspace = true
+serde_json.workspace = true
+apfs-win = { path = "../apfs-win" }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }

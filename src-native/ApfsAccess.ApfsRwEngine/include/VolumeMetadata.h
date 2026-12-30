@@ -55,7 +55,7 @@ catalog::ContainerCommitResult ApplyVolumeRename(catalog::ContainerMountCoordina
 std::optional<bool> ReplayVolumeRename(catalog::ContainerMountCoordinator& owner,
     TransactionManager& journal, std::uint64_t oid, std::string& error);
 // Operation 20: one atomic pair, measured in the container's allocation blocks.
-// Image-only, snapshot-free current ownership census; zero clears each limit.
+// Zero clears each limit. The product sets the quota only and keeps the reserve 0.
 using VolumeQuotaReservePlan = VolumeRenamePlan;
 bool PrepareVolumeQuotaReserve(catalog::ContainerMountCoordinator& owner, std::uint64_t oid,
     std::uint64_t quota_blocks, std::uint64_t reserve_blocks, VolumeQuotaReservePlan& out, std::string& error);

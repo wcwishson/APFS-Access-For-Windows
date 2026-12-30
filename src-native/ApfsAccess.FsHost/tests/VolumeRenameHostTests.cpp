@@ -59,7 +59,7 @@ void RunRenameHostCase(std::string_view scenario)
         RenameCheck(TestMetadataOnlyRegularFileDoesNotWaitOnCommit(), "regular-file metadata isolation");
         return;
     }
-    NativeCloneHost500Fixture fixture;
+    SingleFileImageFixture fixture;
     RenameCheck(fixture.Initialize(false, false, 0, false, false, true), "native manifest fixture initializes");
     auto& c = *fixture.fixture.context;
     c.label = L"Alpha";
@@ -107,8 +107,8 @@ void RunRenameHostCase(std::string_view scenario)
         const bool reached = accepted.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
         if (!reached) { release.set_value(); (void)rename.get(); RenameCheck(false, "rename reaches acceptance"); }
         auto successor = std::async(std::launch::async, [&] {
-            const bool acquired = c.mutation_callback_mutex.try_lock();
-            if (acquired) c.mutation_callback_mutex.unlock();
+            const bool acquired = c.mutation_gate->mutex.try_lock();
+            if (acquired) c.mutation_gate->mutex.unlock();
             return !acquired;
         });
         const bool isolated = successor.get();

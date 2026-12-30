@@ -1625,22 +1625,6 @@ bool TestVolumeTransactionMaintainsPhysicalExtentReferences()
         "AppleVolumePhysicalExtentMissing",
         "missing physical-extent coverage fails closed");
 
-    auto wrong_owner_extent = owned_extent;
-    wrong_owner_extent.owning_object_id = kSecondFile;
-    apfsaccess::catalog::BtreeRecord wrong_owner_record;
-    error.clear();
-    ok &= Require(EncodeApplePhysicalExtentRecord(
-            wrong_owner_extent, wrong_owner_record, error),
-        "wrong-owner physical extent fixture encodes: " + error);
-    auto wrong_owner = store;
-    wrong_owner.volumes[0].extentref_records = {
-        wrong_owner_record,
-        shared_extent_record,
-    };
-    ok &= rejects_invalid_extent_graph(std::move(wrong_owner),
-        "AppleVolumePhysicalExtentOwnerMismatch",
-        "unshared physical-extent owner mismatch fails closed");
-
     auto wrong_refcount_extent = owned_extent;
     wrong_refcount_extent.reference_count = 2;
     apfsaccess::catalog::BtreeRecord wrong_refcount_record;
@@ -2632,67 +2616,6 @@ bool TestKeylockerRelocationFieldAndGuards()
     return ok;
 }
 
-bool TestKeylockerInitialization()
-{
-    auto fixture = BuildWrappedPublisherFixture();
-    VectorRandomAccessSource source(fixture.image);
-    auto request = BuildRequest(fixture);
-    const std::vector<std::byte> bag(2 * kBlockSize, std::byte{0x71});
-    request.allocator_owned_writes.push_back({30, bag});
-    std::string error;
-    AppleCheckpointPublicationPlan legacy, initialized;
-    bool ok = Require(PlanAppleCheckpointPublication(source, fixture.checkpoint, request, legacy, error) &&
-        ReadU64LE(legacy.published_checkpoint.superblock_bytes, 0x510) == 0 &&
-        ReadU64LE(legacy.published_checkpoint.superblock_bytes, 0x518) == 0,
-        "default publisher never initializes a keylocker: " + error);
-    ok &= Require(!PlanAppleCheckpointPublication(source, fixture.checkpoint, request, initialized, error, {30, 2}) &&
-        error == "AppleCheckpointKeylockerRangeInvalid" && initialized.before_superblock_writes.empty(),
-        "replacement cannot initialize absent keylocker: " + error);
-    ok &= Require(PlanAppleCheckpointKeylockerInitialization(source, fixture.checkpoint, request, initialized, error, {30, 2}) &&
-        ReadU64LE(initialized.published_checkpoint.superblock_bytes, 0x510) == 30 &&
-        ReadU64LE(initialized.published_checkpoint.superblock_bytes, 0x518) == 2 &&
-        VerifyObjectChecksum(initialized.superblock_write.bytes, kBlockSize),
-        "typed initialization stages a checksummed new NX range: " + error);
-    if (!ok) return false;
-    MemoryWriteTarget target(fixture.image);
-    ok &= Require(ExecuteAppleCheckpointPublication(target, initialized, error), "initial keylocker publication executes: " + error);
-    VectorRandomAccessSource after(target.Image());
-    const auto selected = LoadContainerCheckpointView(after, 0, after.SizeBytes(), error);
-    std::vector<std::byte> first, second;
-    ok &= Require(selected && selected->superblock.xid == request.transaction_xid &&
-        ReadU64LE(selected->superblock_bytes, 0x510) == 30 && ReadU64LE(selected->superblock_bytes, 0x518) == 2 &&
-        target.ReadBlock(30, kBlockSize, first) && target.ReadBlock(31, kBlockSize, second) &&
-        std::equal(first.begin(), first.end(), bag.begin()) &&
-        std::equal(second.begin(), second.end(), bag.begin() + kBlockSize),
-        "fresh canonical owner sees both initial keylocker blocks: " + error);
-    const auto refuses = [&](AppleCheckpointKeylockerInitialization range, const auto& candidate, const char* code) {
-        AppleCheckpointPublicationPlan rejected = initialized;
-        const auto old_image = fixture.image;
-        return Require(!PlanAppleCheckpointKeylockerInitialization(source, fixture.checkpoint, candidate, rejected, error, range) &&
-            error == code && rejected.before_superblock_writes.empty() && rejected.superblock_write.bytes.empty() && fixture.image == old_image,
-            std::string("initialization refuses without executable plan: ") + code + ": " + error);
-    };
-    ok &= refuses({}, request, "AppleCheckpointKeylockerInitializationRequiresEmpty");
-    ok &= refuses({0, 1}, request, "AppleCheckpointKeylockerInitializationRequiresEmpty");
-    ok &= refuses({30, 0}, request, "AppleCheckpointKeylockerInitializationRequiresEmpty");
-    ok &= refuses({63, 2}, request, "AppleCheckpointKeylockerRangeInvalid");
-    ok &= refuses({30, 17}, request, "AppleCheckpointKeylockerRangeInvalid");
-    auto missing = request; missing.allocator_owned_writes[0].bytes.resize(kBlockSize);
-    ok &= refuses({30, 2}, missing, "AppleCheckpointKeylockerUnstaged");
-    auto reserved = request; reserved.allocator_owned_writes[0].physical_block = 40;
-    ok &= refuses({40, 2}, reserved, "AppleCheckpointAllocatedWriteInvalid");
-    if (selected) {
-        auto later_fixture = fixture; later_fixture.image = target.Image(); later_fixture.checkpoint = *selected;
-        auto later = BuildRequest(later_fixture);
-        later.allocator_owned_writes.push_back({32, bag});
-        AppleCheckpointPublicationPlan rejected;
-        ok &= Require(!PlanAppleCheckpointKeylockerInitialization(after, *selected, later, rejected, error, {32, 2}) &&
-            error == "AppleCheckpointKeylockerInitializationRequiresEmpty" && rejected.superblock_write.bytes.empty(),
-            "initialization cannot replace an existing keylocker: " + error);
-    }
-    return ok;
-}
-
 bool TestKeylockerDistinctRetainedRanges()
 {
     auto fixture = BuildWrappedPublisherFixture(8, 12, true);
@@ -2777,9 +2700,7 @@ bool TestKeylockerDistinctRetainedRanges()
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--only-keylocker")
-        return TestKeylockerRelocationFieldAndGuards() && TestKeylockerDistinctRetainedRanges() && TestKeylockerInitialization() && g_failures == 0 ? 0 : 1;
-    if (argc == 2 && std::string(argv[1]) == "--only-keylocker-init")
-        return TestKeylockerInitialization() && g_failures == 0 ? 0 : 1;
+        return TestKeylockerRelocationFieldAndGuards() && TestKeylockerDistinctRetainedRanges() && g_failures == 0 ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "--only-keylocker-retained")
         return TestKeylockerDistinctRetainedRanges() && g_failures == 0 ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "--only-barrier")
@@ -2787,7 +2708,6 @@ int main(int argc, char** argv)
     bool ok = true;
     ok &= TestKeylockerRelocationFieldAndGuards();
     ok &= TestKeylockerDistinctRetainedRanges();
-    ok &= TestKeylockerInitialization();
     ok &= TestFlushLossCannotHideBehindReadCache();
     ok &= TestBoundedReadbackCoalescesAndChecksAllBytes();
     ok &= TestBoundedReadbackPreservesNonadjacentOrder();

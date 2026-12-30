@@ -13,7 +13,7 @@ namespace apfsaccess::catalog
 class ContainerMountCoordinator;
 
 // A copied observation of one volume's share of a single durable container
-// checkpoint. Total is the container total; available includes the selected
+// checkpoint. Total is the container total, or the volume's limit; available includes the selected
 // volume's quota and sibling reserves. Never sum sibling available values.
 struct ContainerVolumeSpaceSnapshot
 {
@@ -41,6 +41,7 @@ struct ContainerVolumeSpaceSnapshot
 // mount state). Full engine policy types currently require C++20; the snapshot
 // facade above and its shared_ptr atomic publication use C++17 facilities.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -59,8 +60,6 @@ struct ContainerVolumeSpaceSnapshot
 namespace apfsaccess::rw
 {
 class BlockDevice;
-class RawSnapshotRuntimeRecoveryToken;
-struct RawSnapshotRuntimeAccess;
 } // namespace apfsaccess::rw
 
 namespace apfsaccess::catalog
@@ -122,6 +121,9 @@ struct ContainerCommitResult
     // Never set for accepted replay or a failure after the prepublication hook,
     // even when commit reports no device I/O. Older WAL/census debt is unchanged.
     bool clean_prepublication_refusal = false;
+    // The change did not fit next to accepted work that still waits to be saved.
+    // It was undone and that work is untouched: save it, then try once more.
+    bool save_accepted_work_first = false;
     // Preserve the staging failure separately from the legacy commit status;
     // phase-aware callers can identify capacity refusal without parsing text.
     std::optional<apfsaccess::rw::MetadataStore::MutationStatus> mutation_staging_status;
@@ -265,36 +267,18 @@ struct ContainerManifest
     ContainerManifest& out_manifest,
     std::string& out_error);
 
-// A retained reader owns the same device lease and a checkpoint pin. Keep this
-// object alive for every read; a copied descriptor alone owns no storage.
-// The coordinator must also remain alive. Destruction and successful drain close
-// readers before releasing history. Drain retains ownership on timeout.
-class SnapshotRuntimeReader final {
-public:
-    SnapshotRuntimeReader()=default;
-    SnapshotRuntimeReader(const SnapshotRuntimeReader&)=delete;
-    SnapshotRuntimeReader& operator=(const SnapshotRuntimeReader&)=delete;
-    const apfsaccess::rw::NativeApfsSnapshotProjection& Projection() const { return *projection_; }
-    bool Read(std::uint64_t inode,std::uint64_t offset,std::size_t size,std::vector<std::byte>& out) const;
-private:
-    friend class ContainerMountCoordinator;
-    mutable std::timed_mutex read_mutex_;
-    mutable bool closed_=true;
-    void Close() const {
-        std::lock_guard<std::timed_mutex> lock(read_mutex_);closed_=true;device_.reset();
-    }
-    bool CloseUntil(std::chrono::steady_clock::time_point deadline) const {
-        std::unique_lock<std::timed_mutex> lock(read_mutex_,std::defer_lock);
-        if(!lock.try_lock_until(deadline))return false;
-        closed_=true;device_.reset();return true;
-    }
-    mutable std::shared_ptr<apfsaccess::rw::BlockDevice> device_;
-    std::shared_ptr<const apfsaccess::rw::NativeApfsSnapshotProjection> projection_;
-    std::uint64_t checkpoint_=0,volume_=0;
-};
 class ContainerMountCoordinator
 {
 public:
+    // 2.0 diagnostics: deferred-acceptance capacity admissions by kind.
+    [[nodiscard]] std::uint64_t AmortizedCapacityAdmissions() const noexcept
+        { return amortized_capacity_admissions_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t IncrementalCapacityAdmissions() const noexcept
+        { return incremental_capacity_admissions_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t FullCapacityAdmissions() const noexcept
+        { return full_capacity_admissions_.load(std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t AmortizedCapacityRefusals(std::size_t reason) const noexcept
+        { return reason < amortized_capacity_refusals_.size() ? amortized_capacity_refusals_[reason].load(std::memory_order_relaxed) : 0; }
     // Opens one raw lease on (device_path, device_offset) and loads the
     // catalog, requiring exactly one container. Fails closed otherwise.
     // When admit_raw_device_writer is set, a non-regular source may be
@@ -311,11 +295,6 @@ public:
         bool exclusive_management_image = false,
         bool admit_raw_device_writer = false);
 
-    // Uses the command's retained exclusive ordinary-image object, never a new path open.
-    [[nodiscard]] static std::unique_ptr<ContainerMountCoordinator> OpenRepairImage(
-        std::shared_ptr<apfsaccess::rw::BlockDevice> image, std::string& error);
-    std::vector<std::uint64_t> SnapshotRuntimeCheckpointPins() const;
-    std::shared_ptr<const SnapshotRuntimeReader> AcquireSnapshotReader(const ApfsSnapshotIdentity&,std::string&);
     ContainerMountCoordinator(const ContainerMountCoordinator&) = delete;
     ContainerMountCoordinator& operator=(const ContainerMountCoordinator&) = delete;
     ~ContainerMountCoordinator();
@@ -336,6 +315,12 @@ public:
     // commit ownership, including after recovery is latched. Do not call from
     // a Commit hook, which already owns that lock.
     [[nodiscard]] std::vector<VolumeCheckpointPins> CheckpointCensusSnapshot() const;
+    // True when more writes can join the volume's accepted, unpublished work
+    // and the whole set still surely fits. Otherwise publish that work first: a
+    // write refused for space on its own is undone cleanly, one refused on top
+    // of accepted work is not.
+    [[nodiscard]] bool AcceptedWorkLeavesRoomFor(std::uint64_t volume_object_id,
+        std::span<const apfsaccess::rw::MetadataStore::MutationRequest> requests);
     [[nodiscard]] bool InitializeRequiredCheckpointCensus(
         const std::vector<VolumeCheckpointPins>& volume_pins,
         std::string& out_error);
@@ -406,32 +391,14 @@ public:
     // Commit (direct session commits bypass serialization and the ledger).
     [[nodiscard]] apfsaccess::rw::MetadataStore* FindSessionStore(
         std::uint64_t volume_object_id) noexcept;
-    // Owner-derived canonical journal identity for a mounted session:
-    // "apfs-vol:<container_uuid_hex>:<volume_object_id>", built only from the
-    // loaded container UUID and the catalog-resolved OID. False when unmounted.
-    // Maintenance must prove ownership against this identity, never against a
-    // caller-supplied string.
-    [[nodiscard]] bool SessionCanonicalJournalIdentity(
-        std::uint64_t volume_object_id, std::string& out_identity) const;
-    // Original recovery storage identity from MountVolume, never from a
-    // mutable journal configuration or caller-supplied receipt.
-    [[nodiscard]] bool SessionRecoveryIdentity(
-        std::uint64_t volume_object_id, std::string& out_identity) const;
     // Read-only callback under the same serializer as publication/unmount.
     // Requires a clean complete census and an already-current canonical store.
     // Callback must not reenter the coordinator or retain store references.
     [[nodiscard]] bool InspectCurrentSession(std::uint64_t volume_object_id,
         const std::function<bool(const apfsaccess::rw::MetadataStore&, std::string&)>& inspect,
         std::string& out_error, bool accepted_replay = false);
-    // Read-only verification may inspect the newest published checkpoint while
-    // a clean sibling's namespace remains lazily loaded at an older checkpoint.
-    // Every session must be clean, canonical and on this retained device; the
-    // latest view must resolve the selected volume's unchanged UUID/OID. The
-    // callback may only read the source under the caller's full host gates. It
-    // grants no mutation/repair authority and must not retain either reference.
-    [[nodiscard]] bool InspectPublishedCheckpointForVerification(std::uint64_t volume_object_id,
-        const std::function<bool(const apfsaccess::rw::MetadataStore&,
-            const AppleCheckpointView&, std::string&)>& inspect, std::string& out_error);
+    // The snapshots of a volume in the newest saved state, read between two saves.
+    [[nodiscard]] bool ReadSnapshots(std::uint64_t volume_object_id, std::vector<AppleSnapshotRecord>& out, std::string& out_error);
     [[nodiscard]] std::weak_ptr<const std::uint8_t> LifetimeToken() const noexcept { return lifetime_token_; }
     [[nodiscard]] bool IsRecoveryRequired() const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> RecoveryVolumeObjectId() const noexcept;
@@ -468,35 +435,13 @@ public:
         std::string& out_error);
 
 private:
-    friend struct apfsaccess::rw::RawSnapshotRuntimeAccess;
-    friend struct RawSnapshotRuntimeRecoveryTestPeer;
-    struct RawSnapshotPeerObservation {
-        std::uint64_t oid = 0;
-        apfsaccess::rw::MetadataStore* store = nullptr;
-        std::string canonical_identity;
-        std::string recovery_identity;
-        VolumeCheckpointPins census;
-        bool canonical_writer = false;
-    };
-    std::vector<RawSnapshotPeerObservation> ObserveRawSnapshotPeersNoLock() const;
-    bool ReloadRawSnapshotRecoveryNoLock(std::uint64_t, std::string&);
-    void AccountRawSnapshotRecoveryNoLock(std::uint64_t);
-    ContainerCommitResult CommitRawSnapshot(std::uint64_t,
-        const std::vector<apfsaccess::rw::MetadataStore::MutationRequest>&,
-        const ContainerPrepublicationHook&, const ContainerMutationPreparationHook&,
-        const ContainerPostpublicationVerifierHook&,
-        const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>&);
     ContainerCommitResult CommitNoLock(std::uint64_t,
         const std::vector<apfsaccess::rw::MetadataStore::MutationRequest>&,
         const ContainerPrepublicationHook&, const ContainerMutationStagingHook&,
         const ContainerRetentionCleanupHook&, bool, std::optional<std::uint64_t>,
         const ContainerMutationPreparationHook&, const ContainerPostpublicationVerifierHook&,
         bool, bool,
-        const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>& candidate = {},
-        const std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken>& recovery = {},
         std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now());
-    std::shared_ptr<const apfsaccess::rw::RawSnapshotRuntimeRecoveryToken> raw_snapshot_recovery_;
-    std::string raw_snapshot_recovery_reason_;
     static std::unique_ptr<ContainerMountCoordinator> OpenHeldImage(
         std::shared_ptr<apfsaccess::rw::BlockDevice>, std::uint64_t, std::string&,
         CatalogLoadPolicy, bool, bool);
@@ -536,7 +481,6 @@ private:
     [[nodiscard]] std::vector<std::uint64_t>
         RequiredCheckpointXidUnionNoLock() const;
 
-    std::vector<std::weak_ptr<const SnapshotRuntimeReader>> snapshot_readers_;
     std::shared_ptr<apfsaccess::rw::BlockDevice> device_;
     const std::shared_ptr<const std::uint8_t> lifetime_token_ = std::make_shared<const std::uint8_t>(0);
     bool writable_lease_required_ = false;
@@ -551,6 +495,10 @@ private:
     // Owner-local publication generation for bounded prepared-session reuse.
     // A sibling publication advances it and invalidates every other session.
     std::uint64_t commit_generation_ = 0;
+    std::atomic<std::uint64_t> amortized_capacity_admissions_{0};
+    std::atomic<std::uint64_t> incremental_capacity_admissions_{0};
+    std::atomic<std::uint64_t> full_capacity_admissions_{0};
+    std::array<std::atomic<std::uint64_t>, 11> amortized_capacity_refusals_{};
     std::uint64_t owner_process_id_ = 0;
     mutable std::mutex mutex_;
     mutable std::timed_mutex commit_mutex_;

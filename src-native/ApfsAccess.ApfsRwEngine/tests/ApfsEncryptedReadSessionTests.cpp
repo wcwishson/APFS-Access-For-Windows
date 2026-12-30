@@ -267,15 +267,15 @@ void BudgetAndSourceFailures()
         CHECK(error==E::ResourceLimit); CHECK(source->budget->Failed()); Released();
     }
     CHECK(reached);
-    for(std::uint64_t cutoff=0;cutoff<3;++cutoff)
+    for(std::uint64_t cutoff=0;cutoff<2;++cutoff)
     {
         auto probe=std::make_shared<Source>(); E error;auto opened=Open(probe,error);CHECK(opened);
         const auto initialization_reads=probe->reads;opened->Close();
         auto source=std::make_shared<Source>(0,initialization_reads+cutoff);auto session=Open(source,error);CHECK(session);
         std::vector<std::byte> bytes{std::byte{1}};
         const auto result=session->ReadFile(1000,0,1024,bytes);
-        CHECK(result==(cutoff<2?E::ResourceLimit:E::None));
-        if(cutoff<2) {CHECK(bytes.empty());CHECK(source->budget->Failed());}
+        CHECK(result==(cutoff<1?E::ResourceLimit:E::None));
+        if(cutoff<1) {CHECK(bytes.empty());CHECK(source->budget->Failed());}
         session->Close();Released();
     }
     for(std::uint64_t materialization:{0ULL,100ULL,1000ULL})
@@ -284,7 +284,7 @@ void BudgetAndSourceFailures()
         source->budget=std::make_shared<ApfsReadBudget>(1000,1024*1024,10000,materialization);
         CHECK(!Open(source,error));CHECK(error==E::ResourceLimit);CHECK(source->budget->Failed());Released();
     }
-    for (auto offset : {80ULL*4096,81ULL*4096,100ULL*4096,100ULL*4096+512})
+    for (auto offset : {80ULL*4096,81ULL*4096,100ULL*4096})
     for (int fault=0;fault<5;++fault)
     {
         auto source=std::make_shared<Source>(); E error;
@@ -379,7 +379,7 @@ void LifecycleAndUnauthenticatedData()
     auto wrong=XtsTransform(key.xts_key.Bytes(),tweak,std::span<const std::byte>(source->data).first(512),XtsDirection::Decrypt);
     CHECK(wrong); CHECK(!std::equal(wrong.bytes.Bytes().begin(),wrong.bytes.Bytes().end(),expected.begin()));
     key.xts_key.Clear(); wrong.bytes.Clear();
-    source->before=[&](auto offset){if(offset==100ULL*4096+512) session->Cancel();};
+    source->before=[&](auto offset){if(offset==100ULL*4096) session->Cancel();};
     CHECK(session->ReadFile(1000,0,1024,out)==E::Cancelled); CHECK(out.empty());
     session->Close(); Released();
 
@@ -620,21 +620,26 @@ void AppleImageMetadataProfiles()
     CHECK(session->GetMetadata(2, inode) == E::None && inode.internal_flags == 0x8000);
     CHECK(session->GetMetadata(100, inode) == E::None && inode.internal_flags == 0x8000);
     session->Close(); Released();
+    // A file or folder that carries an ACL also has INODE_HAS_SECURITY_EA.
+    for (auto& record : records)
+        if (ReadU64LE(record.key, 0).value() >> 60 == 3) PutU64LE(record.value, 0x30, 0x8040);
+    source = std::make_shared<Source>();
+    InstallNamespace(source, records);
+    session = Open(source, error);
+    CHECK(session); CHECK(error == E::None);
+    CHECK(session->GetMetadata(2, inode) == E::None && inode.internal_flags == 0x8040);
+    CHECK(session->GetMetadata(100, inode) == E::None && inode.internal_flags == 0x8040);
+    session->Close(); Released();
 }
 void AppleImageFramingAndRolling()
 {
     ++groups;
-    auto records = NamespaceRecords(1);
-    for (auto& record : records)
+    // Fields counted as Apple counts them, then as builds before 2.0 did.
+    for (const bool older_build : {false, true})
     {
-        const auto type = ReadU64LE(record.key, 0).value() >> 60;
-        const auto offset = type == 3 ? 92u : type == 9 ? 18u : 0u;
-        if (!offset || record.value.size() <= offset) continue;
-        const auto count = ReadU16LE(record.value, offset).value();
-        const auto used = ReadU16LE(record.value, offset + 2).value();
-        CHECK(used >= count * 4);
-        PutU16LE(record.value, offset + 2, used - count * 4);
-    }
+    std::vector<BtreeRecord> records;
+    if (older_build) { apfsaccess::rw::LegacyRecordLayoutScope legacy; records = NamespaceRecords(1); }
+    else records = NamespaceRecords(1);
     for (unsigned fault = 0; fault < 9; ++fault)
     {
         auto changed = records;
@@ -674,6 +679,7 @@ void AppleImageFramingAndRolling()
         }
         else CHECK(error != E::None);
         Released();
+    }
     }
 }
 std::vector<BtreeRecord> SymbolicLinkRecords()

@@ -5,18 +5,7 @@
 #define main encrypted_engine_neighbor_main
 #include "ApfsEncryptedReadSessionTests.cpp"
 #undef main
-
-namespace encrypted_mount
-{
-struct DeadlineStateTestAccess
-{
-    // Unit-only synthetic authority for the common State deadline path. Native
-    // callback cases below separately require actual privately minted events.
-    static bool Complete(State::Operation& operation,const apfsaccess::catalog::EncryptedImageRuntime& owner,
-        std::uint64_t invocation,std::uint64_t ordinal,unsigned slot,ULONGLONG now)
-    {return operation.CompleteAt(owner,invocation,ordinal,static_cast<OperationDeadline::Boundary>(slot),now);}
-};
-}
+#include "EncryptedTestImage.h"
 
 namespace {
 const auto& ei=EncryptedServeInterface();
@@ -300,6 +289,12 @@ void EncryptedArgumentCases()
     args.device=L"D:\\private\\fixture.img";args.readonly=true;
     CHECK(!ValidateEncryptedArguments(args));
     args.readwrite=false;selected.write_root.clear();CHECK(ValidateEncryptedArguments(args));
+    // A drive: for reading only, and only a whole one.
+    args.device=L"\\\\.\\PhysicalDrive2";CHECK(ValidateEncryptedArguments(args));
+    args.readonly=false;args.readwrite=true;CHECK(!ValidateEncryptedArguments(args));
+    args.readonly=true;args.readwrite=false;
+    for(const auto path : {L"\\\\.\\PhysicalDrive",L"\\\\.\\PhysicalDrive2x",L"\\\\.\\D:",L"\\\\server\\PhysicalDrive2"})
+        {args.device=path;CHECK(!ValidateEncryptedArguments(args));}
 }
 void PendingDeleteReviewCases()
 {
@@ -419,7 +414,7 @@ void CachedShellProbeCases()
 void FailureReasonCases()
 {
     ++groups;
-    for(unsigned timeout=0;timeout<3;++timeout) {
+    for(unsigned timeout=0;timeout<2;++timeout) {
         const bool callback_timeout=timeout!=0;
         MountContext context;context.encrypted=std::make_unique<enc::State>();
         auto& state=*context.encrypted;const auto start=GetTickCount64();
@@ -428,14 +423,12 @@ void FailureReasonCases()
         enc::State::Operation operation(state);
         {
             std::lock_guard lock(state.operations);state.threads.at(operation.thread)=start;
-            if(timeout==2)state.absolute_deadlines.at(operation.thread)=start;
         }
         state.Watch([](){return true;},[&context](){return context.active_callback_count.load()!=0;});
         const auto deadline=start+1000;
         while(!state.cancelled->load() && GetTickCount64()<deadline)Sleep(1);
         CHECK(state.failed.load() && state.cancelled->load());
-        const auto expected_reason=timeout==2 ? "CallbackAbsoluteCeilingExceeded" :
-            callback_timeout ? "CallbackDeadlineExceeded" : "IoDeadlineExceeded";
+        const auto expected_reason=callback_timeout ? "CallbackDeadlineExceeded" : "IoDeadlineExceeded";
         CHECK(std::string_view(state.FailureReasonName())==expected_reason);
         const auto failure_tick=state.FailureTickMs();
         CHECK(failure_tick>=start && failure_tick<=GetTickCount64());
@@ -459,8 +452,6 @@ void FailureReasonCases()
         CHECK(receipt.find(std::string("\"encryptedFailureReason\":\"")+expected_reason+"\"")!=receipt.npos);
         CHECK(receipt.find("\"encryptedFailureTickMs\":"+std::to_string(failure_tick))!=receipt.npos);
         CHECK(receipt.find("CloseRemoveFailure")==receipt.npos);
-        CHECK(receipt.find("\"encryptedNoProgressMs\":30000")!=receipt.npos);
-        CHECK(receipt.find("\"encryptedCallbackAbsoluteMs\":240000")!=receipt.npos);
     }
     {
         auto source=EncFixture();const auto original=source->image;
@@ -487,83 +478,37 @@ void FailureReasonCases()
         CHECK(source->image==original);LocalFree(c.sd);c.sd=nullptr;
     }
 }
-void CompletedDeadlineCases(const std::filesystem::path& directory)
+// An encrypted volume is listed without its password, but the check for mounting still refuses it.
+void ListingCases()
 {
     ++groups;
-    using apfsaccess::catalog::EncryptedImageRuntime;
-    CHECK(directory.is_absolute() && (directory.native()[0]==L'D' || directory.native()[0]==L'd'));
-    CHECK(!std::filesystem::exists(directory));std::filesystem::create_directories(directory);
-    const auto image=directory/L"fixture.apfs";SaveEncFixture(image);
-    std::ifstream before(image,std::ios::binary);
-    const std::string original((std::istreambuf_iterator<char>(before)),{});before.close();
-    for(unsigned profile=0;profile<4;++profile) {
-        enc::State state;EncryptedImageRuntime::Options options;
-        options.image={image,0,original.size(),101};
-        options.recovery_directory=directory/(L"r"+std::to_wstring(profile));std::string error;
-        state.writer=EncryptedImageRuntime::Open(options,error);
-        if(!state.writer)throw std::runtime_error("DeadlineStateOwner:"+error);
-        {
-            enc::State::Operation operation(state,profile!=2);
-            ULONGLONG start=0;
-            {std::lock_guard lock(state.operations);start=state.threads.at(operation.thread)-30000;}
-            const auto complete=[&](ULONGLONG now,std::uint64_t invocation,std::uint64_t ordinal,unsigned slot) {
-                return enc::DeadlineStateTestAccess::Complete(operation,*state.writer,invocation,ordinal,slot,now);
-            };
-            EncRuntimePhases phases;
-            CHECK(phases("before-encrypted-private-prepare") && phases("continuation-after-ready-receipt") &&
-                phases("arbitrary-user-stage"));
-            CHECK(state.completed_barriers.load()==0);
-            {std::lock_guard lock(state.operations);CHECK(state.threads.at(operation.thread)==start+30000);}
-            if(profile==0) {
-                CHECK(complete(start+20000,1,1,0));CHECK(complete(start+40000,1,2,1));
-                CHECK(!state.cancelled->load() && state.completed_barriers.load()==2);
-                CHECK(!complete(start+71000,1,3,2));
-                CHECK(state.failed.load() && state.cancelled->load());
-                CHECK(std::string_view(state.FailureReasonName())=="CallbackDeadlineExceeded");
-                const auto count=state.completed_barriers.load();
-                CHECK(!complete(start+41000,1,3,2) && state.completed_barriers.load()==count);
-            }else if(profile==1) {
-                for(unsigned slot=0;slot<11;++slot)CHECK(complete(start+20000+slot*20000,1,slot+1,slot));
-                CHECK(complete(start+239999,1,12,11));
-                {std::lock_guard lock(state.operations);CHECK(state.threads.at(operation.thread)==start+240000);}
-                CHECK(!complete(start+240000,1,13,12));
-                CHECK(state.failed.load() && state.cancelled->load());
-                CHECK(std::string_view(state.FailureReasonName())=="CallbackAbsoluteCeilingExceeded");
-                CHECK(!complete(start+239999,1,13,12));
-            }else if(profile==2) {
-                CHECK(!complete(start+1000,1,1,0));
-                CHECK(!state.failed.load() && !state.cancelled->load() && state.completed_barriers.load()==0);
-                state.Cancel();CHECK(!complete(start+2000,1,1,0));
-                CHECK(state.completed_barriers.load()==0);
-            }else {
-                bool foreign=true;
-                std::jthread other([&](){foreign=complete(start+1000,1,1,0);});other.join();
-                CHECK(!foreign && state.completed_barriers.load()==0 && !state.cancelled->load());
-                CHECK(complete(start+2000,1,1,0));
-                state.Cancel();CHECK(!complete(start+3000,1,2,1));
-                CHECK(state.completed_barriers.load()==1);
-            }
-        }
-        CHECK(state.threads.empty() && state.absolute_deadlines.empty());state.Close();
-    }
-    std::ifstream after(image,std::ios::binary);
-    CHECK(std::string((std::istreambuf_iterator<char>(after)),{})==original);
+    using namespace apfsaccess::catalog;
+    const auto image=std::filesystem::temp_directory_path()/(L"encrypted-list-"+std::to_wstring(GetCurrentProcessId())+L".img");
+    ScopeExit remove_image{[&](){std::error_code ignored;std::filesystem::remove(image,ignored);}};
+    CHECK(Unpack(image));
+    const HeldFileSource source(image.string());
+    ApfsContainerCatalog catalog;std::string error;
+    CHECK(!ApfsContainerCatalog::TryLoadImage(source,"d","d",catalog,error,CatalogLoadPolicy::StrictApple));
+    CHECK(ApfsContainerCatalog::TryLoadImage(source,"d","d",catalog,error,CatalogLoadPolicy::AppleListing));
+    CHECK(catalog.Containers().size()==1 && catalog.Containers()[0].volumes.size()==1);
+    CHECK(catalog.Containers()[0].volumes[0].locked && catalog.Containers()[0].volumes[0].encryption_mode=="password");
 }
-void StreamDeleteNativeReview(const std::filesystem::path& image,const std::filesystem::path& recovery)
+
+void WritableImageCases()
 {
     ++groups;
     using apfsaccess::catalog::EncryptedImageRuntime;
+    const auto image=std::filesystem::temp_directory_path()/(L"encrypted-mount-"+std::to_wstring(GetCurrentProcessId())+L".img");
+    ScopeExit remove_image{[&](){std::error_code ignored;std::filesystem::remove(image,ignored);}};
+    CHECK(Unpack(image));
     MountContext c;c.encrypted=std::make_unique<enc::State>();auto& state=*c.encrypted;
-    EncryptedImageRuntime::Options options;options.image={image,20480,4153344,1026};
-    options.recovery_directory=recovery;std::string error;
+    EncryptedImageRuntime::Options options;options.image={image.wstring(),0,ImageBytes,1024};
+    std::string error;
     state.writer=EncryptedImageRuntime::Open(options,error);
     if(!state.writer)throw std::runtime_error(error);
     state.Watch([](){return true;},[&c](){return c.active_callback_count.load()!=0;});
-    auto credential=apfsaccess::transport::ReceiveCredential(GetStdHandle(STD_INPUT_HANDLE),
-        std::chrono::milliseconds(5000),*state.cancelled);
-    CHECK(credential);PasswordUnlockBudget budget;
-    const auto unlocked=state.writer->Unlock(credential.bytes,budget,error);credential.bytes.Clear();
-    if(!unlocked)throw std::runtime_error(error);
+    PasswordUnlockBudget budget;
+    if(!state.writer->Unlock(Password(),budget,error) || !state.writer->CanChange(error))throw std::runtime_error(error);
     CHECK(EncWritableRefresh(state)==STATUS_SUCCESS);
     c.sd=BuildWritableVolumeSecurityDescriptor(&c.sd_size);CHECK(c.sd);
     ScopeExit security{[&](){LocalFree(c.sd);c.sd=nullptr;}};
@@ -632,24 +577,31 @@ void StreamDeleteNativeReview(const std::filesystem::path& image,const std::file
     writable.Cleanup(&fs,replacement,nullptr,FspCleanupDelete);
     CHECK(state.pending_deletes.load()==0 && current->removed && !state.failed.load());
     read(base,"base-preserved");
-    const auto status=state.writer->CachedStatus();
-    CHECK(status.accepted>0 && status.accepted==status.durable && status.durable==status.cleaned);
-    CHECK(!status.recovery_required && state.writer->CachedPersistenceStateValid());
-    CHECK(state.publication_barriers.load()==status.image.commits && state.publication_barriers.load()>0);
-    CHECK(state.completed_barriers.load()>state.publication_barriers.load());
+    // Larger than one change and one read: grow, write, read back, fill the image, delete while open.
+    auto* large=create(L"\\large.bin");
+    CHECK(writable.SetFileSize(&fs,large,5'000'001,FALSE,&info)==STATUS_SUCCESS && info.FileSize==5'000'001);
+    std::vector<char> data(3'000'000),back(data.size());
+    for(std::size_t i=0;i<data.size();++i)data[i]=static_cast<char>(i*7+i/4096);
+    ULONG moved=0;
+    CHECK(writable.Write(&fs,large,data.data(),1'234'567,static_cast<ULONG>(data.size()),FALSE,FALSE,&moved,&info)==STATUS_SUCCESS && moved==data.size());
+    CHECK(writable.Read(&fs,large,back.data(),1'234'567,static_cast<ULONG>(back.size()),&moved)==STATUS_SUCCESS && moved==back.size() && back==data);
+    CHECK(writable.Read(&fs,large,back.data(),4'500'000,static_cast<ULONG>(back.size()),&moved)==STATUS_SUCCESS && moved==500'001 && !back[0]);
+    CHECK(writable.SetFileSize(&fs,large,100'000'000,FALSE,&info)==STATUS_DISK_FULL);
+    CHECK(writable.GetFileInfo(&fs,large,&info)==STATUS_SUCCESS && info.FileSize==5'000'001 && !state.failed.load());
+    auto* again=open(L"\\large.bin");
+    CHECK(writable.SetDelete(&fs,large,nullptr,TRUE)==STATUS_SUCCESS);
+    writable.Cleanup(&fs,large,nullptr,FspCleanupDelete);
+    CHECK(writable.Read(&fs,again,back.data(),1'234'567,static_cast<ULONG>(back.size()),&moved)==STATUS_SUCCESS && back==data);
+    CHECK(writable.Read(&fs,again,back.data(),1'234'567,64,&moved)==STATUS_SUCCESS && moved==64);
+    open(L"\\large.bin",STATUS_OBJECT_NAME_NOT_FOUND);
+    CHECK(state.writer->CachedStatus().commits>0 && state.Writable());
     for(auto h:handles)writable.Close(&fs,h);handles.clear();
     CHECK(state.open_entries.empty() && old_stream->contexts==0 && current->contexts==0);
     state.Close();CHECK(!state.failed.load() && state.pending_deletes.load()==0);
-    std::cout<<"native stream deletion accepted="<<status.accepted<<" durable="<<status.durable<<" cleaned="<<status.cleaned<<"\n";
-    std::cout<<"actual typed barriers="<<state.completed_barriers.load()<<" publications="<<state.publication_barriers.load()<<
-        " quietMs="<<enc::OperationDeadline::interval_ms<<" absoluteMs="<<enc::OperationDeadline::absolute_interval_ms<<"\n";
 }
 int wmain(int argc,wchar_t** argv)
 {
     try {
-        if(argc==3 && std::wstring_view(argv[1])==L"--completed-deadlines") {
-            CompletedDeadlineCases(argv[2]);std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions\n";return 0;
-        }
         if(argc==2 && std::wstring_view(argv[1])==L"--cached-root-guard") {
             encrypted_root_observation_cases::Run();std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions\n";return 0;
         }
@@ -658,9 +610,6 @@ int wmain(int argc,wchar_t** argv)
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--cached-shell-probes") {
             CachedShellProbeCases();std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions\n";return 0;
-        }
-        if(argc==4 && std::wstring_view(argv[1])==L"--stream-delete-native-review") {
-            StreamDeleteNativeReview(argv[2],argv[3]);std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions\n";return 0;
         }
         if(argc==2 && std::wstring_view(argv[1])==L"--stream-delete-review") {
             StreamDeleteReviewCases();std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions\n";return 0;
@@ -702,7 +651,7 @@ int wmain(int argc,wchar_t** argv)
             c.api.AddDir=AddEncDir;c.api.AddStream=AddEncStream;
             CHECK(!EncWriter(c.args.device));ProductionRuntimeReads(c);Lifecycle(owner);LocalFree(c.sd);c.sd=nullptr;
         } else {
-            EncryptedArgumentCases();PendingDeleteReviewCases();StreamDeleteReviewCases();CachedShellProbeCases();FailureReasonCases();MountContext c;BindMemory(c,EncFixture());CallbackCases(c);LocalFree(c.sd);c.sd=nullptr;FaultCases();CancelHeldRead();
+            EncryptedArgumentCases();PendingDeleteReviewCases();StreamDeleteReviewCases();CachedShellProbeCases();FailureReasonCases();ListingCases();WritableImageCases();MountContext c;BindMemory(c,EncFixture());CallbackCases(c);LocalFree(c.sd);c.sd=nullptr;FaultCases();CancelHeldRead();
         }
         std::cout<<"PASS "<<groups<<" groups / "<<checks<<" assertions; no mount launched\n";return 0;
     } catch(const std::exception& e) {std::cerr<<"FAIL "<<e.what()<<" after "<<checks<<" assertions\n";return 1;}

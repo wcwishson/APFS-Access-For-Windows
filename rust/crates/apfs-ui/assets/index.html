@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'">
+<title>APFS Access</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <header class="header">
+    <div class="titles">
+      <h1 id="title">APFS Access</h1>
+      <div class="summary" id="summary"></div>
+    </div>
+    <div class="tools">
+      <button id="rescan" title="Look for connected APFS drives again">Rescan</button>
+      <button id="disk-images" aria-haspopup="menu" hidden>Disk images &#x25BE;</button>
+      <button id="settings" class="icon" aria-haspopup="menu" title="Settings" aria-label="Settings">&#xE713;</button>
+    </div>
+  </header>
+  <div class="busy" id="busy" role="progressbar" aria-label="Working"></div>
+  <div class="busy-text" id="busy-text" aria-live="polite"></div>
+  <div class="disks">
+    <div class="toolbar" id="disk-tools" role="toolbar" aria-label="What to do with the selection"></div>
+    <div class="side">
+      <nav class="sidebar" id="disk-tree" role="tree" aria-label="Drives"></nav>
+      <button id="update" hidden></button>
+    </div>
+    <main class="detail" id="disk-detail"></main>
+  </div>
+  <footer class="footer">
+    <span id="footer"></span>
+  </footer>
+</div>
+<div class="menu" id="menu" role="menu" hidden></div>
+<dialog id="dialog"></dialog>
+<div class="toast" id="toast" role="status"></div>
+<script src="app.js"></script>
+<script src="drives.js"></script>
+</body>
+</html>

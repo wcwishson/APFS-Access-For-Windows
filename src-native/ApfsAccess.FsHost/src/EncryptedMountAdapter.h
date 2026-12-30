@@ -62,15 +62,15 @@ template<class F> NTSTATUS EncCall(FSP_FILE_SYSTEM* fs, const char* operation, F
     auto& s=*c->encrypted;
     if(s.cancelled->load()) return STATUS_CANCELLED;
     try {
-        enc::State::Operation io(s,true);
+        enc::State::Operation io(s);
         std::lock_guard lock(s.callbacks);
-        if(s.writer && (!s.session || s.read_xid!=s.writer->CachedStatus().image.checkpoint_xid)) {
+        if(s.writer && (!s.session || s.read_xid!=s.writer->CachedStatus().checkpoint_xid)) {
             if(s.session) s.session->Close();
             s.session.reset();
             EncError view_error{};
             s.session=s.writer->OpenReadView(view_error);
             if(!s.session) {s.Fail(enc::State::Failure::ReadViewOpenFailure);return STATUS_IO_DEVICE_ERROR;}
-            s.read_xid=s.writer->CachedStatus().image.checkpoint_xid;
+            s.read_xid=s.writer->CachedStatus().checkpoint_xid;
         }
         if(!s.session) return STATUS_INVALID_DEVICE_STATE;
         if(s.source && !s.source->VerifyUnchanged()) {s.Fail(enc::State::Failure::ReadSourceChanged);return STATUS_IO_DEVICE_ERROR;}
@@ -119,6 +119,14 @@ bool EncIsCachedRootOpen(FSP_FILE_SYSTEM* fs,std::wstring_view name,UINT32 optio
     return name==L"\\" && bypass.fs==fs && bypass.request &&
         bypass.request->Kind==FspFsctlTransactCreateKind &&
         ((options&0xffffff)&~allowed_options)==0 && (access&~allowed_access)==0;
+}
+// Hands an opened file or folder to its program, which counts as using the volume until the close.
+NTSTATUS EncOpened(MountContext& c,std::unique_ptr<enc::Handle> h,PVOID* out)
+{
+    UINT32 program;
+    {std::lock_guard lock(c.mutex);program=CountOpenProgramLocked(c);}
+    h->program=std::shared_ptr<void>(&c,[&c,program](void*){std::lock_guard lock(c.mutex);DiscountOpenProgramLocked(c,program);});
+    *out=h.release();return STATUS_SUCCESS;
 }
 NTSTATUS EncCachedRootOpen(FSP_FILE_SYSTEM* fs,PVOID* out,FSP_FSCTL_FILE_INFO* info)
 {
@@ -201,13 +209,13 @@ NTSTATUS EncOpen(FSP_FILE_SYSTEM* fs,PWSTR name,UINT32 options,UINT32 access,PVO
         DELETE|WRITE_DAC|WRITE_OWNER|GENERIC_WRITE|GENERIC_ALL;
     if((access&writes) || (options&FILE_DELETE_ON_CLOSE)) return STATUS_MEDIA_WRITE_PROTECTED;
     if(EncIsCachedRootOpen(fs,name,options,access))return EncCachedRootOpen(fs,out,info);
-    return EncCall(fs,"EncryptedOpen",[&](MountContext&,enc::State& s) {
+    return EncCall(fs,"EncryptedOpen",[&](MountContext& c,enc::State& s) {
         auto h=std::make_unique<enc::Handle>();
         auto status=EncResolve(s,name,*h); if(!NT_SUCCESS(status)) return status;
         const bool directory=h->node.IsDirectory() && !h->stream;
         if((options&FILE_DIRECTORY_FILE) && !directory) return STATUS_NOT_A_DIRECTORY;
         if((options&FILE_NON_DIRECTORY_FILE) && directory) return STATUS_FILE_IS_A_DIRECTORY;
-        EncInfo(*h,info); *out=h.release(); return STATUS_SUCCESS;
+        EncInfo(*h,info); return EncOpened(c,std::move(h),out);
     });
 }
 NTSTATUS EncGetInfo(FSP_FILE_SYSTEM* fs,PVOID context,FSP_FSCTL_FILE_INFO* info)
@@ -230,12 +238,11 @@ NTSTATUS EncRead(FSP_FILE_SYSTEM* fs,PVOID context,PVOID buffer,UINT64 offset,UL
     return EncCall(fs,"EncryptedRead",[&](MountContext&,enc::State& s) {
         if(h->StreamRemoved())return STATUS_FILE_DELETED;
         std::shared_ptr<apfsaccess::catalog::ApfsEncryptedReadSession> retained;
-        ScopeExit close_retained{[&](){if(retained)retained->Close();}};
         auto* reader=s.session.get();
         if(s.writer && h->open_entry && h->open_entry->unlinked) {
             if(!h->open_entry->read_inode)return STATUS_FILE_DELETED;
             EncError error{};retained=s.writer->OpenReadView(*h->open_entry->read_inode,error);
-            if(!retained)return EncStatus(s,error);
+            if(!retained)return STATUS_FILE_DELETED;
             reader=retained.get();
         }
         if(s.writer) {
@@ -252,8 +259,7 @@ NTSTATUS EncRead(FSP_FILE_SYSTEM* fs,PVOID context,PVOID buffer,UINT64 offset,UL
         const auto size=h->stream ? h->stream_size : h->node.size;
         if(!length) return STATUS_SUCCESS;
         if(offset>=size) return STATUS_END_OF_FILE;
-        const auto count=static_cast<std::size_t>((std::min<std::uint64_t>)(
-            (std::min<std::uint64_t>)(length,apfsaccess::crypto::SecureBytes::kMaxBytes),size-offset));
+        const auto count=static_cast<std::size_t>((std::min<std::uint64_t>)(length,size-offset));
         NTSTATUS status=STATUS_SUCCESS;
         if(h->protocol) {
             constexpr std::string_view protocol="APFS-XATTR/1\n";
@@ -265,12 +271,17 @@ NTSTATUS EncRead(FSP_FILE_SYSTEM* fs,PVOID context,PVOID buffer,UINT64 offset,UL
                 return EncStatus(s,EncError::MetadataIntegrityFailure);
         } else if(!h->stream) {
             if((h->node.mode&0170000)!=0100000)return STATUS_NOT_SUPPORTED;
-            status=EncStatus(s,reader->ReadFile(h->node.inode_id,offset,count,bytes));
+            for(std::size_t done_now=0;done_now<count;done_now+=bytes.size()) {
+                const auto piece=(std::min)(count-done_now,apfsaccess::crypto::SecureBytes::kMaxBytes);
+                status=EncStatus(s,reader->ReadFile(h->node.inode_id,offset+done_now,piece,bytes));
+                if(!NT_SUCCESS(status) || bytes.size()!=piece)break;
+                std::memcpy(static_cast<std::byte*>(buffer)+done_now,bytes.data(),piece);
+            }
         }
         if(!NT_SUCCESS(status)) return status;
         if(s.cancelled->load()) return STATUS_CANCELLED;
         const bool whole_value=h->stream || (h->node.mode&0170000)==0120000;
-        std::memcpy(buffer,bytes.data()+(whole_value ? offset : 0),count);
+        if(h->protocol || whole_value)std::memcpy(buffer,bytes.data()+(whole_value ? offset : 0),count);
         *done=static_cast<ULONG>(count); return STATUS_SUCCESS;
     });
 }
@@ -385,12 +396,11 @@ NTSTATUS EncStreams(FSP_FILE_SYSTEM* fs,PVOID context,PVOID buffer,ULONG length,
         if(!c.api.AddStream) return STATUS_INVALID_DEVICE_STATE;
         auto& h=*static_cast<enc::Handle*>(context);
         std::shared_ptr<apfsaccess::catalog::ApfsEncryptedReadSession> retained;
-        ScopeExit close_retained{[&](){if(retained)retained->Close();}};
         auto* reader=s.session.get();
         if(s.writer && h.open_entry && h.open_entry->unlinked) {
             if(!h.open_entry->read_inode)return STATUS_FILE_DELETED;
             EncError error{};retained=s.writer->OpenReadView(*h.open_entry->read_inode,error);
-            if(!retained)return EncStatus(s,error);
+            if(!retained)return STATUS_FILE_DELETED;
             reader=retained.get();
         }
         if(s.writer) {

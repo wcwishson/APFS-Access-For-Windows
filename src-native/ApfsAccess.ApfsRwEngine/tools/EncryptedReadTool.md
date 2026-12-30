@@ -5,11 +5,12 @@
 creates a persistent unlocked mount. The supported engine profile is software
 ONEKEY generation zero with header-bearing virtual filesystem trees. Unknown
 crypto classes, hardware-bound profiles, compression and per-file keys remain
-explicit refusals. Only ordinary image files on a local fixed drive are admitted. The tool rejects
+explicit refusals. Only ordinary image files on a local fixed drive and whole drives
+(`\\.\PhysicalDriveN`, read only) are admitted. For a file the tool rejects
 reserved DOS names and pins every ancestor directory without following reparse
 points. It also checks the opened file belongs to a fixed local volume. Paths
 through directory symbolic links or junctions must be replaced with direct paths.
-There is no physical-device, mount, mutation or credential-in-argument option.
+There is no mount, mutation or credential-in-argument option.
 
 First obtain the public Windows file identity for an **independently known exact
 container range**:
@@ -197,16 +198,3 @@ with new headers. The private review build retains current routing/Fusion and
 encrypted-session cleanup sources, reuses frozen third-party C objects only,
 and does not extend this single-image tool to encrypted Fusion reads.
 
-## Opt-in real fixture reads
-
-`tests/EncryptedRealFixtureIntegration.py` accepts `--fixtures`, `--root`,
-`--tool`, and optional `--baseline-tool` / `--profile`. Keep the acquired images,
-pinned licenses/commit/source notes and evidence outside the repository on D:.
-The harness checks pinned SHA-256 before and after reading, passes only public
-fixture credentials through protected stdin, compares exact independent expected
-file bytes and range hashes, and checks wrong credentials, trailing framing,
-keybag identity, EOF, root flags and metadata-only symlink handling. Evidence
-retains hashes and public selectors/status, not credentials, keys or file bytes.
-It exercises the production parser/unlock/read chain on the actual images.
-Synthetic framing/generation/refusal vectors remain separate evidence. A real
-image read result grants no encrypted writer, physical mount or macOS acceptance.

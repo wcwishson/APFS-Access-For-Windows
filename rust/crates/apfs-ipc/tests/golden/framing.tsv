@@ -1,0 +1,37 @@
+hex:	N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0D0A	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0D	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0D0D0A	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A7B2274797065223A2250696E67222C22726571756573744964223A2261227D	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | N
+hex:0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:0D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:200A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:0A7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B6E6F742D6A736F6E7D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A7B0A	M:{"type":"Ping","requestId":"a","payload":null,"schemaVersion":1} | !InvalidDataException: The pipe frame contains malformed JSON.
+hex:EFBBBF7B2274797065223A2250696E67222C22726571756573744964223A2261227D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B2274797065223A2250696E6722FF7D0A	!InvalidDataException: The pipe frame contains invalid UTF-8.
+hex:7B2274797065223A2250696E6722C07D0A	!InvalidDataException: The pipe frame contains invalid UTF-8.
+hex:7B2274797065223A2250696E67EDA080227D0A	!InvalidDataException: The pipe frame contains invalid UTF-8.
+hex:00	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B2274797065223A2250696E67222C2274797065223A2250696E67227D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B2274797065223A22227D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:5B5D0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:6E756C6C0A	!InvalidDataException: The pipe frame contains malformed JSON.
+hex:7B2274797065223A2250696E67222C227061796C6F6164223A7B2265223A22C3A9E282ACF09F9880227D7D0A	M:{"type":"Ping","requestId":null,"payload":{"e":"\\u00E9\\u20AC\\uD83D\\uDE00"},"schemaVersion":1} | N
+gen:1048576	M:#5f5fbe930e0c2c34531f48d3e3f6719636dc4c9692d7bfc2a5891a42cecac510 | N
+gen:1048577	!InvalidDataException: The pipe frame exceeds the 1048576-byte maximum.
+gen:1048576:cr	M:#0d23caeb90fc2cfb8211fcb630daf5e8d9ba8fc7598839bd2737f76dd85e3915 | N
+gen:1048575:cr	M:#893222afcbd5655c926272995642231e5715b02c83fea9d5b8e67b42128c2e37 | N
+gen:4095	M:#5c692e5f39be8e76f083239dabaf71664109d1cae0123cdf1d1d0a966743bda2 | N
+gen:4096	M:#bacd54d0999d9c5ad21940ba1dbe7fd1c8268af3bdea7db64c4d2bb3985092fc | N
+gen:4097	M:#1ceedd108b232f8b962981128fc6ea724a772d499d5b5a861774eab69acea23f | N
+gen:8191	M:#247794653978ccab8d1231cff4fae1e0e683d3c456462289e82f949db85e7b33 | N
+gen:8192	M:#603f91994d988bb8ef0bbcfced094c6af875ac0a4d779a8794abfdca2580b68e | N
+send:1048536	!InvalidDataException: The pipe frame exceeds the 1048576-byte maximum. written=0
+send:1048545	!InvalidDataException: The pipe frame exceeds the 1048576-byte maximum. written=0
+send:1048546	!InvalidDataException: The pipe frame exceeds the 1048576-byte maximum. written=0
+send:1048576	!InvalidDataException: The pipe frame exceeds the 1048576-byte maximum. written=0

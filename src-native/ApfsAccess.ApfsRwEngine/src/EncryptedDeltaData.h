@@ -43,7 +43,7 @@ inline bool PlanData(std::span<const rw::AppleEncryptedFileExtentRecord> extents
         (kind == EncryptedMutationKind::Overwrite && plan.size != old_size))
         return Failure(error, "EncryptedDeltaRangeOverflow");
     std::uint64_t covered = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> physical_ranges, crypto_ranges;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& record : extents)
     {
         const auto& e = record.extent;
@@ -56,19 +56,13 @@ inline bool PlanData(std::span<const rw::AppleEncryptedFileExtentRecord> extents
             !rw::EncodeAppleEncryptedFileExtentRecord(record, rw::AppleEncryptedExtentProfile::OneKeyGenerationZero, encoded, error))
             return Failure(error, "EncryptedDeltaExactDenseExtentRequired");
         const auto count = e.length_bytes / block_bytes;
-        physical_ranges.emplace_back(e.physical_block, e.physical_block + count);
-        crypto_ranges.emplace_back(e.crypto_id, e.crypto_id + count);
+        ranges.emplace_back(e.physical_block, e.physical_block + count);
         covered += e.length_bytes; plan.original.push_back(record);
     }
     if (covered != Blocks(old_size) * block_bytes)
         return Failure(error, "EncryptedDeltaExactDenseExtentRequired");
-    const auto overlaps = [](auto& ranges) {
-        std::sort(ranges.begin(), ranges.end());
-        for (std::size_t i = 1; i < ranges.size(); ++i)
-            if (ranges[i].first < ranges[i - 1].second) return true;
-        return false;
-    };
-    if (overlaps(physical_ranges) || overlaps(crypto_ranges))
+    std::sort(ranges.begin(), ranges.end());
+    for (std::size_t i = 1; i < ranges.size(); ++i) if (ranges[i].first < ranges[i - 1].second)
         return Failure(error, "EncryptedDeltaOriginalExtentOverlap");
     std::set<std::uint64_t> changed;
     const auto add_range = [&](std::uint64_t begin, std::uint64_t end) {
@@ -156,38 +150,41 @@ inline bool RenderBlock(const DataPlan& plan, const EncryptedMutationRequest& re
     return true;
 }
 
-inline bool BindData(const DataPlan& plan, std::span<const std::uint64_t> physical,
-    std::span<const std::uint64_t> crypto_ids, std::uint8_t flags,
+// Gives the changed blocks their places. The tweak of a block is its number, as macOS does it.
+inline bool BindData(const DataPlan& plan, std::span<const std::uint64_t> physical, std::uint8_t flags,
     std::vector<rw::AppleEncryptedFileExtentRecord>& output, std::string& error)
 {
     output.clear();
-    if (physical.size() != plan.changed.size() || crypto_ids.size() != physical.size())
-        return Failure(error, "EncryptedDeltaReservationCoverageInvalid");
-    std::set<std::uint64_t> blocks, units;
-    auto bound = plan.preserved;
+    if (physical.size() != plan.changed.size()) return Failure(error, "EncryptedDeltaReservationCoverageInvalid");
+    auto pieces = plan.preserved;
     for (std::size_t i = 0; i != physical.size(); ++i)
     {
-        const bool old_owner = std::any_of(plan.original.begin(), plan.original.end(), [&](const auto& e) {
-            const auto count = e.extent.length_bytes / block_bytes;
-            return (physical[i] >= e.extent.physical_block && physical[i] - e.extent.physical_block < count) ||
-                (crypto_ids[i] >= e.extent.crypto_id && crypto_ids[i] - e.extent.crypto_id < count);
-        });
-        if (!physical[i] || !crypto_ids[i] || old_owner || !blocks.insert(physical[i]).second || !units.insert(crypto_ids[i]).second)
-            return Failure(error, "EncryptedDeltaSourceOrTweakReused");
+        if (!physical[i] || std::any_of(plan.original.begin(), plan.original.end(), [&](const auto& e) {
+                return physical[i] >= e.extent.physical_block &&
+                    physical[i] - e.extent.physical_block < e.extent.length_bytes / block_bytes; }))
+            return Failure(error, "EncryptedDeltaSourceReused");
         rw::AppleEncryptedFileExtentRecord e;
-        e.flags = flags; e.extent = {plan.stream, plan.changed[i] * block_bytes, block_bytes, physical[i], crypto_ids[i], 4096};
-        BtreeRecord encoded;
-        if (!rw::EncodeAppleEncryptedFileExtentRecord(e, rw::AppleEncryptedExtentProfile::OneKeyGenerationZero, encoded, error)) return false;
-        bound.push_back(e);
+        e.flags = flags; e.extent = {plan.stream, plan.changed[i] * block_bytes, block_bytes, physical[i], physical[i], 4096};
+        pieces.push_back(e);
     }
-    std::sort(bound.begin(), bound.end(), [](const auto& a, const auto& b) { return a.extent.logical_address < b.extent.logical_address; });
+    std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) { return a.extent.logical_address < b.extent.logical_address; });
     std::uint64_t covered = 0;
-    for (const auto& e : bound)
+    std::vector<rw::AppleEncryptedFileExtentRecord> joined;
+    for (const auto& e : pieces)
     {
         if (e.extent.logical_address != covered) return Failure(error, "EncryptedDeltaBoundCoverageInvalid");
         covered += e.extent.length_bytes;
+        if (!joined.empty())
+        {
+            auto& last = joined.back();
+            const auto count = last.extent.length_bytes / block_bytes;
+            if (last.flags == e.flags && last.extent.physical_block + count == e.extent.physical_block &&
+                last.extent.crypto_id + count == e.extent.crypto_id)
+            { last.extent.length_bytes += e.extent.length_bytes; continue; }
+        }
+        joined.push_back(e);
     }
     if (covered != Blocks(plan.size) * block_bytes) return Failure(error, "EncryptedDeltaBoundCoverageInvalid");
-    output = std::move(bound); return true;
+    output = std::move(joined); return true;
 }
 }

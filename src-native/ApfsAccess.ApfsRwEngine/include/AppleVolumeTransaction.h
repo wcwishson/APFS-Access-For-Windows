@@ -5,10 +5,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
+#include <span>
 #include <string>
 #include <vector>
-
-namespace apfsaccess::catalog { class ApfsFusionStore; }
 
 namespace apfsaccess::rw
 {
@@ -19,14 +19,10 @@ struct AppleVolumeDataWrite
     std::uint64_t logical_address = 0;
     std::uint64_t crypto_id = 0;
     std::vector<std::byte> bytes;
-};
-
-struct AppleVolumeCloneRequest
-{
-    // Whole uncompressed regular-file stream, into a newly allocated inode ID.
-    // Namespace/inode creation remains supplied in filesystem_records.
-    std::uint64_t source_inode_id = 0;
-    std::uint64_t target_inode_id = 0;
+    // Instead of `bytes`: how much there is, and what copies a part of it once the drive is written.
+    std::uint64_t waiting_bytes = 0;
+    std::function<bool(std::uint64_t at, std::span<std::byte> destination)> read;
+    std::uint64_t Size() const { return read ? waiting_bytes : bytes.size(); }
 };
 
 struct AppleVolumeTransactionRequest
@@ -41,10 +37,6 @@ struct AppleVolumeTransactionRequest
     // and normalized against the old tree and data_writes.
     std::vector<catalog::BtreeRecord> filesystem_records;
     std::vector<AppleVolumeDataWrite> data_writes;
-    // Native planner input only. A host must durably accept clone identity and
-    // source preimage before exposing this operation. MetadataStore supplies the
-    // typed native acceptance API; this planner alone is not an acceptance API.
-    std::vector<AppleVolumeCloneRequest> clones;
     // Exact source evidence from the dedicated MetadataStore transition.
     std::vector<CompressionRewrite> compression_rewrites;
     // Exact multiset of relinquished file-extent mappings, not allocator frees.
@@ -70,42 +62,25 @@ struct AppleVolumeTransactionPlan
     std::vector<catalog::BtreeRecord> filesystem_records;
 };
 
-// Native planning only; no durable acceptance or coordinator/host surface.
-// Bounded multi-snapshot profile, with all source metadata retained. inum is
-// opaque Apple metadata supplied by the caller, not an invented directory entry.
-struct AppleSnapshotCreateRequest
+// Takes a snapshot, or removes the one with the number `remove_xid`.
+struct VolumeSnapshotRequest
 {
     std::uint64_t volume_object_id = 0;
     std::string name_utf8;
-    std::uint64_t creation_time_ns = 0;
-    std::uint64_t snapshot_inum = 0;
+    std::uint64_t created_ns = 0;
     std::vector<std::uint64_t> required_checkpoint_xids;
+    std::uint64_t remove_xid = 0;
 };
-struct AppleSnapshotCreatePlan
-{
-    AppleSpacemanAllocationPlan allocation;
-    AppleTransactionCommitPlan commit;
-    catalog::ApfsSnapshotIdentity identity;
-};
-bool PlanAppleSnapshotCreate(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleSnapshotCreateRequest& request,
-    AppleSnapshotCreatePlan& out_plan, std::string& out_error,
-    bool allow_fusion_profile = false);
+bool PlanVolumeSnapshot(const catalog::RandomAccessSource& source, const catalog::AppleCheckpointView& checkpoint,
+    const VolumeSnapshotRequest& request, AppleTransactionCommitPlan& out_plan, std::string& out_error);
 
 bool CheckAppleVolumeWriteFeatures(
     const catalog::NxSuperblock& container,
     const catalog::ApsbVolume& volume,
-    std::string& out_error,
-    // Set only by the Fusion entry below, which plans against a
-    // bound-store-proven checkpoint: the store's bind already established the
-    // supported Fusion profile (clean anchors, empty caches, main-local
-    // checkpoint), so the incompatibility gate admits exactly that profile.
-    // Every other caller must leave it false.
-    bool allow_fusion_profile = false);
+    std::string& out_error);
 
 // Builds a complete single-volume Apple APFS copy-on-write transaction without
-// performing I/O. Snapshot-bearing volumes remain fail-closed until snapshot
-// reference accounting is implemented.
+// performing I/O. A volume with snapshots is refused: PlanPlainVolumeSave handles those.
 bool PlanAppleVolumeTransaction(
     const catalog::RandomAccessSource& source,
     const catalog::AppleCheckpointView& checkpoint,
@@ -120,7 +95,31 @@ bool PlanApplePlainCompactTransaction(
     const catalog::AppleCheckpointView& checkpoint,
     const AppleVolumeTransactionRequest& request,
     AppleVolumeTransactionPlan& out_plan,
-    std::string& out_error, bool preserve_sibling_snapshots = false);
+    std::string& out_error);
+
+enum class PlainVolumeSaveResult { Planned, Unsupported, Refused };
+
+// Plans the change of an ordinary volume from the changed objects alone. `before` holds every
+// present record of those objects: inodes, directory entries, sibling records, attributes, and all
+// records of each data stream they own; request.filesystem_records holds the same set afterwards.
+// Unsupported (encryption and the like) leaves the change to the planners above.
+// With `capacity_bytes` (the length of each data write) no data is needed and nothing can be published.
+PlainVolumeSaveResult PlanPlainVolumeSave(
+    const catalog::RandomAccessSource& source,
+    const catalog::AppleCheckpointView& checkpoint,
+    const AppleVolumeTransactionRequest& request,
+    const std::vector<catalog::BtreeRecord>& before,
+    AppleVolumeTransactionPlan& out_plan, std::string& out_error,
+    const std::span<const std::uint64_t>* capacity_bytes = nullptr);
+
+// Reads the `before` of PlanPlainVolumeSave: every record of `objects` (inodes and data streams), the directory
+// entries with the keys in `entries`, and the references to all blocks the objects use. False: read everything.
+bool ReadPlainVolumeObjects(
+    const catalog::RandomAccessSource& source,
+    const catalog::AppleCheckpointView& checkpoint, std::uint64_t volume_object_id,
+    const std::set<std::uint64_t>& objects, const std::vector<catalog::BtreeRecord>& entries,
+    std::vector<catalog::BtreeRecord>& out_records, std::vector<catalog::BtreeRecord>& out_references,
+    std::string& out_error);
 
 enum class AppleCapacityPreviewResult { Planned, Unsupported, Refused };
 
@@ -143,87 +142,5 @@ AppleCapacityPreviewResult PreviewApplePlainCompactCapacity(
     const AppleVolumeTransactionRequest& request,
     std::span<const std::uint64_t> payload_bytes,
     AppleVolumeCapacityPreview& out_preview, std::string& out_error);
-
-// Opt-in ordinary writer for a volume without local snapshots, in a container
-// whose siblings retain snapshots. Uses the fully validating snapshot compositor
-// and snapshot-aware recovery pins; selected-volume reference accounting remains
-// ordinary. Local snapshot-bearing volumes still require the live entry below.
-bool PlanAppleSnapshotSiblingTransaction(
-    const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint,
-    const AppleVolumeTransactionRequest& request,
-    AppleVolumeTransactionPlan& out_plan,
-    std::string& out_error);
-
-// Canonical reference records required after removing one exact snapshot.
-// This is a read-only deletion preflight, NOT a publication/reclamation permit.
-// PlanAppleSnapshotDelete performs physical publication and pin-owner checks.
-struct AppleSnapshotReferenceReplacement
-{
-    std::uint64_t snapshot_xid = 0; // zero denotes the live extent-reference tree
-    std::vector<catalog::BtreeRecord> extentref_records;
-};
-struct AppleSnapshotDeleteReferencePlan
-{
-    catalog::ApfsSnapshotIdentity removed;
-    std::vector<AppleSnapshotReferenceReplacement> replacements;
-    std::vector<AppleSpacemanReleaseRequest> unreferenced_payload;
-};
-bool PlanAppleSnapshotDeleteReferences(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const catalog::ApfsSnapshotIdentity& expected,
-    AppleSnapshotDeleteReferencePlan& out_plan, std::string& out_error);
-
-struct AppleSnapshotDeleteRequest
-{
-    catalog::ApfsSnapshotIdentity expected;
-    std::uint64_t modification_time_ns = 0;
-    std::vector<std::uint64_t> required_checkpoint_xids;
-};
-struct AppleSnapshotDeletePlan
-{
-    AppleSpacemanAllocationPlan allocation;
-    AppleTransactionCommitPlan commit;
-    catalog::ApfsSnapshotIdentity removed;
-    std::vector<catalog::ApfsSnapshotIdentity> surviving;
-    std::uint64_t released_payload_blocks = 0;
-};
-// Native atomic deletion: rebase retained layers, COW their physical metadata,
-// remove inventory, defer only proven unreferenced payload via spaceman.
-// All previous metadata stays allocated and charged in this bounded profile.
-bool PlanAppleSnapshotDelete(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleSnapshotDeleteRequest& request,
-    AppleSnapshotDeletePlan& out_plan, std::string& out_error);
-
-// Fusion snapshot-create entry: plans against a bound-store-proven Fusion
-// checkpoint (the store object itself, never a detached view), then finalizes
-// below. The store's bind established the supported profile; availability is
-// re-verified here. File-data planners stay refused for Fusion sets.
-bool PlanFusionSnapshotCreate(const catalog::ApfsFusionStore& store,
-    const AppleSnapshotCreateRequest& request,
-    AppleSnapshotCreatePlan& out_plan, std::string& out_error);
-
-// Verifies a checkpoint publication plan against the bound store's Fusion
-// profile and derives the tier-2 anchor mirror: every checkpoint-kind write
-// must be main-local (only allocator-owned payload may address the second
-// tier), and the staged superblock must be the canonical main anchor whose
-// fusion UUID matches the bound set. Attaches the mirror for the executor's
-// ordered anchor stage. Usable on any planner-produced publication, not only
-// snapshot creates.
-bool FinalizeFusionCheckpointPublication(const catalog::ApfsFusionStore& store,
-    AppleCheckpointPublicationPlan& plan, std::string& out_error);
-
-// Explicit native snapshot-bearing mutation profile. Proves current/history
-// ownership, emits a signed live layer and preserves all old metadata. It is
-// not wired to MetadataStore/WAL acceptance or coordinator/host admission.
-bool PlanAppleSnapshotLiveTransaction(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleVolumeTransactionRequest& request,
-    AppleVolumeTransactionPlan& out_plan, std::string& out_error);
-
-// Metadata-only checkpoint: the full filesystem record set must equal its
-// canonical preimage. Retains source metadata and existing reference layers;
-// no payload, stream, count, timestamp, quota or snapshot inventory change.
-bool PlanAppleSnapshotMetadataTransaction(const catalog::RandomAccessSource& source,
-    const catalog::AppleCheckpointView& checkpoint, const AppleVolumeTransactionRequest& request,
-    AppleVolumeTransactionPlan& out_plan, std::string& out_error);
 
 } // namespace apfsaccess::rw

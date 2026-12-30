@@ -14,6 +14,26 @@ void Check(bool value, const std::string& detail) {
 using Bytes = std::vector<std::byte>;
 using Fixture = apfsaccess::testfixture::SnapshotFixture;
 void Pass(const char* label) {++cases;std::cout<<"PASS "<<label<<"\n";}
+// The quick list shows the same snapshots as the full inspection.
+void SameList(const Fixture& f,const std::vector<ApfsSnapshotInfo>& full) {
+    struct Counted final : RandomAccessSource {
+        VectorRandomAccessSource inner;
+        explicit Counted(const Bytes& bytes):inner(bytes){}
+        std::uint64_t SizeBytes() const override {return inner.SizeBytes();}
+        bool Read(std::uint64_t at,std::size_t size,Bytes& out) const override {return inner.Read(at,size,out);}
+    } source(f.image);
+    std::vector<ApfsSnapshotInfo> quick;std::string error;
+    const bool listed=ApfsSnapshotStore::List(source,f.scope,quick,error);
+    Check(listed&&quick.size()==full.size(),"quick list: "+error);
+    for(std::size_t i=0;i<full.size();++i)
+        Check(quick[i].identity.snapshot_xid==full[i].identity.snapshot_xid&&quick[i].identity.name_utf8==full[i].identity.name_utf8&&
+            quick[i].identity.scope==full[i].identity.scope&&quick[i].identity.superblock_physical_block==full[i].identity.superblock_physical_block&&
+            quick[i].metadata.create_time_ns==full[i].metadata.create_time_ns&&
+            quick[i].metadata.volume.superblock.space.allocated_block_count==full[i].metadata.volume.superblock.space.allocated_block_count,
+            "quick list agrees with the full inspection");
+    auto wrong=f.scope;++wrong.checkpoint_xid;
+    Check(!ApfsSnapshotStore::List(source,wrong,quick,error)&&quick.empty(),"quick list refuses another checkpoint");
+}
 void Reject(const char* label, const std::function<void(Fixture&)>& mutate,
     const std::string& reason = {}) {
     Fixture f;mutate(f);std::vector<ApfsSnapshotInfo> out(1);std::string error;
@@ -27,26 +47,29 @@ void Reject(const char* label, const std::function<void(Fixture&)>& mutate,
 void Positives() {
     for(auto bs:{4096u,8192u}) {
         Fixture f(bs);std::vector<ApfsSnapshotInfo> out;std::string error;
-        Check(f.Enumerate(out,error),"enumerate: "+error);Check(out.size()==1,"one real snapshot");
+        Check(f.Enumerate(out,error),"enumerate: "+error);Check(out.size()==1,"one real snapshot");SameList(f,out);
         const auto& snap=out[0];Check(snap.identity.snapshot_xid==10 && snap.identity.name_utf8=="backup","XID and raw name");
         Check(!snap.snapshot_uuid_hex,"no invented UUID");
         Check(snap.metadata.volume.superblock.uuid_hex==f.scope.volume_uuid_hex,"APSB UUID is volume UUID");
         Check(snap.identity.root_physical_block==183 && snap.identity.omap_physical_block==181,
             "snapshot mapping selected through newer checkpoint OMAP instead of live root");
         Check(snap.metadata.create_time_ns==1234567890123456 && snap.metadata.inum==987,"raw metadata preserved");
-        VectorRandomAccessSource source(f.image);ApfsSnapshotInfo exact;
-        Check(ApfsSnapshotStore::ValidateExact(source,snap.identity,exact,error),"exact identity accepted: "+error);
-        Check(exact.identity==snap.identity,"exact reloaded identity");
-        Pass(bs==4096?"snapshot enumeration and exact identity 4K":"snapshot enumeration and exact identity 8K");
+        Pass(bs==4096?"snapshot enumeration 4K":"snapshot enumeration 8K");
     }
     { Fixture f;f.snapshots.clear();f.Inventory({});std::vector<ApfsSnapshotInfo> out(1);std::string e;
-      Check(f.Enumerate(out,e)&&out.empty(),"validated empty inventory: "+e);Pass("validated empty metadata tree"); }
+      Check(f.Enumerate(out,e)&&out.empty(),"validated empty inventory: "+e);SameList(f,out);Pass("validated empty metadata tree"); }
+    { Fixture f;std::vector<ApfsSnapshotInfo> full,quick;std::string e;Check(f.Enumerate(full,e),e);
+      f.Edit(180,[](auto& b){PutU64LE(b,0x80,0);}); // as a Mac writes it
+      VectorRandomAccessSource source(f.image);
+      Check(ApfsSnapshotStore::List(source,f.scope,quick,e)&&quick.size()==1&&
+          quick[0].identity.name_utf8==full[0].identity.name_utf8,"snapshot without an own object map: "+e);
+      Pass("quick list of a snapshot as a Mac writes it"); }
     { Fixture f;f.snapshots={Fixture::Metadata(10,"备份 É"),Fixture::Name(10,"备份 É")};f.Inventory();
       std::vector<ApfsSnapshotInfo> out;std::string e;Check(f.Enumerate(out,e),"unicode: "+e);
       Check(out[0].identity.name_utf8=="备份 É","Unicode retained byte for byte");Pass("Unicode exact name preserved"); }
     { Fixture f;auto original=f.image;f.image.insert(f.image.begin(),8192,std::byte{0xEA});
       f.image.insert(f.image.end(),4096,std::byte{0xEB});f.scope.store_offset_bytes=8192;
-      std::vector<ApfsSnapshotInfo> out;std::string e;Check(f.Enumerate(out,e)&&out.size()==1,"offset store: "+e);
+      std::vector<ApfsSnapshotInfo> out;std::string e;Check(f.Enumerate(out,e)&&out.size()==1,"offset store: "+e);SameList(f,out);
       Check(std::equal(original.begin(),original.end(),f.image.begin()+8192),"source unchanged");Pass("nonzero bounded store offset"); }
     // Multi-level virtual snapshot tree: historical children resolved through
     // the current OMAP. Child identity and node generation remain historical.
@@ -71,12 +94,10 @@ void Positives() {
           records.size()==1&&records[0].value==inode,"child decodes intact Mac inode bytes: "+e);
       Pass("historical multilevel virtual child"); }
     { Fixture f;f.SecondSnapshot();std::vector<ApfsSnapshotInfo> out;std::string e;
-      Check(f.Enumerate(out,e)&&out.size()==2,"two snapshots: "+e);
+      Check(f.Enumerate(out,e)&&out.size()==2,"two snapshots: "+e);SameList(f,out);
       Check(out[0].identity.snapshot_xid==10&&out[1].identity.snapshot_xid==11,"ordered snapshot identities");
       Check(out[0].identity.root_physical_block==183&&out[1].identity.root_physical_block==188,"distinct historical roots");
       Check(out[0].identity.name_utf8=="backup"&&out[1].identity.name_utf8=="Backup","no Windows case folding");
-      VectorRandomAccessSource source(f.image);ApfsSnapshotInfo exact;
-      Check(ApfsSnapshotStore::ValidateExact(source,out[1].identity,exact,e),"second exact snapshot");
       Pass("multiple snapshots and exact case-distinct names"); }
     { BuilderStore spec;spec.xid=20;spec.block_count=512;spec.volumes[0].uuid_hex=std::string(32,'b');
       BuilderVolume second;second.oid=102;second.uuid_hex=std::string(32,'c');second.name="Other";spec.volumes.push_back(second);
@@ -86,34 +107,9 @@ void Positives() {
       VectorRandomAccessSource source(bytes);
       ApfsSnapshotScope scope{0,bytes.size(),std::string(32,'a'),std::string(32,'c'),102,20};
       std::vector<ApfsSnapshotInfo> out;std::string e;
-      Check(ApfsSnapshotStore::Enumerate(source,scope,out,e)&&out.empty(),"second volume binding: "+e);
-      scope.volume_oid=101;Check(!ApfsSnapshotStore::Enumerate(source,scope,out,e),"crossed volume UUID and OID rejected");
+      Check(EnumerateFully(source,scope,out,e)&&out.empty(),"second volume binding: "+e);
+      scope.volume_oid=101;Check(!EnumerateFully(source,scope,out,e),"crossed volume UUID and OID rejected");
       Pass("selected second volume and crossed identity refusal"); }
-}
-void IdentityTests() {
-    Fixture f;std::vector<ApfsSnapshotInfo> out;std::string error;
-    Check(f.Enumerate(out,error),"identity fixture enumerates");const auto original=out[0].identity;
-    const std::vector<std::pair<const char*,std::function<void(ApfsSnapshotIdentity&)>>> changes={
-        {"exact wrong container",[](auto& x){x.scope.container_uuid_hex=std::string(32,'c');}},
-        {"exact wrong volume UUID",[](auto& x){x.scope.volume_uuid_hex=std::string(32,'c');}},
-        {"exact wrong volume OID",[](auto& x){++x.scope.volume_oid;}},
-        {"exact missing checkpoint no fallback",[](auto& x){--x.scope.checkpoint_xid;}},
-        {"exact wrong XID",[](auto& x){++x.snapshot_xid;}},
-        {"exact case mismatch",[](auto& x){x.name_utf8="Backup";}},
-        {"exact wrong APSB",[](auto& x){++x.superblock_physical_block;}},
-        {"exact wrong OMAP",[](auto& x){++x.omap_physical_block;}},
-        {"exact wrong OMAP tree",[](auto& x){++x.omap_tree_physical_block;}},
-        {"exact wrong root OID",[](auto& x){++x.root_oid;}},
-        {"exact wrong root address",[](auto& x){++x.root_physical_block;}},
-        {"exact wrong extent root",[](auto& x){++x.extentref_physical_block;}}
-    };
-    for(const auto& [name,change]:changes) {auto identity=original;change(identity);
-        VectorRandomAccessSource source(f.image);ApfsSnapshotInfo result=out[0];
-        Check(!ApfsSnapshotStore::ValidateExact(source,identity,result,error),std::string(name)+" refused");
-        Check(result.identity.snapshot_xid==0 && !error.empty(),"exact failure clears output");Pass(name);}
-    f.Edit(180,[](auto& b){b[0xF0]=std::byte{0xCC};});
-    VectorRandomAccessSource changed(f.image);ApfsSnapshotInfo result;
-    Check(!ApfsSnapshotStore::ValidateExact(changed,original,result,error),"fresh bytes rechecked");Pass("exact validation rereads changed source");
 }
 // Review 485: mapping versions bound virtual object headers independently of
 // the snapshot lookup XID and the checkpoint generation of the OMAP itself.
@@ -235,27 +231,6 @@ void SnapshotRepairRegressions() {
             Check(catalog.live.filesystem.empty() && !error.empty(), "future OMAP physical descriptor clears output");
         }
     });
-    run("ValidateExact in-place success",[] {
-        Fixture f;std::vector<ApfsSnapshotInfo> out;std::string error;
-        Check(f.Enumerate(out,error),"alias fixture enumerates");
-        const auto expected=out[0].identity;VectorRandomAccessSource source(f.image);
-        Check(ApfsSnapshotStore::ValidateExact(source,out[0].identity,out[0],error),
-            "stable in-place validation failed: "+error);
-        Check(out[0].identity==expected && out[0].metadata.xid==10 && error.empty(),
-            "in-place success must reload the complete descriptor");
-    });
-    run("ValidateExact in-place changed-source failure",[] {
-        Fixture f;std::vector<ApfsSnapshotInfo> out;std::string error;
-        Check(f.Enumerate(out,error),"changed alias fixture enumerates");
-        f.snapshots={Fixture::Metadata(10,"renamed"),Fixture::Name(10,"renamed")};f.Inventory();
-        VectorRandomAccessSource changed(f.image);
-        Check(!ApfsSnapshotStore::ValidateExact(changed,out[0].identity,out[0],error),
-            "changed source passed in-place validation");
-        Check(error=="SnapshotExactIdentityMismatchOrMissing","must re-read valid changed source: "+error);
-        Check(out[0].identity==ApfsSnapshotIdentity{} && !out[0].snapshot_uuid_hex &&
-            out[0].metadata.xid==0 && out[0].metadata.name_utf8.empty() &&
-            out[0].metadata.volume.root_tree.physical_block==0,"failed in-place output must remain clear");
-    });
     if (failed) throw std::runtime_error("snapshot repair regressions failed="+std::to_string(failed));
 }
 void Negatives() {
@@ -288,7 +263,6 @@ void Negatives() {
     Reject("snapshot APSB wrong volume",[](auto& f){f.Edit(180,[](auto& b){b[0xF0]=std::byte{0xCC};});},"IdentityMismatch");
     Reject("snapshot APSB wrong XID",[](auto& f){f.Edit(180,[](auto& b){PutU64LE(b,0x10,9);});},"IdentityMismatch");
     Reject("snapshot APSB wrong OID",[](auto& f){f.Edit(180,[](auto& b){PutU64LE(b,8,181);});},"ObjectIdMismatch");
-    Reject("snapshot APSB missing OMAP",[](auto& f){f.Edit(180,[](auto& b){PutU64LE(b,0x80,0);});},"IdentityMismatch");
     Reject("snapshot extent root mismatch",[](auto& f){f.Edit(180,[](auto& b){PutU64LE(b,0x90,8);});},"RootIdentityMismatch");
     Reject("live extended snapshot UUID metadata",[](auto& f){f.Edit(4,[](auto& b){PutU64LE(b,0x3E8,999);});},"ExtendedMetadataUnsupported");
     Reject("snapshot extended metadata",[](auto& f){f.Edit(180,[](auto& b){PutU64LE(b,0x3E8,999);});},"ExtendedMetadataUnsupported");
@@ -348,12 +322,12 @@ void Negatives() {
         PutU64LE(f.snapshots[0].value,8,512);f.Inventory();},"Unreadable");
     {Fixture f;VectorRandomAccessSource source(f.image);auto budget=std::make_shared<ApfsReadBudget>(4,65536,100,65536);
      BudgetedRandomAccessSource bounded(source,budget);std::vector<ApfsSnapshotInfo> out(1);std::string e;
-     Check(!ApfsSnapshotStore::Enumerate(bounded,f.scope,out,e)&&out.empty()&&budget->Failed(),"budget fails closed");
+     Check(!EnumerateFully(bounded,f.scope,out,e)&&out.empty()&&budget->Failed(),"budget fails closed");
      Check(e.find("ApfsReadBudget")!=std::string::npos,"explicit budget refusal");Pass("shared sticky read budget");}
 }
 }
 int main(int argc, char** argv) {try {
     if (argc==2 && std::string(argv[1])=="--repair-regressions") SnapshotRepairRegressions();
-    else {Positives();IdentityTests();Negatives();SnapshotRepairRegressions();}
+    else {Positives();Negatives();SnapshotRepairRegressions();}
     std::cout<<"RESULT PASS cases="<<cases<<" checks="<<checks<<"\n";return 0;
 } catch(const std::exception& e) {std::cerr<<"FAIL after cases="<<cases<<" checks="<<checks<<": "<<e.what()<<"\n";return 1;}}

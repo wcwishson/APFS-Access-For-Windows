@@ -1,13 +1,10 @@
 #include "AppleSpacemanAllocator.h"
-#include "ApfsFusionAllocationPlan.h"
-#include "ApfsFusionSpaceman.h"
-#include "FusionPlanningParser.h"
-#include "FusionReclamationProof.h"
 
 #include "ApfsTransactionWriter.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -117,6 +114,7 @@ void ClearBit(std::vector<std::byte>& bitmap, std::uint64_t bit)
 bool ReserveInternalPoolBlock(
     catalog::AppleSpacemanView& view,
     std::uint64_t& out_block,
+    std::uint64_t& cursor, // Everything before it is taken.
     std::set<std::size_t>& dirty_bitmaps)
 {
     if (view.internal_pool.active_bitmaps.empty() ||
@@ -126,7 +124,7 @@ bool ReserveInternalPoolBlock(
     }
     const std::uint64_t bits_per_bitmap = static_cast<std::uint64_t>(
         view.internal_pool.active_bitmaps.front().bytes.size()) * 8;
-    for (std::size_t bitmap_index = 0;
+    for (auto bitmap_index = static_cast<std::size_t>(cursor / bits_per_bitmap);
          bitmap_index < view.internal_pool.active_bitmaps.size(); ++bitmap_index)
     {
         auto& bitmap = view.internal_pool.active_bitmaps[bitmap_index];
@@ -142,7 +140,7 @@ bool ReserveInternalPoolBlock(
         }
         const std::uint64_t remaining = view.internal_pool.block_count - first_bit;
         const std::uint64_t bit_count = (std::min)(bits_per_bitmap, remaining);
-        for (std::uint64_t bit = 0; bit < bit_count; ++bit)
+        for (std::uint64_t bit = cursor > first_bit ? cursor - first_bit : 0; bit < bit_count; ++bit)
         {
             if (BitSet(bitmap.bytes, bit))
             {
@@ -150,6 +148,7 @@ bool ReserveInternalPoolBlock(
             }
             SetBit(bitmap.bytes, bit);
             dirty_bitmaps.insert(bitmap_index);
+            cursor = first_bit + bit + 1;
             out_block = view.internal_pool.base_block + first_bit + bit;
             return true;
         }
@@ -165,20 +164,11 @@ bool RangeFits(std::uint64_t start, std::uint64_t count, std::uint64_t limit)
 bool FindChunkIndex(const catalog::AppleSpacemanView& view,
     std::uint64_t block, std::size_t& out_index)
 {
-    const auto block_size = catalog::ReadU32LE(view.bytes, 0x20).value_or(0);
-    if (!block_size) return false;
-    const auto tier = catalog::kFusionTier2ByteAddress / block_size;
-    const std::size_t device = block >= tier ? 1 : 0;
-    if (device) block -= tier;
-    const auto begin = std::lower_bound(view.chunks.begin(), view.chunks.end(), device,
-        [](const auto& c, auto d) { return c.device_index < d; });
-    const auto end = std::upper_bound(begin, view.chunks.end(), device,
-        [](auto d, const auto& c) { return d < c.device_index; });
-    const auto upper = std::upper_bound(begin,
-        end, block, [](std::uint64_t value, const auto& chunk) {
+    const auto upper = std::upper_bound(view.chunks.begin(),
+        view.chunks.end(), block, [](std::uint64_t value, const auto& chunk) {
             return value < chunk.start_block;
         });
-    if (upper == begin)
+    if (upper == view.chunks.begin())
     {
         return false;
     }
@@ -197,13 +187,6 @@ bool ClassifyDeferredFree(const catalog::AppleSpacemanView& view,
     std::uint64_t physical_block, std::uint64_t block_count,
     std::size_t& out_queue_index)
 {
-    const auto bs = catalog::ReadU32LE(view.bytes, 0x20).value_or(0);
-    if (view.devices[1].block_count && bs && physical_block >= catalog::kFusionTier2ByteAddress / bs)
-    {
-        out_queue_index = 2;
-        return RangeFits(physical_block - catalog::kFusionTier2ByteAddress / bs,
-            block_count, view.devices[1].block_count);
-    }
     if (!RangeFits(physical_block, block_count, view.devices[0].block_count))
     {
         return false;
@@ -262,10 +245,8 @@ bool MainPoolRangeIsAllocated(const catalog::AppleSpacemanView& view,
             return false;
         }
         const auto& chunk = view.chunks[chunk_index];
-        const auto base = chunk.device_index ? catalog::kFusionTier2ByteAddress /
-            catalog::ReadU32LE(view.bytes, 0x20).value() : 0;
         if (chunk.allocation_bitmap.empty() ||
-            !BitSet(chunk.allocation_bitmap, block - base - chunk.start_block))
+            !BitSet(chunk.allocation_bitmap, block - chunk.start_block))
         {
             return false;
         }
@@ -338,7 +319,7 @@ bool ReclaimMainPoolRange(catalog::AppleSpacemanView& view,
             return Fail(out_error,
                 "AppleSpacemanFreeQueueOwnershipMismatch");
         }
-        ClearBit(chunk.allocation_bitmap, bit);
+        ClearBit(chunk.allocation_bitmap.Edit(), bit);
         ++chunk.free_count;
         ++view.devices[0].free_count;
         chunk.xid = transaction_xid;
@@ -347,7 +328,106 @@ bool ReclaimMainPoolRange(catalog::AppleSpacemanView& view,
     return true;
 }
 
-#include "FusionTier2Reclamation.inc"
+bool TakeBlocks(catalog::AppleSpacemanView& view, const AppleSpacemanAllocationRequest& request,
+    std::set<std::size_t>& touched_chunks, std::string& out_error)
+{
+    for (const auto& range : request.taken_blocks)
+    {
+        if (!RangeFits(range.physical_block, range.block_count, view.devices[0].block_count))
+        {
+            return Fail(out_error, "AppleSpacemanTakenBlockNotFree");
+        }
+        for (auto block = range.physical_block; block < range.physical_block + range.block_count; ++block)
+        {
+            std::size_t index = 0;
+            if (!FindChunkIndex(view, block, index))
+            {
+                return Fail(out_error, "AppleSpacemanTakenBlockNotFree");
+            }
+            auto& chunk = view.chunks[index];
+            if (chunk.allocation_bitmap.empty())
+            {
+                chunk.allocation_bitmap = std::vector<std::byte>(view.internal_pool.active_bitmaps.at(0).bytes.size());
+            }
+            if (BitSet(chunk.allocation_bitmap, block - chunk.start_block))
+            {
+                return Fail(out_error, "AppleSpacemanTakenBlockNotFree");
+            }
+            SetBit(chunk.allocation_bitmap.Edit(), block - chunk.start_block);
+            --chunk.free_count;
+            --view.devices[0].free_count;
+            chunk.xid = request.transaction_xid;
+            touched_chunks.insert(index);
+        }
+    }
+    return true;
+}
+
+bool ClearFreedBlocks(catalog::AppleSpacemanView& view, const AppleSpacemanAllocationRequest& request,
+    std::set<std::size_t>& touched_chunks, AppleSpacemanAllocationPlan& plan, std::string& out_error)
+{
+    const auto& freed = request.freed_chunk_bitmaps;
+    if (freed.empty())
+    {
+        return true;
+    }
+    if (freed.size() != view.chunks.size())
+    {
+        return Fail(out_error, "AppleSpacemanFreedBitmapInvalid");
+    }
+    // A freed block that this transaction just took was free before, whatever its owner says.
+    for (const auto block : plan.allocated_main_blocks)
+    {
+        const auto& bits = freed[static_cast<std::size_t>(block / view.blocks_per_chunk)];
+        const auto bit = block % view.blocks_per_chunk;
+        if (!bits.empty() && (bits.at(static_cast<std::size_t>(bit / 8)) >> (bit % 8) & std::byte{1}) != std::byte{})
+        {
+            return Fail(out_error, "AppleSpacemanFreedBlockNotAllocated");
+        }
+    }
+    for (std::size_t index = 0; index < freed.size(); ++index)
+    {
+        if (freed[index].empty())
+        {
+            continue;
+        }
+        auto& chunk = view.chunks[index];
+        auto bitmap = chunk.allocation_bitmap.Get();
+        if (bitmap.size() != freed[index].size())
+        {
+            return Fail(out_error, "AppleSpacemanFreedBlockNotAllocated");
+        }
+        std::uint32_t count = 0;
+        for (std::size_t at = 0; at < bitmap.size(); ++at)
+        {
+            if ((freed[index][at] & ~bitmap[at]) != std::byte{})
+            {
+                return Fail(out_error, "AppleSpacemanFreedBlockNotAllocated");
+            }
+            bitmap[at] &= ~freed[index][at];
+            count += static_cast<std::uint32_t>(std::popcount(std::to_integer<unsigned int>(freed[index][at])));
+        }
+        if (count > chunk.block_count - chunk.free_count)
+        {
+            return Fail(out_error, "AppleSpacemanFreedBlockNotAllocated");
+        }
+        chunk.free_count += count;
+        view.devices[0].free_count += count;
+        chunk.xid = request.transaction_xid;
+        touched_chunks.insert(index);
+        if (chunk.free_count == chunk.block_count)
+        {
+            if (!AddDeferredFree(plan, view, chunk.bitmap_block, 1, out_error))
+            {
+                return false;
+            }
+            bitmap.clear();
+            chunk.bitmap_block = 0;
+        }
+        chunk.allocation_bitmap = std::move(bitmap);
+    }
+    return true;
+}
 
 bool ReclaimMatureFreeQueues(catalog::AppleSpacemanView& view,
     std::uint64_t expected_checkpoint_xid,
@@ -388,10 +468,7 @@ bool ReclaimMatureFreeQueues(catalog::AppleSpacemanView& view,
                     ? ReclaimMainPoolRange(view, entry.physical_block,
                         entry.block_count, transaction_xid, touched_chunks,
                         out_error)
-                    : queue_index == 2 && view.devices[1].block_count
-                        ? ReclaimFusionTier2Range(view,entry.physical_block,entry.block_count,
-                            transaction_xid,touched_chunks,out_error)
-                        : Fail(out_error, "AppleSpacemanFreeQueuePoolMismatch");
+                    : Fail(out_error, "AppleSpacemanFreeQueuePoolMismatch");
             if (!reclaimed)
             {
                 return false;
@@ -779,7 +856,7 @@ static bool PlanSpacemanAllocationImpl(
     const catalog::AppleSpacemanView& view,
     const AppleSpacemanAllocationRequest& request,
     AppleSpacemanAllocationPlan& out_plan,
-    std::string& out_error, std::size_t tier2_block_count, bool fusion)
+    std::string& out_error)
 {
     out_plan = AppleSpacemanAllocationPlan{};
     out_error.clear();
@@ -813,20 +890,24 @@ static bool PlanSpacemanAllocationImpl(
     {
         return false;
     }
-    if (updated.devices[0].free_count < request.main_block_count ||
-        updated.devices[1].free_count < tier2_block_count ||
-        tier2_block_count > SIZE_MAX - request.main_block_count)
+    if (!TakeBlocks(updated, request, touched_chunks, out_error))
+    {
+        return false;
+    }
+    if (updated.devices[0].free_count < request.main_block_count)
     {
         return Fail(out_error, "AppleSpacemanMainPoolExhausted");
     }
-    const std::array<std::size_t, 2> requested{request.main_block_count, tier2_block_count};
-    std::array<std::size_t, 2> allocated{};
-    const auto block_size = catalog::ReadU32LE(view.bytes, 0x20).value_or(0);
+    const auto avoided = [&](std::uint64_t first, std::uint64_t count) {
+        return std::any_of(request.avoided_blocks.begin(), request.avoided_blocks.end(), [&](const auto& range) {
+            return first >= range.physical_block && count <= range.block_count &&
+                first - range.physical_block <= range.block_count - count; });
+    };
+    std::size_t allocated = 0;
     const auto allocate_from_chunk = [&](std::size_t chunk_index) {
         auto& chunk = updated.chunks[chunk_index];
-        const auto device = chunk.device_index;
-        if (device >= 2 || allocated[device] == requested[device]) return;
-        if (chunk.free_count == 0)
+        if (chunk.free_count == 0 || allocated == request.main_block_count ||
+            avoided(chunk.start_block, chunk.block_count))
         {
             return;
         }
@@ -836,28 +917,25 @@ static bool PlanSpacemanAllocationImpl(
             {
                 return;
             }
-            chunk.allocation_bitmap.assign(
-                updated.internal_pool.active_bitmaps.front().bytes.size(),
-                std::byte{0});
+            chunk.allocation_bitmap = std::vector<std::byte>(updated.internal_pool.active_bitmaps.front().bytes.size());
         }
         for (std::uint32_t ordinal = 0;
              ordinal < chunk.block_count &&
-             allocated[device] < requested[device];
+             allocated < request.main_block_count;
              ++ordinal)
         {
             const std::uint32_t bit = request.search_from_end
                 ? chunk.block_count - 1 - ordinal
                 : ordinal;
-            if (BitSet(chunk.allocation_bitmap, bit))
+            if (BitSet(chunk.allocation_bitmap, bit) || avoided(chunk.start_block + bit, 1))
             {
                 continue;
             }
-            SetBit(chunk.allocation_bitmap, bit);
-            plan.allocated_main_blocks.push_back(chunk.start_block + bit +
-                (device ? catalog::kFusionTier2ByteAddress / block_size : 0));
-            ++allocated[device];
+            SetBit(chunk.allocation_bitmap.Edit(), bit);
+            plan.allocated_main_blocks.push_back(chunk.start_block + bit);
+            ++allocated;
             --chunk.free_count;
-            --updated.devices[device].free_count;
+            --updated.devices[0].free_count;
             chunk.xid = request.transaction_xid;
             touched_chunks.insert(chunk_index);
         }
@@ -866,7 +944,7 @@ static bool PlanSpacemanAllocationImpl(
     {
         for (std::size_t ordinal = 0;
              ordinal < updated.chunks.size() &&
-             plan.allocated_main_blocks.size() < request.main_block_count + tier2_block_count;
+             plan.allocated_main_blocks.size() < request.main_block_count;
              ++ordinal)
         {
             allocate_from_chunk(updated.chunks.size() - 1 - ordinal);
@@ -876,20 +954,27 @@ static bool PlanSpacemanAllocationImpl(
     {
         for (std::size_t index = 0;
              index < updated.chunks.size() &&
-             plan.allocated_main_blocks.size() < request.main_block_count + tier2_block_count;
+             plan.allocated_main_blocks.size() < request.main_block_count;
              ++index)
         {
             allocate_from_chunk(index);
         }
     }
-    if (allocated != requested)
+    if (allocated != request.main_block_count)
     {
         return Fail(out_error, "AppleSpacemanMainPoolExhausted");
     }
 
+    std::uint64_t pool_cursor = 0;
+    std::set<std::pair<std::size_t, std::size_t>> touched_cibs;
+    if (!ClearFreedBlocks(updated, request, touched_chunks, plan, out_error))
+    {
+        return false;
+    }
+
     const auto fail_internal_pool_exhaustion = [&]()
     {
-        if (!fusion && plan.effective_oldest_required_checkpoint_xid < request.expected_checkpoint_xid)
+        if (plan.effective_oldest_required_checkpoint_xid < request.expected_checkpoint_xid)
         {
             // Diagnose retention pressure without changing the real request or
             // publishing anything. The probe cannot recurse: its floor is current.
@@ -904,12 +989,16 @@ static bool PlanSpacemanAllocationImpl(
         }
         return Fail(out_error, "AppleSpacemanInternalPoolExhausted");
     };
-    std::set<std::pair<std::size_t, std::size_t>> touched_cibs;
     for (const std::size_t chunk_index : touched_chunks)
     {
         auto& chunk = updated.chunks[chunk_index];
+        touched_cibs.insert({chunk.device_index, chunk.cib_index});
+        if (chunk.allocation_bitmap.empty())
+        {
+            continue; // Nothing is left in it: no bitmap either.
+        }
         std::uint64_t new_bitmap_block = 0;
-        if (!ReserveInternalPoolBlock(updated, new_bitmap_block, dirty_ip_bitmaps))
+        if (!ReserveInternalPoolBlock(updated, new_bitmap_block, pool_cursor, dirty_ip_bitmaps))
         {
             return fail_internal_pool_exhaustion();
         }
@@ -928,7 +1017,6 @@ static bool PlanSpacemanAllocationImpl(
         bitmap_write.physical_block = new_bitmap_block;
         bitmap_write.bytes = chunk.allocation_bitmap;
         plan.writes.push_back(std::move(bitmap_write));
-        touched_cibs.insert({chunk.device_index, chunk.cib_index});
     }
 
     std::set<std::pair<std::size_t, std::size_t>> touched_cabs;
@@ -937,7 +1025,7 @@ static bool PlanSpacemanAllocationImpl(
         auto& device = updated.devices[device_index];
         auto& cib = device.cibs[cib_index];
         std::uint64_t new_cib_block = 0;
-        if (!ReserveInternalPoolBlock(updated, new_cib_block, dirty_ip_bitmaps))
+        if (!ReserveInternalPoolBlock(updated, new_cib_block, pool_cursor, dirty_ip_bitmaps))
         {
             return fail_internal_pool_exhaustion();
         }
@@ -997,7 +1085,7 @@ static bool PlanSpacemanAllocationImpl(
         auto& device = updated.devices[device_index];
         auto& cab = device.cabs[cab_index];
         std::uint64_t new_cab_block = 0;
-        if (!ReserveInternalPoolBlock(updated, new_cab_block, dirty_ip_bitmaps))
+        if (!ReserveInternalPoolBlock(updated, new_cab_block, pool_cursor, dirty_ip_bitmaps))
         {
             return fail_internal_pool_exhaustion();
         }
@@ -1052,10 +1140,6 @@ static bool PlanSpacemanAllocationImpl(
         }
         rebuild_queue[deferred.queue_index] = true;
     }
-    const std::uint32_t queue_block_size = updated.internal_pool.active_bitmaps.empty()
-        ? 0
-        : static_cast<std::uint32_t>(
-            updated.internal_pool.active_bitmaps.front().bytes.size());
     std::uint64_t next_ephemeral_object_id =
         request.first_ephemeral_object_id;
     for (std::size_t queue_index = 0;
@@ -1065,139 +1149,13 @@ static bool PlanSpacemanAllocationImpl(
         {
             continue;
         }
-        auto& queue = updated.free_queues[queue_index];
-        if (!queue.tree_oid)
-        {
-            if (!fusion || !next_ephemeral_object_id || next_ephemeral_object_id == UINT64_MAX)
-                return Fail(out_error, "AppleSpacemanEphemeralObjectIdUnavailable");
-            queue.tree_oid = next_ephemeral_object_id++;
-            queue.tree_flags = kAppleBtreeEphemeral | kAppleBtreeAllowGhosts |
-                kAppleBtreeUint64Keys | kAppleBtreeSequentialInsert;
-            queue.fixed_key_size = queue.longest_key = 16;
-            queue.fixed_value_size = queue.longest_value = 8;
-            queue.tree_node_limit = 64;
-            PutU64LE(updated.bytes, 0xC8 + queue_index * 0x28 + 8, queue.tree_oid);
-            PutU16LE(updated.bytes, 0xC8 + queue_index * 0x28 + 0x18, queue.tree_node_limit);
-        }
-        std::vector<catalog::AppleSpacemanFreeQueueEntry> entries;
-        if (!NormalizeFreeQueueEntries(queue, plan.deferred_frees,
-                queue_index, request.transaction_xid, entries, out_error))
-        {
-            return false;
-        }
-        std::vector<catalog::BtreeRecord> records;
-        records.reserve(entries.size());
-        for (const auto& entry : entries)
-        {
-            records.push_back(EncodeFreeQueueEntry(entry));
-        }
-
-        AppleBtreeOptions dry_options = FreeQueueOptions(
-            queue, queue_block_size, request.transaction_xid);
-        dry_options.root_physical_block = 1;
-        dry_options.first_child_object_id =
-            queue.tree_oid == 0x7FFFFFFFFFFFF000ull
-                ? 0x7FFFFFFFFFFFF800ull
-                : 0x7FFFFFFFFFFFF000ull;
-        dry_options.first_child_physical_block = 2;
-        dry_options.max_nodes = (std::min<std::size_t>)(
-            dry_options.max_nodes, 4096);
-        AppleSerializedBtree dry_tree;
-        std::string tree_error;
-        if (!SerializeAppleBtree(records, dry_options, dry_tree, tree_error))
-        {
-            out_error = "AppleSpacemanFreeQueueSerializeFailed:" + tree_error;
-            return false;
-        }
-
-        AppleBtreeOptions write_options = FreeQueueOptions(
-            queue, queue_block_size, request.transaction_xid);
-        write_options.max_nodes = (std::min<std::size_t>)(
-            write_options.max_nodes, 4096);
-        // Ephemeral nodes have no spaceman-owned physical address. Placeholder
-        // positions satisfy the pure serializer; checkpoint publication places
-        // every emitted object in the checkpoint data ring.
-        write_options.root_physical_block = 1;
-        const std::size_t child_count = dry_tree.objects.size() - 1;
-        if (child_count != 0 && next_ephemeral_object_id == 0)
-        {
+        if (!updated.free_queues[queue_index].tree_oid)
             return Fail(out_error, "AppleSpacemanEphemeralObjectIdUnavailable");
-        }
-        for (std::size_t index = 0; index < child_count; ++index)
+        if (!RebuildAppleSpacemanFreeQueue(updated, queue_index, plan.deferred_frees,
+                request.transaction_xid, next_ephemeral_object_id, plan.writes, out_error))
         {
-            if (next_ephemeral_object_id == 0 ||
-                next_ephemeral_object_id == queue.tree_oid ||
-                next_ephemeral_object_id == updated.object.object_id)
-            {
-                return Fail(out_error, "AppleSpacemanEphemeralObjectIdInvalid");
-            }
-            write_options.child_object_ids.push_back(next_ephemeral_object_id);
-            write_options.child_physical_blocks.push_back(index + 2);
-            if (index + 1 != child_count)
-            {
-                if (next_ephemeral_object_id ==
-                    std::numeric_limits<std::uint64_t>::max())
-                {
-                    return Fail(out_error, "AppleSpacemanEphemeralObjectIdOverflow");
-                }
-                ++next_ephemeral_object_id;
-            }
-        }
-        if (child_count != 0)
-        {
-            if (next_ephemeral_object_id ==
-                std::numeric_limits<std::uint64_t>::max())
-            {
-                return Fail(out_error, "AppleSpacemanEphemeralObjectIdOverflow");
-            }
-            ++next_ephemeral_object_id;
-        }
-
-        AppleSerializedBtree queue_tree;
-        if (!SerializeAppleBtree(records, write_options, queue_tree, tree_error) ||
-            queue_tree.objects.size() != dry_tree.objects.size())
-        {
-            out_error = "AppleSpacemanFreeQueueSerializeFailed:" + tree_error;
             return false;
         }
-        const auto root_object = std::find_if(queue_tree.objects.begin(),
-            queue_tree.objects.end(), [&queue](const auto& object) {
-                return object.location.object_id == queue.tree_oid;
-            });
-        if (root_object == queue_tree.objects.end())
-        {
-            return Fail(out_error, "AppleSpacemanFreeQueueRootMissing");
-        }
-        queue.root = root_object->location;
-        queue.root.physical_block = 0;
-        queue.tree_blocks.clear();
-        for (const auto& object : queue_tree.objects)
-        {
-            AppleSpacemanPlannedWrite write;
-            write.kind = AppleSpacemanWriteKind::FreeQueueTree;
-            write.object_location = object.location;
-            write.object_location->physical_block = 0;
-            write.bytes = object.bytes;
-            plan.writes.push_back(std::move(write));
-        }
-        queue.entries = std::move(entries);
-        queue.block_count = 0;
-        for (const auto& entry : queue.entries)
-        {
-            if (entry.block_count > std::numeric_limits<std::uint64_t>::max() -
-                    queue.block_count)
-            {
-                return Fail(out_error, "AppleSpacemanFreeQueueCountOverflow");
-            }
-            queue.block_count += entry.block_count;
-        }
-        queue.oldest_xid = queue.entries.empty() ? 0 : queue.entries.front().xid;
-        constexpr std::size_t kFreeQueueBase = 0xC8;
-        constexpr std::size_t kFreeQueueSize = 0x28;
-        const std::size_t descriptor =
-            kFreeQueueBase + queue_index * kFreeQueueSize;
-        PutU64LE(updated.bytes, descriptor, queue.block_count);
-        PutU64LE(updated.bytes, descriptor + 0x10, queue.oldest_xid);
     }
     updated.free_queue_roots.clear();
     for (const auto& queue : updated.free_queues)
@@ -1209,7 +1167,6 @@ static bool PlanSpacemanAllocationImpl(
     }
 
     PutU64LE(updated.bytes, 0x48, updated.devices[0].free_count);
-    if (fusion) PutU64LE(updated.bytes, 0x78, updated.devices[1].free_count);
     for (const std::size_t bitmap_index : dirty_ip_bitmaps)
     {
         AppleSpacemanPlannedWrite bitmap_write;
@@ -1252,149 +1209,162 @@ static bool PlanSpacemanAllocationImpl(
     return true;
 }
 
+bool RebuildAppleSpacemanFreeQueue(
+    catalog::AppleSpacemanView& updated,
+    std::size_t queue_index,
+    const std::vector<AppleSpacemanDeferredFree>& deferred_frees,
+    std::uint64_t transaction_xid,
+    std::uint64_t& next_ephemeral_object_id,
+    std::vector<AppleSpacemanPlannedWrite>& writes,
+    std::string& out_error)
+{
+    const auto queue_block_size = updated.internal_pool.active_bitmaps.empty()
+        ? 0u
+        : static_cast<std::uint32_t>(
+            updated.internal_pool.active_bitmaps.front().bytes.size());
+    auto& queue = updated.free_queues[queue_index];
+    if (!queue.tree_oid)
+    {
+        if (!next_ephemeral_object_id || next_ephemeral_object_id == UINT64_MAX)
+            return Fail(out_error, "AppleSpacemanEphemeralObjectIdUnavailable");
+        queue.tree_oid = next_ephemeral_object_id++;
+        queue.tree_flags = kAppleBtreeEphemeral | kAppleBtreeAllowGhosts |
+            kAppleBtreeUint64Keys | kAppleBtreeSequentialInsert;
+        queue.fixed_key_size = queue.longest_key = 16;
+        queue.fixed_value_size = queue.longest_value = 8;
+        queue.tree_node_limit = 64;
+        PutU64LE(updated.bytes, 0xC8 + queue_index * 0x28 + 8, queue.tree_oid);
+        PutU16LE(updated.bytes, 0xC8 + queue_index * 0x28 + 0x18, queue.tree_node_limit);
+    }
+    std::vector<catalog::AppleSpacemanFreeQueueEntry> entries;
+    if (!NormalizeFreeQueueEntries(queue, deferred_frees,
+            queue_index, transaction_xid, entries, out_error))
+    {
+        return false;
+    }
+    std::vector<catalog::BtreeRecord> records;
+    records.reserve(entries.size());
+    for (const auto& entry : entries)
+    {
+        records.push_back(EncodeFreeQueueEntry(entry));
+    }
+
+    AppleBtreeOptions dry_options = FreeQueueOptions(
+        queue, queue_block_size, transaction_xid);
+    dry_options.root_physical_block = 1;
+    dry_options.first_child_object_id =
+        queue.tree_oid == 0x7FFFFFFFFFFFF000ull
+            ? 0x7FFFFFFFFFFFF800ull
+            : 0x7FFFFFFFFFFFF000ull;
+    dry_options.first_child_physical_block = 2;
+    dry_options.max_nodes = (std::min<std::size_t>)(
+        dry_options.max_nodes, 4096);
+    AppleSerializedBtree dry_tree;
+    std::string tree_error;
+    if (!SerializeAppleBtree(records, dry_options, dry_tree, tree_error))
+    {
+        out_error = "AppleSpacemanFreeQueueSerializeFailed:" + tree_error;
+        return false;
+    }
+
+    AppleBtreeOptions write_options = FreeQueueOptions(
+        queue, queue_block_size, transaction_xid);
+    write_options.max_nodes = (std::min<std::size_t>)(
+        write_options.max_nodes, 4096);
+    // Ephemeral nodes have no spaceman-owned physical address. Placeholder
+    // positions satisfy the pure serializer; checkpoint publication places
+    // every emitted object in the checkpoint data ring.
+    write_options.root_physical_block = 1;
+    const std::size_t child_count = dry_tree.objects.size() - 1;
+    if (child_count != 0 && next_ephemeral_object_id == 0)
+    {
+        return Fail(out_error, "AppleSpacemanEphemeralObjectIdUnavailable");
+    }
+    for (std::size_t index = 0; index < child_count; ++index)
+    {
+        if (next_ephemeral_object_id == 0 ||
+            next_ephemeral_object_id == queue.tree_oid ||
+            next_ephemeral_object_id == updated.object.object_id)
+        {
+            return Fail(out_error, "AppleSpacemanEphemeralObjectIdInvalid");
+        }
+        write_options.child_object_ids.push_back(next_ephemeral_object_id);
+        write_options.child_physical_blocks.push_back(index + 2);
+        if (index + 1 != child_count)
+        {
+            if (next_ephemeral_object_id ==
+                std::numeric_limits<std::uint64_t>::max())
+            {
+                return Fail(out_error, "AppleSpacemanEphemeralObjectIdOverflow");
+            }
+            ++next_ephemeral_object_id;
+        }
+    }
+    if (child_count != 0)
+    {
+        if (next_ephemeral_object_id ==
+            std::numeric_limits<std::uint64_t>::max())
+        {
+            return Fail(out_error, "AppleSpacemanEphemeralObjectIdOverflow");
+        }
+        ++next_ephemeral_object_id;
+    }
+
+    AppleSerializedBtree queue_tree;
+    if (!SerializeAppleBtree(records, write_options, queue_tree, tree_error) ||
+        queue_tree.objects.size() != dry_tree.objects.size())
+    {
+        out_error = "AppleSpacemanFreeQueueSerializeFailed:" + tree_error;
+        return false;
+    }
+    const auto root_object = std::find_if(queue_tree.objects.begin(),
+        queue_tree.objects.end(), [&queue](const auto& object) {
+            return object.location.object_id == queue.tree_oid;
+        });
+    if (root_object == queue_tree.objects.end())
+    {
+        return Fail(out_error, "AppleSpacemanFreeQueueRootMissing");
+    }
+    queue.root = root_object->location;
+    queue.root.physical_block = 0;
+    queue.tree_blocks.clear();
+    for (const auto& object : queue_tree.objects)
+    {
+        AppleSpacemanPlannedWrite write;
+        write.kind = AppleSpacemanWriteKind::FreeQueueTree;
+        write.object_location = object.location;
+        write.object_location->physical_block = 0;
+        write.bytes = object.bytes;
+        writes.push_back(std::move(write));
+    }
+    queue.entries = std::move(entries);
+    queue.block_count = 0;
+    for (const auto& entry : queue.entries)
+    {
+        if (entry.block_count > std::numeric_limits<std::uint64_t>::max() -
+                queue.block_count)
+        {
+            return Fail(out_error, "AppleSpacemanFreeQueueCountOverflow");
+        }
+        queue.block_count += entry.block_count;
+    }
+    queue.oldest_xid = queue.entries.empty() ? 0 : queue.entries.front().xid;
+    constexpr std::size_t kFreeQueueBase = 0xC8;
+    constexpr std::size_t kFreeQueueSize = 0x28;
+    const std::size_t descriptor =
+        kFreeQueueBase + queue_index * kFreeQueueSize;
+    PutU64LE(updated.bytes, descriptor, queue.block_count);
+    PutU64LE(updated.bytes, descriptor + 0x10, queue.oldest_xid);
+    return true;
+}
+
 bool PlanAppleSpacemanAllocation(const catalog::AppleSpacemanView& view,
     const AppleSpacemanAllocationRequest& request, AppleSpacemanAllocationPlan& out,
     std::string& error)
 {
     out = {};
     if (view.devices[1].block_count) return Fail(error, "AppleSpacemanTier2BoundPlannerRequired");
-    return PlanSpacemanAllocationImpl(view, request, out, error, 0, false);
-}
-
-namespace {
-bool PlanFusionSpacemanAllocationImpl(const catalog::ApfsFusionStore& store,
-    const AppleSpacemanAllocationRequest& input, std::size_t tier2_blocks,
-    FusionSpacemanAllocationPlan& out, std::string& error,
-    std::vector<AppleCheckpointGuardBlock>* reclaim_guards) try
-{
-    out = {};
-    if (reclaim_guards) reclaim_guards->clear();
-    catalog::AppleSpacemanView view;
-    if (!catalog::LoadFusionSpacemanAllocationView(store, view, error)) return false;
-    const auto& nx = store.Checkpoint().superblock;
-    if (input.expected_checkpoint_xid != nx.xid || input.transaction_xid != nx.next_xid ||
-        input.first_ephemeral_object_id < nx.next_oid)
-        return Fail(error, "FusionAllocationIdentityMismatch");
-    for (const auto& map : store.Checkpoint().mappings)
-        if (map.object_id >= input.first_ephemeral_object_id)
-            return Fail(error, "FusionAllocationEphemeralOidCollision");
-    const auto overlaps = [](auto a, auto n, auto b, auto m) {
-        return n && m && a < b + m && b < a + n;
-    };
-    for (const auto& release : input.released_blocks) {
-        catalog::FusionRoute route;
-        if (!release.block_count || release.block_count > UINT64_MAX / nx.block_size ||
-            !store.MapPhysical(release.physical_block, 0, release.block_count * nx.block_size, route, error))
-            return Fail(error, "FusionAllocationReleaseBounds");
-        const auto b = release.physical_block, n = release.block_count;
-        const auto tier = catalog::kFusionTier2ByteAddress / nx.block_size;
-        if (overlaps(b,n,0ull,1ull) || overlaps(b,n,tier,1ull) ||
-            overlaps(b,n,nx.xp_desc_base_block,static_cast<std::uint64_t>(nx.xp_desc_block_count)) ||
-            overlaps(b,n,nx.xp_data_base_block,static_cast<std::uint64_t>(nx.xp_data_block_count)) ||
-            overlaps(b,n,nx.fusion_middle_tree_oid,1ull) ||
-            overlaps(b,n,nx.fusion_writeback_start,nx.fusion_writeback_blocks) ||
-            overlaps(b,n,view.internal_pool.base_block,view.internal_pool.block_count) ||
-            overlaps(b,n,view.internal_pool.bitmap_base_block,static_cast<std::uint64_t>(view.internal_pool.bitmap_block_count)))
-            return Fail(error, "FusionAllocationReservedRelease");
-        for (const auto& queue : view.free_queues) for (const auto& e : queue.entries)
-            if (overlaps(b,n,e.physical_block,e.block_count))
-                return Fail(error, "FusionAllocationAlreadyQueued");
-    }
-    auto request = input;
-    request.oldest_required_checkpoint_xid = input.oldest_required_checkpoint_xid
-        ? (std::min)(input.oldest_required_checkpoint_xid,nx.xid) : nx.xid;
-    request.reclaim_internal_pool_only = true;
-    std::set<std::uint64_t> historical_owners;
-    std::set<std::uint64_t> seen_xids;
-    for (std::uint32_t i = 0; i < nx.xp_desc_block_count; ++i) {
-        std::vector<std::byte> bytes;
-        if (!store.Read((nx.xp_desc_base_block + i) * nx.block_size, nx.block_size, bytes))
-            return Fail(error, "FusionAllocationHistoryUnreadable");
-        const auto header = catalog::ParseNxSuperblock(bytes);
-        if (!header || !catalog::VerifyObjectChecksum(bytes, nx.block_size) ||
-            header->xid > nx.xid || !seen_xids.insert(header->xid).second) continue;
-        std::string ignored;
-        auto old = catalog::LoadContainerCheckpointView(store, 0, store.SizeBytes(), ignored, header->xid);
-        if (!old) continue; // An incomplete ring generation is not selectable.
-        catalog::AppleSpacemanView historical;
-        if (!catalog::LoadFusionPlanningAllocation(store, store, *old, historical, error)) return false;
-        if (historical.internal_pool.base_block != view.internal_pool.base_block ||
-            historical.internal_pool.block_count != view.internal_pool.block_count ||
-            historical.internal_pool.bitmap_size_blocks != view.internal_pool.bitmap_size_blocks ||
-            historical.internal_pool.bitmap_base_block != view.internal_pool.bitmap_base_block ||
-            historical.internal_pool.bitmap_block_count != view.internal_pool.bitmap_block_count)
-            return Fail(error, "FusionAllocationHistoricalPoolChanged");
-        request.oldest_required_checkpoint_xid = (std::min)(request.oldest_required_checkpoint_xid,header->xid);
-        for (const auto& bitmap : historical.internal_pool.active_bitmaps)
-            request.protected_internal_pool_bitmap_indices.push_back(bitmap.rotation_index);
-        const auto owned = [&](std::uint64_t b) {
-            historical_owners.insert(b);
-            if (b < view.internal_pool.base_block || b - view.internal_pool.base_block >= view.internal_pool.block_count) return false;
-            const auto bit = b - view.internal_pool.base_block;
-            const auto per = static_cast<std::uint64_t>(nx.block_size) * 8;
-            return BitSet(view.internal_pool.active_bitmaps[static_cast<std::size_t>(bit/per)].bytes,bit%per);
-        };
-        for (const auto& d : historical.devices) {
-            for (const auto& c : d.cibs) if (!owned(c.object.physical_block)) return Fail(error,"FusionAllocationHistoricalMetadataFree");
-            for (const auto& c : d.cabs) if (!owned(c.object.physical_block)) return Fail(error,"FusionAllocationHistoricalMetadataFree");
-        }
-        for (const auto& c : historical.chunks) if (c.bitmap_block && !owned(c.bitmap_block))
-            return Fail(error,"FusionAllocationHistoricalMetadataFree");
-    }
-    // Queue age is necessary but not sufficient: every selectable generation
-    // must also prove that the candidate IP range has no remaining owner.
-    for (const auto& entry : view.free_queues[0].entries)
-        if (entry.xid <= request.oldest_required_checkpoint_xid) {
-            const auto live = historical_owners.lower_bound(entry.physical_block);
-            if (live != historical_owners.end() && *live - entry.physical_block < entry.block_count)
-                return Fail(error, "FusionAllocationHistoricalReclaimCollision");
-        }
-    FusionReclamationCensus census;
-    if (reclaim_guards) {
-        // A typed entry requests a fresh canonical proof. No caller-provided
-        // view, flag, or queue age alone can authorize device-block reuse.
-        if (!CollectFusionReclamationCensus(store,census,error)) return false;
-        request.oldest_required_checkpoint_xid = (std::min)(
-            request.oldest_required_checkpoint_xid,census.oldest_checkpoint_xid);
-        for (std::size_t q = 1; q < view.free_queues.size(); ++q)
-            for (const auto& entry : view.free_queues[q].entries) {
-                if (entry.xid > request.oldest_required_checkpoint_xid) continue;
-                const auto owner = std::lower_bound(census.owners.begin(),census.owners.end(),entry.physical_block,
-                    [](const auto& range,std::uint64_t b) { return range.physical_block+range.block_count <= b; });
-                if (owner != census.owners.end() && owner->physical_block < entry.physical_block+entry.block_count)
-                    return Fail(error,"FusionAllocationRetainedDeviceOwnerCollision");
-            }
-        request.reclaim_internal_pool_only = false;
-    }
-    AppleSpacemanAllocationPlan plan;
-    if (!PlanSpacemanAllocationImpl(view, request, plan, error, tier2_blocks, true) ||
-        !store.CheckAvailable(error)) return false;
-    FusionSpacemanAllocationPlan candidate;
-    const auto tier = catalog::kFusionTier2ByteAddress / nx.block_size;
-    for (auto b : plan.allocated_main_blocks)
-        if (b >= tier) candidate.allocated_tier2_blocks.push_back(b);
-    std::erase_if(plan.allocated_main_blocks, [tier](auto b) { return b >= tier; });
-    candidate.main = std::move(plan);
-    if (reclaim_guards) *reclaim_guards = std::move(census.guards);
-    out = std::move(candidate);
-    return true;
-}
-catch (const std::bad_alloc&) { out = {}; return Fail(error, "FusionAllocationMemoryLimit"); }
-catch (const std::length_error&) { out = {}; return Fail(error, "FusionAllocationMemoryLimit"); }
-}
-
-bool PlanFusionSpacemanAllocation(const catalog::ApfsFusionStore& store,
-    const AppleSpacemanAllocationRequest& request, std::size_t tier2_blocks,
-    FusionSpacemanAllocationPlan& out, std::string& error)
-{
-    return PlanFusionSpacemanAllocationImpl(store,request,tier2_blocks,out,error,nullptr);
-}
-
-bool PlanFusionReclaimingSpacemanAllocation(const catalog::ApfsFusionStore& store,
-    const AppleSpacemanAllocationRequest& request, std::size_t tier2_blocks,
-    FusionSpacemanAllocationPlan& out, std::vector<AppleCheckpointGuardBlock>& guards, std::string& error)
-{
-    return PlanFusionSpacemanAllocationImpl(store,request,tier2_blocks,out,error,&guards);
+    return PlanSpacemanAllocationImpl(view, request, out, error);
 }
 
 bool VerifyAppleSpacemanOwnershipUnchanged(

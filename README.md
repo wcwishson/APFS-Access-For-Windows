@@ -1,10 +1,10 @@
 # APFS Access for Windows
 
-Plug a Mac-formatted APFS drive into a Windows PC and open it under **This PC** in File Explorer. On supported data volumes, you can copy files in both directions, rename folders and save changes directly to the drive.
+Plug a Mac-formatted APFS drive into a Windows PC and open it under **This PC** in File Explorer. On supported data volumes, you can copy files in both directions, rename folders and save changes directly to the drive. You can also erase, resize and check drives, add volumes and take snapshots, much like with Disk Utility on a Mac.
 
 **[Download APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest)** · Windows 10 or 11 (64-bit) · Free
 
-Choose **`APFS.Access.exe`** for the single-file launcher. Back up important files before writing to a drive. Check the dashboard first. Green means you can read and write, and yellow means you can only read or copy files off the drive.
+Choose **`APFS.Access.exe`** for the single-file launcher. Back up important files before writing to a drive. Check the status color first. Green means you can read and write, and yellow means you can only read or copy files off the drive.
 
 Using a Windows drive on a Mac instead? See [NTFS Access for macOS](https://github.com/wcwishson/NTFS-Access-for-macOS).
 
@@ -13,7 +13,7 @@ Using a Windows drive on a Mac instead? See [NTFS Access for macOS](https://gith
 1. Download **`APFS.Access.exe`** from the release above.
 2. Double-click the downloaded file.
 3. Approve the Windows administrator prompt so APFS Access can access connected drives.
-4. If prompted, let APFS Access install WinFsp and the Microsoft Visual C++ runtime.
+4. If prompted, let APFS Access install WinFsp, the free driver that shows drives in Windows. Restart Windows once after that.
 5. Plug in your APFS drive.
 6. Open **This PC** and use your APFS drive letter like any normal Windows disk.
 
@@ -23,83 +23,93 @@ Each time you start the launcher, it verifies its bundled files, repairs anythin
 
 APFS Access gives you a clean dashboard window and a quick-access icon in the Windows system tray (near the clock).
 
-- **Clear hierarchy:** Drives are grouped by physical disk, partition, container, and individual volume, along with storage usage bars and mount paths.
+- **Drives on the left:** Every connected drive with its volumes, and the disk images you opened. Click the eject symbol next to a name to eject it.
+- **Actions at the top:** **`Check`**, **`Add Volume`**, **`Resize`**, **`Erase`**, **`Rename`**, **`Size Limit`**, **`Snapshots`**, **`Delete Volume`**, **`Mount`** and **`Info`** for the drive or volume you selected. Actions that do not fit your selection are grayed out. Actions that delete something are red, and they always ask first.
+- **Details on the right:** A storage usage bar, and a card for each volume with its status, drive letter, free space and the button you need next: **`Open`**, **`Mount`** or **`Fix`**.
 - **Status colors at a glance:**
   - **Green:** Ready for normal reading and writing.
   - **Yellow:** Read-only. You can browse and copy files off the drive.
   - **Orange:** Mounted, with a status notice you may want to review.
   - **Blue:** Busy copying or finishing pending file changes.
-  - **Red:** Needs attention or could not mount yet. Click **`Fix`** or **`Rescan devices`**.
+  - **Red:** Needs attention or could not mount yet. Click **`Fix`** or **`Rescan`**.
   - **Gray:** Starting up, idle, or waiting for an APFS drive.
-- **Volume vs. container controls:**
-  - Select a single volume to **`Open`**, **`Eject`**, **`Mount`**, **`Fix`**, or change its **drive letter** without interrupting sibling volumes on the same drive.
-  - Select a container or physical disk to mount/eject all of its volumes together (`Eject Physical Device`, `Unmount Container`, `Rescan device`), or right-click any node in the tree for quick actions.
-  - Only controls that apply to the selected drive are shown, keeping physical-drive views free of dead grayed-out buttons.
-- **Startup & appearance options:**
+- **Disk images:** Click **`Disk images`** to open APFS disk image files, including password-protected ones.
+- **Startup & appearance options** (the gear button):
   - **`Start with Windows`** opens APFS Access automatically when you sign in.
   - **`Start minimized`** keeps only the tray icon active at launch until you need the window.
   - **`Theme`** switches between Follow Windows, Light, and Dark modes.
-  - **`Check for updates`** checks GitHub for a newer release and safely ejects drives before updating if you confirm.
-- **Tray shortcuts:** Closing the dashboard keeps APFS Access running in the tray. Left-click the tray icon to bring back the dashboard, or right-click to open drives, run **`Fix`**, eject all drives, switch themes, or **`Quit`**.
+  - **`Check for updates`** looks for a newer release right away. APFS Access also does this by itself once a week.
+- **Updates:** When a new version is ready, **`Relaunch to update`** appears at the bottom left of the window and in the tray menu. Nothing pops up. One click ejects your drives safely, installs the new version, starts it, and brings your drives back.
+- **Tray shortcuts:** Closing the dashboard keeps APFS Access running in the tray. Left-click the tray icon to bring back the dashboard, or right-click to eject volumes, switch themes, install an update, or **`Quit`**.
 
 ## Everyday Use
 
 ### Common File Explorer Actions
 - **Browse & Open:** Open APFS folders, photos, videos, and documents directly in File Explorer or any Windows program.
 - **Copy, Cut, Paste & Organize:** Copy files into or out of supported APFS data drives, move items between folders, rename files, create folders, and handle downloads cleanly in Explorer.
-- **Custom Drive Letters:** Click **`Drive letter…`** on a volume to choose a preferred letter (such as `R:` or `S:`). If the drive is currently busy in another window, APFS Access lets you **Queue Remount** or **Cancel** cleanly.
+- **Custom Drive Letters:** Click the drive letter on a volume to choose a preferred letter (such as `R:` or `S:`). If the volume is mounted, APFS Access asks whether to change the letter now or the next time.
 - **Safe Eject & Recover (`Fix`):**
   - Always click **`Eject`** (or right-click the tray icon → Eject) before unplugging a USB drive so pending writes finish saving cleanly.
   - If you safely ejected a volume while leaving the cable plugged in, click **`Mount`** (or **`Fix`**) to bring just that volume back.
   - If a newly plugged drive wasn't recognized right away, hit an error, or opened in read-only fallback mode, click **`Fix`** to refresh discovery and restore healthy read-write access when safe.
-- **One-Click Issue Reporting:** Click **`Copy GitHub Report`** (or **`Copy info`**) to copy a structured troubleshooting summary ready to paste into a GitHub issue.
+- **One-Click Issue Reporting:** Click **`Copy GitHub report`** in the settings menu to copy a structured troubleshooting summary ready to paste into a GitHub issue.
 
-### Additional APFS Features
-- **Encrypted APFS Support:** Register encrypted APFS volumes/images and use **Unlock…** / **Lock** with your passphrase or recovery key.
-- **APFS Snapshots:** Browse historical snapshots read-only from Explorer via **Volume snapshots** without modifying original data, or create and manage supported snapshots.
-- **Apple Fusion Drives & macOS System/Data Layouts:** Supports pairing Fusion SSD+HDD tiers and browsing Catalina+ split System and Data volumes together via **System Data Browse**.
-- **Volume & Container Tools:** Rename supported volumes, adjust quotas/reserve space, create/delete image volumes, and resize or format containers with confirmation prompts.
+### Drive & Volume Management
+
+Select a drive or volume on the left, then choose at the top:
+
+- **`Resize`:** Make the APFS part of a drive larger, up to the whole drive, or smaller. Your files stay. Making it larger takes seconds; making it smaller can take longer when files have to be moved out of the way.
+- **`Erase`:** Set up a whole drive as APFS, with one or more volumes. This deletes everything on it, so APFS Access shows you what will be lost and asks you to type the drive's name.
+- **`Add Volume`** and **`Delete Volume`:** All volumes of a drive share its space, so adding one needs no planning.
+- **`Rename`** a volume, or give it a **`Size Limit`** so that it cannot fill the whole drive.
+- **`Snapshots`:** Freeze a volume as it is now. Later, open the snapshot and copy files back out of it. Snapshots made by Time Machine or macOS are listed too.
+- **`Check`:** Looks for damage without changing anything, and names the files that are affected.
+
+APFS Access always shows what will happen before it changes a drive. If a change is interrupted, for example by an unplugged cable, the drive is either as before or completely changed, never in between. The exception is **`Erase`**: if that is interrupted, erase the drive again. The disk Windows runs from is shown but locked.
+
+### Supported Drives & Current Limits
+- **Ordinary APFS drives (case-sensitive or not):** Full reading and writing in File Explorer.
+- **Encrypted APFS drives:** They open with their password for **reading only**: you can open and copy files, but not change them. This was tested with an encrypted test volume on a USB drive, not yet with a drive that was encrypted on a Mac. A volume without a password that shares its drive with an encrypted one cannot be opened yet. Encrypted **disk image files** open with their password or recovery key.
+- **Snapshots:** A whole volume cannot be set back to a snapshot yet; copy the files you need out of it. Encrypted volumes cannot be opened as they were in a snapshot.
+- **Apple Fusion drives and macOS system disks:** Not supported.
+- **Repairing damage** found by **`Check`** is not possible yet.
 
 ## Requirements
 
 - Windows 10 or Windows 11 (64-bit).
 - Administrator permission when launching the app.
-- [WinFsp](https://winfsp.dev/rel/) and [Microsoft Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) (APFS Access prompts to install both automatically if missing).
+- [WinFsp](https://winfsp.dev/rel/) (APFS Access offers to install it if it is missing).
 
 ## Download Choices
 
-- **Recommended for most users:** `APFS.Access.exe`. Single-file click-and-run launcher with built-in self-healing startup and in-app updates.
-- **For advanced/manual setups:** `APFSAccess-1.0.7-win-x64-click-run.zip`. Extracted folder with helper scripts and `README_RUN.txt`.
+- **Recommended for most users:** `APFS.Access.exe`. Single-file click-and-run launcher with built-in self-healing startup and in-app updates. You can also start a newly downloaded one while an older version is running: it takes the old one's place by itself.
+- **For advanced/manual setups:** `APFSAccess-2.0.0-win-x64-click-run.zip`. Extracted folder with a start script and `README_RUN.txt`.
 
 ## Safety Notes
 
 - Read-write access on APFS volumes uses built-in safety checks. If a drive fails verification or appears unsafe to modify, APFS Access protects your data by keeping it read-only or blocked until fixed.
 - Always **Eject** before disconnecting a physical APFS drive.
 - Keep regular backups of important data before working across operating systems.
+- Managing drives (erase, resize and so on) was tested on a USB flash drive. Internal drives and USB SSDs have not been tried yet, so back up first.
 
 ## Troubleshooting
 
-- **Drive not appearing:** Confirm administrator approval was granted, wait a few seconds, click **`Rescan devices`** or **`Fix`**, or unplug and reconnect the drive.
-- **Eject says the drive is in use:** Close open File Explorer windows, terminals, media players, or documents pointing at the drive and try **`Eject`** again.
+- **Drive not appearing:** Confirm administrator approval was granted, wait a few seconds, click **`Rescan`** or **`Fix`**, or unplug and reconnect the drive.
+- **Eject says the drive is in use:** The message names the program that still has files open. Close it, or choose to eject anyway if nothing in it needs saving.
 - **Drive opened read-only:** Click **`Fix`** on that volume or container if it is a supported writable data volume; if safety checks keep it read-only, you can still copy files safely off the drive.
 - **Windows SmartScreen prompt:** For unsigned open-source releases, click **More info** → **Run anyway** if you downloaded from this repository's Releases page.
-- **Need help?** Select the drive/container, click **`Copy GitHub Report`**, and share it on [GitHub Issues](https://github.com/wcwishson/APFS-Access-For-Windows/issues).
+- **Need help?** Click **`Copy GitHub report`** in the settings menu and share it on [GitHub Issues](https://github.com/wcwishson/APFS-Access-For-Windows/issues).
 
 ---
 
 ## Command Line & Developer Notes
 
-If you downloaded the single-file launcher, open PowerShell in its folder and run `.\APFS.Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the zip bundle) for structured commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify`).
+Scripts can run `.\APFS.Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the ZIP) for all commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify` and the drive tools). Answers are JSON.
 
-For building from source, prepare the pinned SMBLibrary source per [third_party/SMBLibrary/BUILD.md](third_party/SMBLibrary/BUILD.md), then build the portable package with:
+To build it yourself you need Rust, CMake, the Visual Studio C++ build tools and WinFsp:
 
 ```powershell
-pwsh -NoProfile -File .\build\publish.ps1 -Configuration Release -Runtime win-x64 -SMBLibrarySourceRoot "<path-to-pinned-SMBLibrary-source>"
+pwsh -NoProfile -File .\build\publish.ps1
 ```
 
-Main source layout:
-- `src/ApfsAccess.Tray` - Desktop dashboard, tray UI, and auto-updater
-- `src/ApfsAccess.Bootstrap` - Self-verifying click-and-run launcher
-- `src/ApfsAccess.Service` - Drive monitoring, safety policy, and mount orchestration
-- `src/ApfsAccess.Cli` - Command-line automation interface
-- `src/ApfsAccess.Backend.Native` / `src-native/` - APFS filesystem engine and WinFsp mount host
+How the app is put together: [docs/architecture.md](docs/architecture.md).

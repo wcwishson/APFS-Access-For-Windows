@@ -3,8 +3,12 @@
 #include "RandomAccessSource.h"
 #include "AppleCheckpointPublisher.h"
 #include "ApfsTransactionWriter.h"
-#include "SoftwareVolumeTransition.h"
+#include "ApfsEncryptedReadSession.h"
 #include <algorithm>
+
+namespace apfsaccess::catalog
+{
+}
 
 namespace apfsaccess::rw {
 
@@ -33,6 +37,7 @@ public:
         const AppleCheckpointPublicationPlan& plan) : base_(base), plan_(plan) {}
     std::uint64_t SizeBytes() const override { return base_.SizeBytes(); }
     std::shared_ptr<catalog::ApfsReadBudget> ReadBudget() const override { return base_.ReadBudget(); }
+    catalog::KnownSpaceChunks KnownChunks() const override { return base_.KnownChunks(); }
     const catalog::RandomAccessSource& Base() const { return base_; }
     bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override {
         if (offset > SizeBytes() || size > SizeBytes() - offset ||
@@ -65,25 +70,15 @@ public:
     ~SnapshotPlanningSource();
     std::uint64_t SizeBytes() const override;
     std::shared_ptr<catalog::ApfsReadBudget> ReadBudget() const override;
+    catalog::KnownSpaceChunks KnownChunks() const override { return source_.KnownChunks(); }
     bool Read(std::uint64_t offset, std::size_t size, std::vector<std::byte>& out) const override;
     bool VerifyUnchanged(std::string& error) const;
 private:
     friend class SnapshotPlanningEvidenceAccess;
-    friend bool BindSoftwareTransitionRetention(SnapshotPlanningSource&,
-        const catalog::ImmutableEncryptedReadSource&, std::shared_ptr<const catalog::SoftwareVolumeRetainedOwners>,
-        const std::array<std::byte, 32>&, std::string&);
     struct State;
     const catalog::RandomAccessSource& source_;
     const std::uint64_t size_;
     std::unique_ptr<State> state_;
 };
-
-bool BindSoftwareTransitionRetention(SnapshotPlanningSource&,
-    const catalog::ImmutableEncryptedReadSource&, std::shared_ptr<const catalog::SoftwareVolumeRetainedOwners>,
-    const std::array<std::byte, 32>& actual_original_journal_identity, std::string&);
-bool ConfigureSoftwareTransitionAllocation(const catalog::RandomAccessSource&,
-    const catalog::AppleCheckpointView&, AppleSpacemanAllocationRequest&, std::string&);
-bool VerifySoftwareTransitionPublication(const catalog::RandomAccessSource&,
-    const AppleSpacemanAllocationPlan&, AppleCheckpointPublicationPlan&, std::string&);
 
 }

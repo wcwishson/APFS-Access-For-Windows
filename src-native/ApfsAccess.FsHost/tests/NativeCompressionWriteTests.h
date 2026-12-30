@@ -71,7 +71,7 @@ bool HostCompressionWriteRecoverAccepted(HostCompressionRewrite211Fixture& fixtu
             "fresh recovery distinguishes the original preimage from a proven published conversion")) return false;
     const auto expected_checkpoint = batches.front().preimage_checkpoint_xid + 1;
     c.runtime_last_commit_xid = ResolveCleanRecoveryCheckpointXid(*c.metadata_store);
-    if (!Require(ReplayAcceptedWriteAheadLogAfterMetadataBootstrap(c),
+    if (!Require(RecoverForTest(c),
             "production bootstrap recovers the real interrupted modern callback")) return false;
     wal_pending = false;
     spool_pending = c.payload_spool->RecoveryRequired();
@@ -161,7 +161,7 @@ bool TestNativeCompressionWriteCallbacks(bool interrupted = false, unsigned only
             c.args.write_max_dirty_transactions = 64;
             if (!Require(CB_Create(&fs, const_cast<PWSTR>(L"\\unrelated-pending"), FILE_NON_DIRECTORY_FILE,
                     GENERIC_READ | GENERIC_WRITE, FILE_ATTRIBUTE_ARCHIVE, nullptr, 0, &unrelated, &info) == STATUS_SUCCESS &&
-                    c.metadata_store->PendingMutationCount() != 0 && c.tx_manager->PendingMutationCount() != 0 &&
+                    c.tx_manager->HasUnappliedAcceptedWork() &&
                     !c.metadata_store->LookupCommittedInodeByPath(L"\\unrelated-pending") &&
                     CanOpenNativeCompressionRewrite(&c, static_cast<OpenContext*>(writer)->node),
                     "unrelated real file creation remains pending before refused compressed write")) return false;

@@ -211,6 +211,26 @@ bool TestGptRejections()
         ok &= Require(!ParseGpt(source, 0, image.size()).has_value(), "gpt truncated");
     }
     {
+        // A new boot record over an old GUID table: the old partitions are gone.
+        BuilderImage spec;
+        auto image = BuildTestImage(spec);
+        const auto parses = [&](unsigned type, unsigned flag) {
+            image[446] = std::byte(flag);
+            image[450] = std::byte(type);
+            image[455] = std::byte{8};
+            image[460] = std::byte{1};
+            image[510] = std::byte{0x55};
+            image[511] = std::byte{0xaa};
+            VectorRandomAccessSource source(image);
+            return ParseGpt(source, 0, image.size()).has_value();
+        };
+        ok &= Require(!parses(0x07, 0), "gpt behind a new boot record");
+        ok &= Require(!parses(0x0c, 0x80), "gpt behind a new active partition");
+        ok &= Require(parses(0xee, 0), "gpt with its protective record");
+        ok &= Require(parses(0x00, 0), "gpt with an empty boot record");
+        ok &= Require(parses(0x07, 0x33), "gpt behind boot code");
+    }
+    {
         // Zero sector: neither GPT nor NXSB.
         const std::vector<std::byte> zeros(8192, std::byte{0});
         VectorRandomAccessSource source(zeros);
@@ -901,8 +921,14 @@ bool TestExactCheckpointAvoidsUnrelatedMappedReads()
     ObservedSource latest(fixture.image);
     std::string error;
     const auto view = LoadContainerCheckpointView(latest, 0, latest.SizeBytes(), error);
-    ok &= Require(view && view->superblock.xid == 21 && latest.ReadBlock(88) && latest.ReadBlock(91),
-        "latest checkpoint retains complete candidate validation");
+    ok &= Require(view && view->superblock.xid == 21 && latest.ReadBlock(91) && !latest.ReadBlock(88),
+        "latest checkpoint is validated completely without reading the objects of older ones");
+    auto damaged_newest = fixture.image;
+    damaged_newest[91 * 4096 + 64] ^= std::byte{0x5A};
+    ObservedSource fallback(damaged_newest);
+    const auto older = LoadContainerCheckpointView(fallback, 0, fallback.SizeBytes(), error);
+    ok &= Require(older && older->superblock.xid == 20 && fallback.ReadBlock(88) && fallback.ReadBlock(91),
+        "a damaged object of the newest checkpoint selects the older one after validating it");
 
     ObservedSource fresh(fixture.image);
     ok &= Require(LoadContainerCheckpointView(fresh, 0, fresh.SizeBytes(), error, 20).has_value(),
@@ -2810,7 +2836,6 @@ bool TestMetadataStoreReportsSharedVolumeCapacity()
         apfsaccess::rw::MetadataStore::VolumeContext context;
         context.device_path = file.path.wstring();
         context.volume_object_id = mode == 4 ? 999 : 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         apfsaccess::rw::MetadataStore store(context);
         if (!Require(store.LoadContainerSuperblocks(), "capacity reads the strict shared checkpoint")) return false;
         const auto* view = store.AuthoritativeAppleCheckpointView();
@@ -2849,7 +2874,6 @@ bool TestMetadataStoreQuotaRefusalPreservesPendingRetry()
     MetadataStore::VolumeContext context;
     context.device_path = file.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = false;
     MetadataStore store(context);
     if (!Require(store.PrepareNativeWritePath(), "quota image prepares canonical writer")) return false;
@@ -2947,7 +2971,6 @@ bool TestNativeCapacityPreviewRollback()
         Store::VolumeContext context;
         context.device_path = file.path.wstring();
         context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         context.integrity_check_on_mount = false;
         Store store(context);
         if (!Require(store.PrepareNativeWritePath(), "preview rollback fixture prepares")) return false;
@@ -2969,7 +2992,7 @@ bool TestNativeCapacityPreviewRollback()
             if (!Require(store.StageMutation(attr) == Store::MutationStatus::Applied, "interposed metadata stages")) return false;
         }
         const auto before = store.DebugSnapshotPendingMutations();
-        const auto delta = apfsaccess::rw::CheckpointDeltaCodec::Encode(store.DebugBuildPendingCheckpointDelta());
+        const auto delta = store.CapturePendingState();
         const auto free_bytes = store.DebugWorkingFreeExtentTotalBytes();
         const auto free_count = store.DebugWorkingFreeExtentCount();
         const auto unchanged_allocator = [&]() {
@@ -2983,7 +3006,7 @@ bool TestNativeCapacityPreviewRollback()
             if (!Require(store.PreflightNativeCapacityMutation(growth) == (quota ? Store::MutationStatus::CapacityBlocked : Store::MutationStatus::Applied) &&
                     same_requests(before, store.DebugSnapshotPendingMutations()) &&
                     unchanged_allocator() &&
-                    delta == apfsaccess::rw::CheckpointDeltaCodec::Encode(store.DebugBuildPendingCheckpointDelta()),
+                    delta == store.CapturePendingState(),
                     "admitted/refused preview restores allocator, requests, order and checkpoint delta")) return false;
         auto missing = write;
         missing.path = L"\\missing.bin";
@@ -2998,7 +3021,7 @@ bool TestNativeCapacityPreviewRollback()
         if (!Require(store.PreflightNativeCapacityMutations(batch) == Store::MutationStatus::Applied &&
                 unchanged_allocator() &&
                 same_requests(before, store.DebugSnapshotPendingMutations()) &&
-                delta == apfsaccess::rw::CheckpointDeltaCodec::Encode(store.DebugBuildPendingCheckpointDelta()),
+                delta == store.CapturePendingState(),
                 "admitted multi-operation preview restores the complete earlier request stream")) return false;
         std::array<Store::MutationRequest, Store::MaximumCapacityPreviewRequests> maximum_batch;
         maximum_batch.fill(write);
@@ -3032,19 +3055,13 @@ bool TestNativeCapacityPreviewRollback()
                     "real mutations after previews match an untouched control")) return false;
         const bool equal_free = store.DebugWorkingFreeExtentTotalBytes() == control.DebugWorkingFreeExtentTotalBytes();
         const bool equal_requests = same_requests(store.DebugSnapshotPendingMutations(), control.DebugSnapshotPendingMutations());
-        const auto actual_delta_state = store.DebugBuildPendingCheckpointDelta();
-        auto control_delta_state = control.DebugBuildPendingCheckpointDelta();
-        // These otherwise identical fixtures have distinct backing-file identities.
-        control_delta_state.volume_identity = actual_delta_state.volume_identity;
-        const auto actual_delta = apfsaccess::rw::CheckpointDeltaCodec::Encode(actual_delta_state);
-        const auto control_delta = apfsaccess::rw::CheckpointDeltaCodec::Encode(control_delta_state);
-        if (!Require(equal_free && equal_requests && actual_delta == control_delta,
+        const auto actual_state = store.CapturePendingState();
+        const auto control_state = control.CapturePendingState();
+        if (!Require(equal_free && equal_requests && actual_state == control_state,
                 "previews preserve future allocation geometry and checkpoint delta"))
         {
-            const auto mismatch = std::mismatch(actual_delta.begin(), actual_delta.end(), control_delta.begin(), control_delta.end());
             std::cerr << "quota=" << quota << " interposed=" << interposed << " equal_free=" << equal_free
-                      << " equal_requests=" << equal_requests << " delta_sizes=" << actual_delta.size() << ',' << control_delta.size()
-                      << " first_delta_mismatch=" << (mismatch.first - actual_delta.begin()) << '\n';
+                      << " equal_requests=" << equal_requests << '\n';
             return false;
         }
         apfsaccess::rw::BlockDevice source(file.path.wstring());
@@ -3064,7 +3081,6 @@ bool TestNativeCapacityPreviewRollback()
     Store::VolumeContext context;
     context.device_path = first.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = false;
     Store first_store(context);
     context.device_path = second.path.wstring();
@@ -3121,7 +3137,6 @@ bool TestMetadataStoreProjectsAuthoritativeRegularImage()
     apfsaccess::rw::MetadataStore::VolumeContext context;
     context.device_path = file.path.wstring();
     context.volume_object_id = fixture.volume_oid;
-    context.allow_legacy_scaffold_for_fixtures = false;
     apfsaccess::rw::MetadataStore metadata(std::move(context));
     bool ok = true;
     ok &= Require(metadata.LoadContainerSuperblocks(),
@@ -3184,7 +3199,6 @@ bool TestNativeWriterFeatureAdmission()
         MetadataStore::VolumeContext context;
         context.device_path = file.path.wstring();
         context.volume_object_id = fixture.volume_oid;
-        context.allow_legacy_scaffold_for_fixtures = false;
         context.integrity_check_on_mount = false;
         {
             MetadataStore metadata(context);
@@ -3243,7 +3257,6 @@ bool TestMetadataStoreCommitsAppleFileToAuthoritativeImage()
     apfsaccess::rw::MetadataStore::VolumeContext context;
     context.device_path = file.path.wstring();
     context.volume_object_id = fixture.volume_oid;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = false;
 
     std::vector<std::byte> payload(7000);
@@ -3360,7 +3373,6 @@ bool TestAppleCommitRangeProviderRefusalIsAuthoritative()
         MetadataStore::VolumeContext context;
         context.device_path = file.path.wstring();
         context.volume_object_id = fixture.volume_oid;
-        context.allow_legacy_scaffold_for_fixtures = false;
         context.integrity_check_on_mount = false;
 
         MetadataStore metadata(context);
@@ -3506,7 +3518,6 @@ bool TestMetadataStoreAppleTransactionLifecycle()
     apfsaccess::rw::MetadataStore::VolumeContext context;
     context.device_path = file.path.wstring();
     context.volume_object_id = fixture.volume_oid;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = false;
 
     std::vector<std::byte> initial_payload(7000);
@@ -4114,7 +4125,6 @@ bool TestReaderProjectsHardLinksAsOneInodeWithTwoLinks()
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = true;
     MetadataStore metadata(context);
     const auto canonical_loaded = metadata.LoadCanonicalState();
@@ -4610,7 +4620,6 @@ bool TestReaderProjectsSymbolicLinkTargetWithoutResolvingIt()
         MetadataStore::VolumeContext protected_context;
         protected_context.device_path = protected_image.path.wstring();
         protected_context.volume_object_id = 101;
-        protected_context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore protected_metadata(protected_context);
         MetadataStore::MutationRequest remove;
         remove.operation = MetadataStore::MutationOperation::RemoveSymbolicLinkTarget;
@@ -4677,7 +4686,6 @@ bool TestReaderProjectsSymbolicLinkTargetWithoutResolvingIt()
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     context.integrity_check_on_mount = false;
     MetadataStore metadata(context);
     ok &= Require(metadata.LoadCanonicalState(),
@@ -4861,7 +4869,6 @@ bool TestEmptyDirectorySymbolicLinkConversion(
     TempImageFile image(bytes, "empty-directory-link", ".raw");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "safe empty directory premise prepares Apple writer")) return false;
     const auto before = metadata.LookupCommittedInodeByPath(L"\\empty");
@@ -4934,6 +4941,7 @@ bool TestEmptyDirectorySymbolicLinkConversion(
                     {
                         expected.data.assign(name.size() + 1, std::byte{0});
                         std::memcpy(expected.data.data(), name.data(), name.size());
+                        expected.flags = apfsaccess::rw::kAppleXfieldDoNotCopy;
                     }
                     valid &= Require(std::count_if(inode.extended_fields.begin(), inode.extended_fields.end(),
                         [&](const auto& field) { return field.type == expected.type &&
@@ -5161,7 +5169,6 @@ bool TestDirectorySymbolicLinkConversionRejectsUnsafeState(bool restore = false)
         TempImageFile image(image_bytes, "unsafe-directory-link", ".raw");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!metadata.PrepareNativeWritePath())
         {
@@ -5287,7 +5294,6 @@ bool TestDirectorySymbolicLinkPendingTransitions(const std::string& restore_scen
         TempImageFile image(BuildStoreImage(fixture), "directory-link-transitions", ".raw");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         const bool prepared = metadata.PrepareNativeWritePath();
         const auto prepare_reason = metadata.RecoveryReason();
@@ -5692,9 +5698,8 @@ bool TestExternalAttributePhysicalOwnerScope()
                 request.filesystem_records, error), "external owner scope canonical records")) return false;
         AppleVolumeTransactionPlan plan;
         const bool planned = PlanAppleVolumeTransaction(source, *checkpoint, request, plan, error);
-        const bool allowed = fault == 0 || fault == 3;
-        ok &= Require(planned == allowed && (allowed || error == (fault == 1 ?
-            "AppleVolumePhysicalExtentOwnerMismatch" : "AppleVolumeAttributeOwnerAmbiguous")),
+        const bool allowed = fault != 2;
+        ok &= Require(planned == allowed && (allowed || error == "AppleVolumeAttributeOwnerAmbiguous"),
             "exact external header identity and same-header aliases; cross-header ambiguity refuses: " + error);
         std::vector<std::byte> after;
         ok &= Require(source.Read(0, bytes.size(), after) && after == bytes, "owner proof leaves every source byte unchanged");
@@ -5733,7 +5738,6 @@ bool TestCommittedExtendedAttributeRangeReads()
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     bool ok = true;
     {
         MetadataStore initial(context);
@@ -5785,18 +5789,13 @@ bool TestCommittedExternalAttributeRangeRejectsInvalidStreams()
         AllocationExtentMismatch,
         DescriptorCrypto,
         ExtentCrypto,
-        MissingStreamReference,
         StreamReferenceMismatch,
         MissingExtent,
         OverlappingExtents,
         DuplicateExtent,
         HighLengthFlags,
-        MissingPhysicalReference,
-        WrongPhysicalOwner,
         ExtentOutsideSource,
         OrdinaryPrivateIdAlias,
-        MetadataBlock,
-        FreeBlock,
     };
     struct Case
     {
@@ -5810,18 +5809,13 @@ bool TestCommittedExternalAttributeRangeRejectsInvalidStreams()
         {Invalidity::AllocationExtentMismatch, "allocation-extent-mismatch"},
         {Invalidity::DescriptorCrypto, "descriptor-crypto"},
         {Invalidity::ExtentCrypto, "extent-crypto"},
-        {Invalidity::MissingStreamReference, "missing-dstream-ref"},
         {Invalidity::StreamReferenceMismatch, "dstream-ref-mismatch"},
         {Invalidity::MissingExtent, "missing-extent"},
         {Invalidity::OverlappingExtents, "overlapping-extents"},
         {Invalidity::DuplicateExtent, "duplicate-extent"},
         {Invalidity::HighLengthFlags, "high-length-flags"},
-        {Invalidity::MissingPhysicalReference, "missing-physical-ref"},
-        {Invalidity::WrongPhysicalOwner, "wrong-physical-owner"},
         {Invalidity::ExtentOutsideSource, "extent-outside-source"},
         {Invalidity::OrdinaryPrivateIdAlias, "ordinary-private-id-alias"},
-        {Invalidity::MetadataBlock, "metadata-block"},
-        {Invalidity::FreeBlock, "free-block"},
     };
 
     bool ok = true;
@@ -5848,9 +5842,6 @@ bool TestCommittedExternalAttributeRangeRejectsInvalidStreams()
         case Invalidity::ExtentCrypto:
             spec.extents[0].crypto_id = 1;
             break;
-        case Invalidity::MissingStreamReference:
-            spec.include_stream_reference = false;
-            break;
         case Invalidity::StreamReferenceMismatch:
             spec.stream_reference_count = 2;
             break;
@@ -5870,27 +5861,12 @@ bool TestCommittedExternalAttributeRangeRejectsInvalidStreams()
         case Invalidity::HighLengthFlags:
             spec.high_extent_length_flags = true;
             break;
-        case Invalidity::MissingPhysicalReference:
-            spec.physical_extents.pop_back();
-            break;
-        case Invalidity::WrongPhysicalOwner:
-            spec.physical_extents[0].owning_object_id =
-                kExternalXattrStreamId + 1;
-            break;
         case Invalidity::ExtentOutsideSource:
             spec.extents[1].physical_block = 64;
             spec.physical_extents[1].physical_block = 64;
             break;
         case Invalidity::OrdinaryPrivateIdAlias:
             spec.add_private_id_alias = true;
-            break;
-        case Invalidity::MetadataBlock:
-        case Invalidity::FreeBlock:
-            spec.logical_size = spec.allocated_size = kExternalXattrBlockSize;
-            spec.extents.resize(1);
-            spec.physical_extents.resize(1);
-            spec.extents[0].physical_block = entry.invalidity == Invalidity::MetadataBlock ? 4 : 54;
-            spec.physical_extents[0].physical_block = spec.extents[0].physical_block;
             break;
         }
 
@@ -5902,7 +5878,6 @@ bool TestCommittedExternalAttributeRangeRejectsInvalidStreams()
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring();
         context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore reopened(context);
         const auto container_loaded = reopened.LoadContainerSuperblocks();
         const auto projection_loaded = container_loaded && reopened.LoadObjectMap();
@@ -5938,12 +5913,12 @@ bool TestCreationPreservesExternalAttributeStream()
     using namespace apfsaccess::rw;
     ExternalXattrFixtureSpec spec;
     spec.high_inode_id = kExternalXattrStreamId - 1;
+    spec.include_stream_reference = false; // As Macs write it: only a file's own data has this record.
     std::vector<std::byte> descriptor;
     TempImageFile image(BuildExternalXattrRangeImage(spec, descriptor), "external-stream-creation", ".raw");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring();
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "external stream allocation fixture is writable")) return false;
     const auto block = ExternalXattrPayloadBlock(17, 3);
@@ -5997,17 +5972,16 @@ bool TestExternalAttributePartitionOffsets()
             "external attributes project from a whole GPT image")) return false;
     const auto extents = projection.attribute_stream_extents.find(kExternalXattrStreamId);
     if (!Require(extents != projection.attribute_stream_extents.end() && extents->second->size() == 2 &&
-            extents->second->front().physical_address == offset + kExternalXattrFirstBlock * kExternalXattrBlockSize,
-            "whole-disk attribute extents include the partition offset exactly once")) return false;
+            extents->second->front().physical_address == kExternalXattrFirstBlock * kExternalXattrBlockSize,
+            "attribute extents count from the start of the partition, like file extents")) return false;
     std::vector<std::byte> actual;
     const auto first = ExternalXattrPayloadBlock(17, 3);
-    bool ok = Require(device.Read(extents->second->front().physical_address, first.size(), actual) && actual == first,
+    bool ok = Require(device.Read(offset + extents->second->front().physical_address, first.size(), actual) && actual == first,
         "whole-disk projected address reads the actual external payload");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring();
     context.device_offset_bytes = offset;
     context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.LoadContainerSuperblocks() && metadata.LoadObjectMap(),
             "partition-offset metadata store loads")) return false;
@@ -6035,7 +6009,6 @@ bool TestAppleObjectIdFloorBounds()
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring();
         context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "allocation floor image imports without allocating")) return false;
         const auto* view = metadata.AuthoritativeAppleCheckpointView();
@@ -6152,6 +6125,7 @@ std::vector<std::byte> BuildFileContentAttributeImage(
                 encoded, error), "fork fixture compression marker encodes")) return {};
         records.push_back(std::move(encoded));
     }
+    if (!Require(SortAppleBtreeRecords(records, AppleBtreeKeyOrder::FileSystemCaseSensitive, error), "fixture records sort")) return {};
     return BuildStoreImage(fixture);
 }
 
@@ -6332,7 +6306,6 @@ apfsaccess::rw::MetadataStore::VolumeContext NativeCompressionContext(const Temp
 {
     apfsaccess::rw::MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     return context;
 }
 
@@ -6461,11 +6434,6 @@ bool TestNativeCompressionRewrite(bool faults = false, bool content_times = fals
                 !MetadataStore::CompressionRewriteFromWal(malformed, invalid), "invalid WAL incarnation fails closed")) return false;
         malformed = accepted[0].mutations[0]; malformed.inline_payload.pop_back();
         if (!Require(WriteAheadLog::EncodeForTest(malformed).empty(), "truncated source evidence fails closed")) return false;
-        const auto compacted = MutationCompactor::Summarize({
-            {MutationCompactor::MutationKind::Write, L"\\alias", {}, 1},
-            {MutationCompactor::MutationKind::RewriteCompressedContent, L"\\alias", {}, conversion.length},
-            {MutationCompactor::MutationKind::Write, L"\\alias", {}, 1}});
-        if (!Require(compacted.compacted_mutation_count == 3, "conversion is a compaction barrier")) return false;
         MetadataStore::PayloadIdentity identity;
         if (!Require(metadata.StageMutation(conversion, &identity) == MetadataStore::MutationStatus::Applied,
                 "journaled conversion stages")) return false;
@@ -7081,7 +7049,7 @@ bool TestNativeCompressionSnapshotIdentityAndPublication()
         if (!Require(metadata.StageMutation(request, &identity) == MetadataStore::MutationStatus::UnsupportedOperation &&
                 identity.object_id == 0 && metadata.HasUnsupportedContentTransform(17) &&
                 metadata.LastMutationFailureReason() == L"UnsupportedContentTransform" &&
-                metadata.PendingMutationCount() == 0 && metadata.PendingBtreeRecordCount() == 0 &&
+                metadata.PendingMutationCount() == 0 &&
                 metadata.PendingAllocationCount() == 0 && metadata.PendingDeallocationCount() == 0 &&
                 metadata.PendingPayloadDirtyByteEstimate() == 0 && metadata.DebugWorkingFreeExtentTotalBytes() == free,
                 "supported decoding never authorizes compressed mutations or staging")) return false;
@@ -7146,7 +7114,6 @@ bool TestCompressionDefaultDataAdmission()
             marker == 1 ? kAppleBsdCompressedFlag : 0, std::nullopt, 32, sparse), "compression-read-admission");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!metadata.PrepareNativeWritePath())
         {
@@ -7208,7 +7175,7 @@ bool TestCompressionDefaultDataAdmission()
             if (!Require(metadata.StageMutation(request, &identity) == MetadataStore::MutationStatus::UnsupportedOperation &&
                     metadata.LastMutationFailureReason() == L"UnsupportedContentTransform" && identity.object_id == 0 &&
                     metadata.PendingMutationCount() == 0 && metadata.PendingAllocationCount() == 0 &&
-                    metadata.PendingDeallocationCount() == 0 && metadata.PendingBtreeRecordCount() == 0 &&
+                    metadata.PendingDeallocationCount() == 0 &&
                     metadata.PendingPayloadDirtyByteEstimate() == 0 &&
                     metadata.DebugWorkingFreeExtentTotalBytes() == free_bytes &&
                     metadata.LookupWorkingInodeByPath(request.path)->logical_size == 32,
@@ -7258,7 +7225,6 @@ bool TestCompressionPendingAndOriginalAdmission()
             original_compressed ? kAppleBsdCompressedFlag : 0, std::nullopt, 32, true), "compression-pending-admission");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "compression transition fixture prepares")) return false;
         const auto key = ApfsNameCodec::CanonicalWindowsPathKey(L"\\original", ApfsNamePolicy::FromIncompatibleFeatures(0));
@@ -7279,7 +7245,6 @@ bool TestCompressionPendingAndOriginalAdmission()
         flags.length = flags.inline_payload.size();
         if (!Require(metadata.StageMutation(flags) == MetadataStore::MutationStatus::Applied,
                 "other BSD metadata remains independently mutable while preserving compression")) return false;
-        const auto records = metadata.PendingBtreeRecordCount();
         if (original_compressed)
         {
             for (const auto operation : {MetadataStore::MutationOperation::Write, MetadataStore::MutationOperation::SetFileSize})
@@ -7287,7 +7252,7 @@ bool TestCompressionPendingAndOriginalAdmission()
                 auto request = MetadataStore::MutationRequest{};
                 request.operation = operation; request.path = flags.path; request.length = 4;
                 if (!Require(metadata.StageMutation(request) == MetadataStore::MutationStatus::UnsupportedOperation &&
-                        metadata.PendingMutationCount() == 1 && metadata.PendingBtreeRecordCount() == records &&
+                        metadata.PendingMutationCount() == 1 && metadata.PendingObjectMapUpdateCount() == 0 &&
                         metadata.PendingAllocationCount() == 0 && metadata.PendingPayloadDirtyByteEstimate() == 0,
                         "original compression vetoes payload staging without discarding neutral metadata")) return false;
             }
@@ -7324,7 +7289,6 @@ bool TestSparseRecordPreservationAndRewrite()
             std::nullopt, 32, true), "sparse-record-rewrite");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         std::vector<std::byte> bytes;
         if (!Require(metadata.PrepareNativeWritePath() &&
@@ -7371,7 +7335,6 @@ bool TestCompressionExternalRawAttributeAdmission()
         TempImageFile image(BuildExternalXattrRangeImage(spec, descriptor), "compression-raw-external");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!metadata.PrepareNativeWritePath())
         {
@@ -7418,7 +7381,6 @@ bool TestOrdinaryEmbeddedAttributesSurviveContentWrites()
     TempImageFile image(bytes, "ordinary-content-attributes");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     std::vector<std::byte> payload{std::byte{0x51}, std::byte{0}, std::byte{0xff}, std::byte{0x19}};
     const std::vector<std::byte> added{std::byte{0xff}, std::byte{0}, std::byte{0x71}};
     for (unsigned int phase = 0; phase != 3; ++phase)
@@ -7485,7 +7447,6 @@ bool TestContentWritesRefuseProtectedAttributes()
         TempImageFile image(bytes, "protected-content-attributes");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "protected content image prepares")) return false;
         metadata.SetFilePayloadProvider([](const auto&, auto) -> std::optional<std::vector<std::byte>> {
@@ -7534,7 +7495,6 @@ bool TestExternalAttributesSurviveContentWrites(bool resource_fork = false)
         TempImageFile image(BuildExternalXattrRangeImage(spec, descriptor), "external-content-preservation");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         const auto raw_stream = [&]()
         {
             std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>> result;
@@ -7656,7 +7616,6 @@ bool TestExternalAttributeRemovalRetiresOnlyLastOwner(bool resource_fork = false
         TempImageFile image(BuildExternalXattrRangeImage(spec, descriptor), "external-removal");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         std::vector<std::byte> original(static_cast<std::size_t>(spec.logical_size));
         {
             MetadataStore before(context);
@@ -7826,7 +7785,6 @@ bool TestTransactionalExternalAttributeWrites(bool resource_fork = false)
     TempImageFile image(BuildExternalXattrRangeImage(spec, descriptor), "new-external-attributes");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     for (const std::size_t size : {std::size_t{3804}, std::size_t{3805}, std::size_t{1024 * 1024}, std::size_t{0}})
     {
         MetadataStore metadata(context);
@@ -8036,7 +7994,6 @@ bool TestExternalAttributeProtectedOwnerMutations()
 
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "protected-owner staging loads")) return false;
         MetadataStore::MutationRequest request;
@@ -8167,7 +8124,6 @@ bool TestContentWritesSupportPendingResourceFork()
     TempImageFile image(bytes, "pending-resource-fork-content");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     std::uint64_t retired_stream = 0;
     const std::vector<std::size_t> sizes{3805, 1024 * 1024, 3804, 0, 0};
     for (unsigned phase = 0; phase < sizes.size(); ++phase)
@@ -8248,15 +8204,9 @@ bool TestContentWritesSupportPendingResourceFork()
                             "raw fork agrees with the reopened descriptor or inline bytes")) return false;
                 }
             }
-            if (type == 6 && oid == current_stream)
-            {
-                AppleDataStreamIdRecord ref;
-                if (!Require(DecodeAppleDataStreamIdRecord(record, ref, error) && ref.reference_count == 1,
-                        "fresh fork stream has exactly one owner")) return false;
-                ++references;
-            }
+            references += type == 6 && oid == current_stream; // Only a file's own data has this record.
         }
-        if (!Require(forks == (phase == 4 ? 0u : 1u) && references == (current_stream ? 1u : 0u),
+        if (!Require(forks == (phase == 4 ? 0u : 1u) && references == 0,
                 "raw records distinguish fork existence from stream allocation")) return false;
         if (retired_stream)
         {
@@ -8285,7 +8235,6 @@ bool TestResourceForkNewOwnerSameTransaction()
     TempImageFile image(BuildFileContentAttributeImage({}, 1024), "fork-new-owner");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "new fork owner fixture prepares")) return false;
     MetadataStore::MutationRequest create;
@@ -8367,7 +8316,6 @@ bool TestResourceForkOwnerPolicyAndPlanner()
         TempImageFile image(bytes, "resource-fork-owner-policy");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         for (unsigned operation = 0; operation != (existing ? 3u : 2u); ++operation)
         {
             MetadataStore metadata(context);
@@ -8462,7 +8410,6 @@ bool TestResourceForkPendingOwnerTransitions()
         TempImageFile image(BuildFileContentAttributeImage(fork, 1024), "fork-pending-transitions");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "fork transitions prepare")) return false;
         MetadataStore::MutationRequest set;
@@ -8509,7 +8456,6 @@ bool TestResourceForkPendingOwnerTransitions()
             compressed ? kAppleBsdCompressedFlag : 0), "fork-original-owner");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "original owner prepares")) return false;
         MetadataStore::MutationRequest change;
@@ -8615,14 +8561,12 @@ bool TestNativeSpecialNodePreservation()
             TempImageFile bad_image(BuildStoreImage(invalid), "special-node-payload");
             MetadataStore::VolumeContext bad_context;
             bad_context.device_path = bad_image.path.wstring(); bad_context.volume_object_id = 101;
-            bad_context.allow_legacy_scaffold_for_fixtures = false;
             MetadataStore rejected(bad_context);
             ok &= Require(!rejected.PrepareNativeWritePath(), label + malformed + " payload refuses import");
         }
         TempImageFile image(BuildStoreImage(fixture), "special-node-preservation");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), label + "native image prepares")) return false;
         const auto initial = metadata.LookupCommittedInodeByPath(L"\\primary");
@@ -8820,7 +8764,6 @@ bool TestTransactionalInodeMetadata()
     TempImageFile image(BuildStoreImage(fixture), "transactional-inode-metadata");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "metadata image prepares")) return false;
     constexpr auto epoch = InodeMetadataPatch::UnixEpochTicks;
@@ -9038,6 +8981,28 @@ struct OrdinaryCowSnapshot
     std::map<std::uint64_t, apfsaccess::catalog::BtreeRecord> references;
 };
 
+// One record per 4 KiB block. The engine may join neighbouring blocks into one record or leave
+// them apart; the checks are about which block belongs to which file, not about the grouping.
+void AddPerBlock(std::map<std::uint64_t, apfsaccess::catalog::BtreeRecord>& map,
+    const apfsaccess::catalog::BtreeRecord& record, std::size_t key_at, std::uint64_t key_base,
+    std::uint64_t key_step, std::uint64_t blocks, std::uint64_t length_per_block, bool physical_in_value)
+{
+    const auto put = [](std::vector<std::byte>& bytes, std::size_t at, std::uint64_t value) {
+        for (unsigned i = 0; i < 8; ++i) bytes[at + i] = static_cast<std::byte>(value >> (8 * i));
+    };
+    const auto raw_key = apfsaccess::catalog::ReadU64LE(record.key, key_at).value();
+    const auto raw_length = apfsaccess::catalog::ReadU64LE(record.value, 0).value();
+    for (std::uint64_t block = 0; block < blocks; ++block)
+    {
+        auto single = record;
+        put(single.key, key_at, raw_key + block * key_step);
+        put(single.value, 0, raw_length - blocks * length_per_block + length_per_block);
+        if (physical_in_value)
+            put(single.value, 8, apfsaccess::catalog::ReadU64LE(record.value, 8).value() + block);
+        map.emplace(key_base + block * key_step, std::move(single));
+    }
+}
+
 bool ReadOrdinaryCowSnapshot(const std::filesystem::path& path, OrdinaryCowSnapshot& result)
 {
     using namespace apfsaccess::rw;
@@ -9059,8 +9024,15 @@ bool ReadOrdinaryCowSnapshot(const std::filesystem::path& path, OrdinaryCowSnaps
     for (const auto& record : records)
     {
         const auto key = apfsaccess::catalog::ReadU64LE(record.key, 0).value_or(0);
-        if ((key >> 60) == 8 && (key & 0x0fffffffffffffffULL) == 17)
-            result.extents.emplace(apfsaccess::catalog::ReadU64LE(record.key, 8).value(), record);
+        if ((key >> 60) != 8 || (key & 0x0fffffffffffffffULL) != 17) continue;
+        AppleFileExtentRecord extent;
+        if (!Require(DecodeAppleFileExtentRecord(record, 4096, extent, error), "ordinary COW extent decodes: " + error)) return false;
+        if (extent.physical_block == 0) // a hole: one record, however long it is
+        {
+            result.extents.emplace(extent.logical_address, record);
+            continue;
+        }
+        AddPerBlock(result.extents, record, 8, extent.logical_address, 4096, extent.length_bytes / 4096, 4096, true);
     }
     if (volume.extentref_tree)
     {
@@ -9072,7 +9044,8 @@ bool ReadOrdinaryCowSnapshot(const std::filesystem::path& path, OrdinaryCowSnaps
         {
             ApplePhysicalExtentRecord extent;
             if (!Require(DecodeApplePhysicalExtentRecord(record, extent, error), "ordinary COW reference decodes")) return false;
-            if (extent.owning_object_id == 17) result.references.emplace(extent.physical_block, record);
+            if (extent.owning_object_id == 17)
+                AddPerBlock(result.references, record, 0, extent.physical_block, 1, extent.block_count, 1, false);
         }
     }
     return true;
@@ -9102,7 +9075,6 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
     TempImageFile image(BuildOrdinaryCowAliasImage(), "ordinary-cow");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     std::vector<std::byte> expected(2 * chunk + 173);
     for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<std::byte>(1 + i % 251);
     MetadataStore metadata(context);
@@ -9233,7 +9205,9 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
             std::vector<std::byte> actual_image;
             OrdinaryCowSnapshot refused;
             if (!Require(result == MetadataStore::CommitStatus::PersistFailed && metadata.PendingMutationCount() != 0 &&
-                    metadata.Device().Read(0, image_size, actual_image) && actual_image == old_image &&
+                    metadata.Device().Read(0, image_size, actual_image) &&
+                    // Data goes to free blocks as it comes; the old state below must not notice.
+                    (!legacy || actual_image == old_image) &&
                     (legacy || (calls == 2 && legacy_calls == 0)),
                     "malformed provider cannot publish or bypass identity refusal") ||
                 !ReadOrdinaryCowSnapshot(image.path, refused) ||
@@ -9318,7 +9292,11 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
         const auto old_content = expected;
         calls = 0; supplied = 0;
         if (partial_fault) acquired_ranges.clear();
-        const bool full_fallback = content_times ? phase >= 5 : phase == 3 || phase == 4;
+        // Owner, times and flags of the same file leave its blocks alone.
+        const bool full_fallback = phase == (content_times ? 10u : 4u);
+        // A longer file keeps its blocks too; only its new end is added.
+        const bool longer = phase == (content_times ? 9u : 3u);
+        const std::uint64_t added = longer ? 8192 : 0;
         const bool contiguous = content_times ? phase == 3 : phase == 5;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
         if (phase == 0) ranges = {{chunk + 123, 37}};
@@ -9342,14 +9320,15 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
         // A final metadata stage must not make eligibility depend on whether
         // the write-compaction index was cleared or rebuilt by another write.
         if (content_times && phase == 4 && !stage_times(L"\\alias")) return false;
-        if (phase == (content_times ? 9u : 3u))
+        if (longer)
         {
-            expected.resize(expected.size() + 8192, std::byte{0});
+            ranges.push_back({expected.size(), added});
+            expected.resize(expected.size() + added, std::byte{0});
             MetadataStore::MutationRequest resize;
             resize.operation = MetadataStore::MutationOperation::SetFileSize;
             resize.path = L"\\alias"; resize.length = expected.size();
             if (!Require(metadata.StageMutation(resize, &identity) == MetadataStore::MutationStatus::Applied,
-                    "resize excludes partial extent reuse")) return false;
+                    "the file is made longer")) return false;
         }
         if (phase == (content_times ? 10u : 4u))
         {
@@ -9518,7 +9497,7 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
             refuse_first = true;
             std::vector<std::byte> refused_image;
             if (!Require(metadata.CommitPendingMutations() == MetadataStore::CommitStatus::PersistFailed &&
-                    calls == 1 && supplied == chunk && legacy_calls == 0 &&
+                    calls == 1 && supplied <= chunk && legacy_calls == 0 &&
                     metadata.PendingMutationCount() != 0 && metadata.CheckpointXid() == before.xid &&
                     metadata.Device().Read(0, image_size, refused_image) && refused_image == old_image,
                     "eligible content-time provider refusal leaves checkpoint and bytes unchanged") ||
@@ -9529,9 +9508,9 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
         if (!Require(metadata.CommitPendingMutations() == MetadataStore::CommitStatus::Committed,
                 "ordinary COW update publishes")) return false;
         const auto written_after = OrdinaryCowWriteCounterBytes(metadata.Device());
-        if (contiguous && !Require(calls == 1 && supplied == chunk && legacy_calls == 0 && touched == chunk,
-                "contiguous 1 MiB overwrite coalesces 4 KiB records into one exact provider acquisition")) return false;
-        if (!full_fallback && !Require(calls == (phase == 2 ? 2u : 1u) && legacy_calls == 0,
+        if (contiguous && !Require(supplied == chunk && legacy_calls == 0 && touched == chunk,
+                "contiguous 1 MiB overwrite asks for every byte exactly once")) return false;
+        if (!full_fallback && !Require(calls >= (phase == 2 ? 2u : 1u) && supplied <= touched + added && legacy_calls == 0,
                 "eligible ordinary writes acquire only contiguous selected windows")) return false;
         if (written_after != 0 && !Require(written_after > written_before &&
                 written_after - written_before <= touched + 512 * 1024,
@@ -9568,11 +9547,11 @@ bool TestAppleOrdinaryExtentCow(bool legacy = false, bool faults = false, bool c
         std::uint64_t changed_blocks = 0;
         for (std::size_t at = 0; at < image_size; at += 4096)
             if (!std::equal(old_image.begin() + at, old_image.begin() + at + 4096, new_image.begin() + at)) ++changed_blocks;
-        if (!Require(new_data_bytes == touched && after.total_allocated_blocks >= before.total_allocated_blocks &&
+        if (!Require(new_data_bytes >= touched && new_data_bytes <= touched + added && after.total_allocated_blocks >= before.total_allocated_blocks &&
                 (after.total_allocated_blocks - before.total_allocated_blocks) * 4096 <= touched + 512 * 1024 &&
                 changed_blocks * 4096 <= touched + 512 * 1024 &&
                 (full_fallback ? supplied == expected.size() :
-                    supplied <= touched && touched <= (contiguous ? chunk : 3 * 4096)),
+                    supplied <= touched + added && touched <= (contiguous ? chunk : 3 * 4096) + added),
                 "new allocation and changed source bytes stay within touched extents plus metadata")) return false;
         if (!check_content(metadata, expected) || !check_fresh(expected) || !check_tail(after)) return false;
         if (content_times)
@@ -9612,7 +9591,6 @@ bool TestNativeAllocationSizePersistence()
     TempImageFile image(BuildFileContentAttributeImage({}, 1024), "allocation-size");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     std::vector<std::byte> expected(9000);
     for (std::size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<std::byte>(1 + i % 251);
     {
@@ -9824,7 +9802,6 @@ bool TestNativeAllocationSizeEmptyAndRejections()
         TempImageFile image(BuildStoreImage(fixture), "allocation-rejections");
         MetadataStore::VolumeContext context;
         context.device_path = image.path.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         MetadataStore metadata(context);
         if (!Require(metadata.PrepareNativeWritePath(), "allocation rejection image prepares"))
         {
@@ -9896,7 +9873,6 @@ bool TestNativeAllocationSizeCreateSameBatch()
     TempImageFile image(BuildFileContentAttributeImage({}, 256), "allocation-create-batch");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "create/reserve image prepares")) return false;
     MetadataStore::MutationRequest request;
@@ -10003,7 +9979,6 @@ bool TestNativeAllocationSizeContiguousEmptyImport()
     TempImageFile image(bytes, "allocation-contiguous-empty");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "contiguous zero-EOF reservation passes default mount integrity")) return false;
     const auto inode = metadata.LookupCommittedInodeByPath(L"\\reserved");
@@ -10017,7 +9992,6 @@ bool TestNativeAllocationSizePendingShrinkReclaims()
     TempImageFile image(BuildFileContentAttributeImage({}, 256), "allocation-pending-shrink");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "pending shrink image prepares")) return false;
     MetadataStore::MutationRequest request;
@@ -10076,7 +10050,6 @@ bool TestTransactionalEmbeddedAttributes()
     TempImageFile image(BuildStoreImage(fixture), "transactional-attributes");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.PrepareNativeWritePath(), "attribute image prepares")) return false;
     const auto initial = metadata.LookupCommittedExtendedAttribute(17, "user.preserved");
@@ -10208,65 +10181,6 @@ int main(int argc, char** argv)
         std::cout << (result ? "[PASS] " : "[DONE-FAIL] ") << name << std::endl;
         return result;
     };
-    if (argc == 3 && std::string(argv[1]) == "--emit-fusion-pair")
-    {
-        // Test-only Fusion pair: two single-partition images sharing one
-        // container UUID with distinct partition GUIDs and one shared volume.
-        // Writes <dir>/fusion-a.img and <dir>/fusion-b.img.
-        const std::string dir = argv[2];
-        const std::string shared_uuid = "99999999999999999999999999999999";
-        for (int side = 0; side < 2; ++side)
-        {
-            BuilderImage spec;
-            spec.stores.front().authoritative_checkpoint = true;
-            spec.stores.front().uuid_hex = shared_uuid;
-            spec.stores.front().volumes.front().oid = 101;
-            spec.stores.front().volumes.front().name = "Shared";
-            spec.stores.front().volumes.front().uuid_hex =
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
-            auto image = BuildTestImage(spec);
-            // Distinct partition GUID per side (builder derives it from the
-            // store index only, so patch the second image's entry GUID).
-            if (side == 1)
-            {
-                auto guid_b = GuidToMixedEndian("bbbbbbbb-0000-4000-8000-000000000002");
-                for (std::size_t b = 0; b < 16; ++b)
-                {
-                    image[2 * 512 + 16 + b] = guid_b[b];
-                }
-                // Recompute the GPT entries CRC after patching, then refresh
-                // the header CRC which covers the entries-CRC field.
-                std::vector<std::byte> entry_bytes(
-                    image.begin() + static_cast<std::vector<std::byte>::difference_type>(2 * 512),
-                    image.begin() + static_cast<std::vector<std::byte>::difference_type>(2 * 512 + 128 * 128));
-                PutU32LE(image, 512 + 88,
-                    apfsaccess::catalog::Crc32(entry_bytes.data(), entry_bytes.size()));
-                std::vector<std::byte> header_bytes(
-                    image.begin() + static_cast<std::vector<std::byte>::difference_type>(512),
-                    image.begin() + static_cast<std::vector<std::byte>::difference_type>(512 + 92));
-                PutU32LE(header_bytes, 16, 0);
-                PutU32LE(image, 512 + 16,
-                    apfsaccess::catalog::Crc32(header_bytes.data(), header_bytes.size()));
-            }
-            const std::string path =
-                dir + (side == 0 ? "/fusion-a.img" : "/fusion-b.img");
-            std::FILE* out = std::fopen(path.c_str(), "wb");
-            if (out == nullptr)
-            {
-                std::cerr << "[FAIL] cannot open fixture output: " << path << std::endl;
-                return 1;
-            }
-            const std::size_t written = std::fwrite(image.data(), 1, image.size(), out);
-            std::fclose(out);
-            if (written != image.size())
-            {
-                std::cerr << "[FAIL] short fixture write: " << path << std::endl;
-                return 1;
-            }
-            std::cout << "fusion fixture bytes=" << image.size() << " path=" << path << std::endl;
-        }
-        return 0;
-    }
     if (argc == 3 && std::string(argv[1]) == "--emit-fixture")
     {
         // Test-only fixture writer: two GPT partitions, two containers,

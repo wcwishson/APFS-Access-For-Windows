@@ -50,7 +50,6 @@ std::unique_ptr<Owner> OpenOwner(const std::filesystem::path& path, Tx* journal 
         ContainerVolumeSession session; session.volume_object_id = oid;
         session.container_uuid_hex = owner->ContainerUuidHex(); session.requested_write = true;
         session.use_canonical_transaction = true; session.recovery_identity = "unchanged-owner-" + std::to_string(oid);
-        session.metadata_context.allow_legacy_scaffold_for_fixtures = false;
         Check(owner->MountVolume(session, error), "mount native image session: " + error);
         VolumeCheckpointPins pins; pins.volume_object_id = oid;
         if (oid == 101 && journal)

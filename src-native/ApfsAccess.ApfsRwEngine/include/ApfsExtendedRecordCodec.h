@@ -13,6 +13,16 @@ namespace apfsaccess::rw
 constexpr std::uint32_t kAppleBsdCompressedFlag = 0x00000020;
 constexpr std::uint64_t kAppleInodeSparseFlag = 0x00000200;
 constexpr std::uint64_t kAppleInodeHasUncompressedSize = 0x00040000;
+// Apple sets exactly one of these on every inode (apfsck checks it).
+constexpr std::uint64_t kAppleInodeHasResourceFork = 0x00004000;
+constexpr std::uint64_t kAppleInodeNoResourceFork = 0x00008000;
+constexpr std::uint64_t kAppleInodeHasSecurityEa = 0x00000040;
+// These follow from the attributes an inode has, so they never make a file special.
+constexpr std::uint64_t kAppleInodeAttributeFlags =
+    kAppleInodeHasResourceFork | kAppleInodeNoResourceFork | kAppleInodeHasSecurityEa;
+// x_flags Apple writes on the primary name and data-stream xfields (apfsck checks both).
+constexpr std::uint8_t kAppleXfieldDoNotCopy = 0x02;
+constexpr std::uint8_t kAppleXfieldSystemField = 0x20;
 constexpr std::uint8_t kAppleInodeSparseBytesField = 13;
 
 // Fork/compression mutation requires an owner-aware policy. These names
@@ -43,23 +53,7 @@ struct AppleSecurityAce
     std::uint32_t rights = 0;
 };
 
-enum class ApplePrincipalKind { Uid, Gid, Owner, Group, Everybody, Nobody };
-
-struct AppleSecurityPrincipal
-{
-    ApplePrincipalKind kind = ApplePrincipalKind::Nobody;
-    std::uint32_t id = 0; // Must be zero for symbolic principals.
-};
-
 enum class ProjectedAceKind { Allow, Deny };
-
-struct ProjectedSecurityAce
-{
-    AppleSecurityPrincipal principal;
-    ProjectedAceKind kind = ProjectedAceKind::Allow;
-    std::uint32_t access_mask = 0; // Exact Windows file-specific/standard rights.
-    std::uint8_t ace_flags = 0; // Numeric Windows inheritance flags only.
-};
 
 struct AppleSecurityRecord
 {
@@ -84,18 +78,6 @@ class ApfsExtendedRecordCodec
 public:
     [[nodiscard]] static bool DecodeDataStream(const AppleExtendedField& field,
         AppleDataStreamRecord& out_stream, std::string& out_error);
-    // Bounded semantic projection only; false means unsupported, with output unchanged.
-    // No SID resolution, generic-right expansion, ownership policy or ACL rewriting.
-    [[nodiscard]] static bool DecodeSecurityPrincipal(
-        const std::array<std::byte, 16>& guid, AppleSecurityPrincipal& out_principal,
-        std::string& out_error);
-    [[nodiscard]] static bool EncodeSecurityPrincipal(
-        const AppleSecurityPrincipal& principal, std::array<std::byte, 16>& out_guid,
-        std::string& out_error);
-    [[nodiscard]] static bool ProjectSecurityAce(
-        const AppleSecurityAce& ace, ProjectedSecurityAce& out_ace, std::string& out_error);
-    [[nodiscard]] static bool UnprojectSecurityAce(
-        const ProjectedSecurityAce& ace, AppleSecurityAce& out_ace, std::string& out_error);
 
     // Structural com.apple.system.Security codec only: no permission or capability decisions.
     // Exactly 44 + 24 * count bytes, count <= 128; NOACL is distinct from an empty ACL.

@@ -1,4 +1,4 @@
-#include "../src/VolumePhysicalInstanceInternal.h"
+#include "../src/VolumePhysicalHostDisks.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -38,6 +38,22 @@ int wmain(int argc, wchar_t** argv)
         number.PartitionNumber = 0; Check(!WholeDisk(number, sizeof(number), 41));
         Check(!WholeDisk(number, sizeof(number) - 1, 42)); Check(!WholeDisk(number, sizeof(number) + 1, 42));
         number.DeviceType = FILE_DEVICE_CD_ROM; Check(!WholeDisk(number, sizeof(number), 42));
+        const std::wstring interface_id = L"#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+        for (const auto* good : {L"\\\\?\\usbstor#disk&ven_fictional&prod_storage&rev_1#serial42&0", L"\\\\?\\scsi#disk&ven_&prod_fictional_ssd#5&2a&0&000000",
+                L"\\\\?\\scsi#disk&ven_nvme&prod_fictional_nvme#5&1b&0&000000", L"\\\\?\\SD#DISK&FICTIONAL#1&0"}) Check(IsDiskInterface(good + interface_id));
+        for (const auto* bad : {L"\\\\.\\PhysicalDrive42", L"\\\\?\\scsi#disk", L"\\\\?\\scsi#disk#a#b", L"\\\\?\\scsi#disk\\file#a", L"\\\\?\\#disk#a", L"scsi#disk#a"})
+            Check(!IsDiskInterface(bad + interface_id));
+        Check(!IsDiskInterface(L"\\\\?\\scsi#disk#a") && !IsDiskInterface(L"\\\\?\\scsi#disk#a#{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}"));
+        using namespace apfsaccess::rw::physical_host;
+        const HostDisks host{{0, 3}, {4}, {5}};
+        Check(Refusal(host, 0).starts_with("VolumePhysicalWindowsDisk:") && Refusal(host, 3).starts_with("VolumePhysicalWindowsDisk:"));
+        Check(Refusal(host, 4).starts_with("VolumePhysicalPageFileDisk:") && Refusal(host, 5).starts_with("VolumePhysicalProgramDisk:") && Refusal(host, 1).empty());
+        Check(VolumeDevice(L"\\Device\\HarddiskVolume3\\pagefile.sys") == L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume3" &&
+            VolumeDevice(L"\\Device\\HarddiskVolume1") == L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1");
+        Check(VolumeDevice(L"\\??\\D:\\pagefile.sys") == L"\\\\.\\D:" && VolumeDevice(L"C:\\Windows") == L"\\\\.\\C:");
+        for (const auto* bad : {L"", L"C", L"C:relative", L"1:\\x", L"\\\\server\\share\\x", L"\\Device\\", L"\\Device\\\\x"}) Check(VolumeDevice(bad).empty());
+        // This PC's own answer: Windows always runs from some disk, and that disk is refused.
+        HostDisks current; Check(LoadHostDisks(current) && !current.windows.empty() && !Refusal(current, current.windows.front()).empty());
         std::cout << "PASS checks=" << checks << " metadataQueries=0 diskOpens=0 deviceIo=0\n"; return 0;
     } catch (const std::exception& error) { std::cerr << "FAIL checks=" << checks << ' ' << error.what() << '\n'; return 1; }
 }

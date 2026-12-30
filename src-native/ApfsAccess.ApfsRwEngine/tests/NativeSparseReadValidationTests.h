@@ -142,7 +142,6 @@ bool RequireNativeSparseReadRejected(NativeSparseReadFixture kind, const std::st
         label + ": malformed content fails and clears the read projection");
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.LoadContainerSuperblocks(), label + ": container remains readable")) return false;
     const bool imported = metadata.LoadObjectMap();
@@ -202,7 +201,6 @@ bool RequireNativeSparseReadAccepted(NativeSparseReadFixture kind, std::uint64_t
         !Require(eof > fixture.size(), "huge logical hole exceeds actual image capacity")) return false;
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.LoadContainerSuperblocks() && metadata.LoadObjectMap(),
             "valid sparse/ordinary metadata imports without writer preflight")) return false;
@@ -246,7 +244,6 @@ bool TestNativeSparseReadCompatibleMetadata()
     NativeSparseImage image(fixture);
     MetadataStore::VolumeContext context;
     context.device_path = image.path.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     MetadataStore metadata(context);
     if (!Require(metadata.LoadContainerSuperblocks() && metadata.LoadObjectMap(),
             "compressed zero-dstream metadata still imports")) return false;

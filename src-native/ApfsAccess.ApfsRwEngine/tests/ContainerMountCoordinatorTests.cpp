@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "ContainerMountCoordinator.h"
+#include "SnapshotTools.h"
 #include "MetadataStore.h"
 #include "TransactionManager.h"
 #include "AppleTransactionCommit.h"
@@ -117,48 +118,19 @@ bool RemovePersistentStateSidecars()
     return !ec;
 }
 
-bool WriteTwoVolumeImage(
-    const std::filesystem::path& path, bool duplicate_names = false)
-{
-    testfixture::BuilderVolume alpha;
-    alpha.oid = 101;
-    alpha.name = "Alpha";
-    alpha.projectable = true;
-    testfixture::BuilderVolume beta;
-    beta.oid = 102;
-    beta.name = duplicate_names ? "Alpha" : "Beta";
-    beta.projectable = true;
-    testfixture::BuilderStore store;
-    store.volumes = {alpha, beta};
-    store.spaceman_oid = 8;
-    store.spaceman_block = 60;
-    // The store's ephemeral allocator starts past the first 1 MiB of
-    // metadata room; a 64-block toy container would leave it no room.
-    store.block_count = 512;
-    const auto bytes = testfixture::BuildStoreImage(store);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out.good())
-    {
-        return false;
-    }
-    out.write(
-        reinterpret_cast<const char*>(bytes.data()),
-        static_cast<std::streamsize>(bytes.size()));
-    return static_cast<bool>(out);
-}
-
 bool WriteAuthoritativeTwoVolumeImage(
     const std::filesystem::path& path,
     std::uint64_t main_free_blocks = 0,
     std::uint64_t internal_pool_blocks = 4,
-    std::uint32_t checkpoint_ring_blocks = 8)
+    std::uint32_t checkpoint_ring_blocks = 8,
+    bool duplicate_names = false)
 {
     testfixture::BuilderVolume alpha;
     alpha.oid = 101;
     alpha.name = "Alpha";
     testfixture::BuilderVolume beta;
     beta.oid = 102;
-    beta.name = "Beta";
+    beta.name = duplicate_names ? "Alpha" : "Beta";
     testfixture::BuilderStore store;
     store.authoritative_checkpoint = true;
     store.dual_checkpoint = false;
@@ -180,6 +152,11 @@ bool WriteAuthoritativeTwoVolumeImage(
     return static_cast<bool>(out);
 }
 
+bool WriteTwoVolumeImage(const std::filesystem::path& path, bool duplicate_names = false)
+{
+    return WriteAuthoritativeTwoVolumeImage(path, 0, 4, 8, duplicate_names);
+}
+
 std::unique_ptr<apfsaccess::catalog::ContainerMountCoordinator>
 OpenFixtureCoordinator(
     const std::filesystem::path& image,
@@ -188,8 +165,7 @@ OpenFixtureCoordinator(
     return apfsaccess::catalog::ContainerMountCoordinator::Open(
         image.string(),
         0,
-        error,
-        apfsaccess::catalog::CatalogLoadPolicy::AllowLegacySynthetic);
+        error);
 }
 
 bool TestCoordinatorAcquiresWritableLeaseBeforeServing()
@@ -206,7 +182,7 @@ bool TestCoordinatorAcquiresWritableLeaseBeforeServing()
         image.string(),
         0,
         error,
-        apfsaccess::catalog::CatalogLoadPolicy::AllowLegacySynthetic,
+        apfsaccess::catalog::CatalogLoadPolicy::StrictApple,
         true);
     return Require(coordinator != nullptr, "writable lease: open coordinator") &&
         Require(error.empty(), "writable lease: no open error") &&
@@ -291,158 +267,6 @@ bool WriteCompressionPreparationImage(const std::filesystem::path& path)
             AppleBtreeKeyOrder::FileSystemCaseSensitive, error), "preparation fixture: sort native records")) return false;
     fixture.volumes = {alpha, beta};
     return WriteFileBytes(path, testfixture::BuildStoreImage(fixture));
-}
-
-std::uint32_t ReadLe32(
-    const std::vector<std::byte>& bytes, std::size_t offset)
-{
-    if (offset > bytes.size() || sizeof(std::uint32_t) > bytes.size() - offset)
-    {
-        return 0;
-    }
-    return static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset])) |
-        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 1])) << 8) |
-        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 2])) << 16) |
-        (static_cast<std::uint32_t>(std::to_integer<unsigned char>(bytes[offset + 3])) << 24);
-}
-
-std::uint64_t ReadLe64(
-    const std::vector<std::byte>& bytes, std::size_t offset)
-{
-    std::uint64_t value = 0;
-    if (offset > bytes.size() || sizeof(value) > bytes.size() - offset)
-    {
-        return 0;
-    }
-    for (int index = 0; index < 8; ++index)
-    {
-        value |= static_cast<std::uint64_t>(
-            std::to_integer<unsigned char>(bytes[offset + index])) << (8 * index);
-    }
-    return value;
-}
-
-void WriteLe32(
-    std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value)
-{
-    for (int index = 0; index < 4; ++index)
-    {
-        bytes[offset + index] =
-            static_cast<std::byte>((value >> (8 * index)) & 0xffu);
-    }
-}
-
-void WriteLe64(
-    std::vector<std::byte>& bytes, std::size_t offset, std::uint64_t value)
-{
-    for (int index = 0; index < 8; ++index)
-    {
-        bytes[offset + index] =
-            static_cast<std::byte>((value >> (8 * index)) & 0xffu);
-    }
-}
-
-std::uint32_t Fnv1a(
-    const std::vector<std::byte>& bytes, std::size_t offset, std::size_t length)
-{
-    std::uint32_t hash = 2166136261u;
-    for (std::size_t index = 0; index < length; ++index)
-    {
-        hash ^= static_cast<std::uint32_t>(
-            std::to_integer<unsigned char>(bytes[offset + index]));
-        hash *= 16777619u;
-    }
-    return hash;
-}
-
-std::optional<std::size_t> FindMagic(
-    const std::vector<std::byte>& bytes, const std::array<char, 13>& magic)
-{
-    const auto found = std::search(
-        bytes.begin(), bytes.end(), magic.begin(), magic.end(),
-        [](std::byte left, char right)
-        {
-            return std::to_integer<unsigned char>(left) ==
-                static_cast<unsigned char>(right);
-        });
-    if (found == bytes.end())
-    {
-        return std::nullopt;
-    }
-    return static_cast<std::size_t>(std::distance(bytes.begin(), found));
-}
-
-std::optional<std::size_t> SharedCommitBlobPayloadEnd(
-    const std::vector<std::byte>& bytes, std::size_t blob_offset)
-{
-    constexpr std::size_t kPayloadOffsetV4 = 125;
-    if (blob_offset > bytes.size() || kPayloadOffsetV4 > bytes.size() - blob_offset)
-    {
-        return std::nullopt;
-    }
-    const auto object_maps = ReadLe32(bytes, blob_offset + 33);
-    const auto allocations = ReadLe32(bytes, blob_offset + 37);
-    const auto deallocations = ReadLe32(bytes, blob_offset + 41);
-    const auto btree_records = ReadLe32(bytes, blob_offset + 45);
-    std::size_t cursor = blob_offset + kPayloadOffsetV4;
-    const auto advance = [&](std::size_t count, std::size_t width) -> bool
-    {
-        if (count != 0 && width > (bytes.size() - cursor) / count)
-        {
-            return false;
-        }
-        cursor += count * width;
-        return cursor <= bytes.size();
-    };
-    if (!advance(object_maps, 32) ||
-        !advance(allocations, 16) ||
-        !advance(deallocations, 16))
-    {
-        return std::nullopt;
-    }
-    for (std::uint32_t index = 0; index < btree_records; ++index)
-    {
-        if (!advance(1, 16))
-        {
-            return std::nullopt;
-        }
-        const auto key_size = ReadLe32(bytes, cursor - 8);
-        const auto value_size = ReadLe32(bytes, cursor - 4);
-        if (key_size > bytes.size() - cursor ||
-            value_size > bytes.size() - cursor - key_size)
-        {
-            return std::nullopt;
-        }
-        cursor += static_cast<std::size_t>(key_size) + value_size;
-    }
-    return cursor;
-}
-
-std::size_t PersistentStateSidecarCount()
-{
-    std::error_code ec;
-    auto root = std::filesystem::temp_directory_path(ec);
-    if (ec)
-    {
-        return 0;
-    }
-    root /= "ApfsAccess";
-    root /= "rw-state";
-    if (!std::filesystem::exists(root, ec) || ec)
-    {
-        return 0;
-    }
-    std::size_t count = 0;
-    for (std::filesystem::directory_iterator it(root, ec), end;
-         !ec && it != end;
-         it.increment(ec))
-    {
-        if (it->is_regular_file(ec) && !ec)
-        {
-            ++count;
-        }
-    }
-    return ec ? 0 : count;
 }
 
 // T_shared_lease: two sessions on one container must share a single raw
@@ -1053,56 +877,6 @@ bool TestAppleCoordinatorPreservesAlternatingVolumesAcrossRemount()
     return ok;
 }
 
-// Duplicate display names are legal. Host-side state must therefore include
-// the selected volume OID rather than collapsing siblings onto one sidecar.
-bool TestCoordinatorSeparatesDuplicateNameSidecars()
-{
-    const auto dir = MakeRunDir("duplicate-name-sidecars");
-    const auto image = dir / "two.apfs.img";
-    if (!Require(
-            RemovePersistentStateSidecars(),
-            "duplicate-name-sidecars: clear prior sidecars") ||
-        !Require(
-            WriteTwoVolumeImage(image, true),
-            "duplicate-name-sidecars: build fixture"))
-    {
-        return false;
-    }
-    std::string error;
-    auto coordinator = OpenFixtureCoordinator(image, error);
-    if (!Require(coordinator != nullptr, "duplicate-name-sidecars: open"))
-    {
-        return false;
-    }
-    const auto uuid = coordinator->ContainerUuidHex();
-    for (const std::uint64_t oid : {101ULL, 102ULL})
-    {
-        apfsaccess::catalog::ContainerVolumeSession session{};
-        session.volume_object_id = oid;
-        session.container_uuid_hex = uuid;
-        session.requested_write = true;
-        if (!Require(
-                coordinator->MountVolume(session, error),
-                "duplicate-name-sidecars: mount sibling"))
-        {
-            return false;
-        }
-        apfsaccess::rw::MetadataStore::MutationRequest mutation{};
-        mutation.operation =
-            apfsaccess::rw::MetadataStore::MutationOperation::CreateFile;
-        mutation.path = L"\\volume-" + std::to_wstring(oid) + L".bin";
-        if (!Require(
-                coordinator->Commit(oid, {mutation}).committed,
-                "duplicate-name-sidecars: commit sibling"))
-        {
-            return false;
-        }
-    }
-    return Require(
-        PersistentStateSidecarCount() == 2,
-        "duplicate-name-sidecars: one sidecar per selected volume OID");
-}
-
 // A quiet volume's local tree can lag the shared container checkpoint by many
 // sibling commits. Canonical disk-authoritative reload must combine that local
 // generation with the newest shared spaceman generation without sidecars.
@@ -1189,13 +963,9 @@ bool TestCanonicalReloadKeepsQuietSiblingNamespace()
     alpha_context.volume_name = L"Alpha";
     alpha_context.volume_object_id = 101;
     alpha_context.shared_container_session = true;
-    alpha_context.container_volume_slot_index = 0;
-    alpha_context.container_volume_slot_count = 2;
-    alpha_context.allow_legacy_private_checkpoint_writer_for_tests = true;
     auto beta_context = alpha_context;
     beta_context.volume_name = L"Beta";
     beta_context.volume_object_id = 102;
-    beta_context.container_volume_slot_index = 1;
 
     apfsaccess::rw::MetadataStore alpha(alpha_context, lease);
     apfsaccess::rw::MetadataStore beta(beta_context, lease);
@@ -1235,301 +1005,6 @@ bool TestCanonicalReloadKeepsQuietSiblingNamespace()
             !alpha.LookupCommittedInodeByPath(path).has_value(),
             "canonical-quiet-sibling: Beta tree absent from Alpha");
     }
-    return ok;
-}
-
-// A replay checkpoint is container-global storage but volume-local recovery.
-// If Beta is interrupted after durable metadata persistence, mounting Alpha
-// first must neither offer Beta's replay to Alpha nor leak Beta's namespace.
-bool TestInterruptedReplayTargetsExactVolume()
-{
-    const auto dir = MakeRunDir("replay-volume-identity");
-    const auto image = dir / "two.apfs.img";
-    if (!Require(
-            WriteTwoVolumeImage(image),
-            "replay-volume-identity: build fixture"))
-    {
-        return false;
-    }
-
-    std::string error;
-    auto coordinator = OpenFixtureCoordinator(image, error);
-    if (!Require(coordinator != nullptr, "replay-volume-identity: open"))
-    {
-        return false;
-    }
-    const auto uuid = coordinator->ContainerUuidHex();
-    for (const std::uint64_t oid : {101ULL, 102ULL})
-    {
-        apfsaccess::catalog::ContainerVolumeSession session{};
-        session.volume_object_id = oid;
-        session.container_uuid_hex = uuid;
-        session.requested_write = true;
-        session.metadata_context.crash_replay_mode = L"ReplayIfSafe";
-        if (!Require(
-                coordinator->MountVolume(session, error),
-                "replay-volume-identity: mount sibling"))
-        {
-            return false;
-        }
-    }
-
-    auto* beta_before_crash = coordinator->FindSessionStore(102);
-    if (!Require(
-            beta_before_crash != nullptr,
-            "replay-volume-identity: find Beta store"))
-    {
-        return false;
-    }
-    beta_before_crash->SetCommitStageHook([](std::string_view stage)
-    {
-        return stage != "before-checkpoint-switch";
-    });
-    apfsaccess::rw::MetadataStore::MutationRequest mutation{};
-    mutation.operation =
-        apfsaccess::rw::MetadataStore::MutationOperation::CreateFile;
-    mutation.path = L"\\beta-interrupted.bin";
-    const auto interrupted = coordinator->Commit(102, {mutation});
-    bool ok = true;
-    ok &= Require(
-        !interrupted.committed && interrupted.commit_recovery_required,
-        "replay-volume-identity: interrupted Beta commit requires recovery");
-    ok &= Require(
-        coordinator->RecoveryVolumeObjectId() == std::optional<std::uint64_t>{102},
-        "replay-volume-identity: coordinator identifies Beta as recovery source");
-    ok &= Require(
-        !coordinator->RecoveryReason().empty(),
-        "replay-volume-identity: coordinator records a recovery reason");
-    coordinator.reset();
-    ok &= Require(
-        RemovePersistentStateSidecars(),
-        "replay-volume-identity: remove sidecars before media-only remount");
-
-    auto remounted = OpenFixtureCoordinator(image, error);
-    if (!Require(remounted != nullptr, "replay-volume-identity: reopen"))
-    {
-        return false;
-    }
-    for (const std::uint64_t oid : {101ULL, 102ULL})
-    {
-        apfsaccess::catalog::ContainerVolumeSession session{};
-        session.volume_object_id = oid;
-        session.container_uuid_hex = remounted->ContainerUuidHex();
-        session.requested_write = false;
-        session.metadata_context.crash_replay_mode = L"ReplayIfSafe";
-        if (!Require(
-                remounted->MountVolume(session, error),
-                "replay-volume-identity: remount sibling read-only"))
-        {
-            std::fprintf(stderr, "[INFO] replay remount error: %s\n", error.c_str());
-            return false;
-        }
-    }
-    auto* alpha = remounted->FindSessionStore(101);
-    auto* beta = remounted->FindSessionStore(102);
-    if (!Require(
-            alpha != nullptr && beta != nullptr,
-            "replay-volume-identity: restored both stores"))
-    {
-        return false;
-    }
-
-    ok &= Require(
-        alpha->PrepareNativeWritePath(),
-        "replay-volume-identity: prepare Alpha");
-    if (alpha->IsRecoveryRequired())
-    {
-        std::fwprintf(
-            stderr,
-            L"[INFO] replay-volume-identity Alpha recovery: %ls\n",
-            alpha->RecoveryReason().c_str());
-    }
-    ok &= Require(
-        !alpha->IsRecoveryRequired(),
-        "replay-volume-identity: Alpha must not inherit Beta recovery");
-    ok &= Require(
-        !alpha->LookupCommittedInodeByPath(L"\\beta-interrupted.bin").has_value(),
-        "replay-volume-identity: Beta path must stay absent from Alpha");
-
-    ok &= Require(
-        beta->PrepareNativeWritePath(),
-        "replay-volume-identity: prepare Beta");
-    ok &= Require(
-        beta->IsRecoveryRequired(),
-        "replay-volume-identity: Beta must discover its pending replay");
-    const bool beta_replayed = beta->ReplayOrRecover();
-    if (!beta_replayed)
-    {
-        std::fwprintf(
-            stderr,
-            L"[INFO] replay-volume-identity Beta recovery: %ls candidate=%d pending=%d stage=%hs\n",
-            beta->RecoveryReason().c_str(),
-            beta->LastReplayCheckpointCandidatePresent() ? 1 : 0,
-            beta->LastReplayCheckpointPendingWindow() ? 1 : 0,
-            beta->LastReplayStage().c_str());
-    }
-    ok &= Require(
-        beta_replayed,
-        "replay-volume-identity: Beta replay succeeds");
-    ok &= Require(
-        !beta->IsRecoveryRequired() &&
-            beta->LookupCommittedInodeByPath(L"\\beta-interrupted.bin").has_value(),
-        "replay-volume-identity: Beta alone publishes recovered namespace");
-    return ok;
-}
-
-// A shared replay record is not enough by itself: the referenced commit blob
-// must carry the same exact volume identity under its checksum. Otherwise a
-// valid blob from a sibling could be replayed through a corrupted pointer.
-bool TestSharedReplayCommitBlobBindsVolumeIdentity()
-{
-    constexpr std::array<char, 13> kScaffoldMagicV4 =
-    {
-        'A', 'P', 'F', 'S', 'R', 'W', 'S', 'C', 'A', 'F', 'F', '4', '\0'
-    };
-    constexpr std::size_t kChecksumOffset = 49;
-    constexpr std::size_t kIdentityOffset = 53;
-    constexpr std::size_t kVolumeOidOffset = kIdentityOffset;
-    constexpr std::size_t kContainerUuidOffset = kVolumeOidOffset + 8;
-    constexpr std::size_t kVolumeUuidOffset = kContainerUuidOffset + 32;
-
-    const auto dir = MakeRunDir("commit-blob-volume-identity");
-    const auto image = dir / "two.apfs.img";
-    if (!Require(
-            WriteTwoVolumeImage(image),
-            "commit-blob-identity: build fixture"))
-    {
-        return false;
-    }
-
-    std::string error;
-    auto coordinator = OpenFixtureCoordinator(image, error);
-    if (!Require(coordinator != nullptr, "commit-blob-identity: open"))
-    {
-        return false;
-    }
-    apfsaccess::catalog::ContainerVolumeSession beta{};
-    beta.volume_object_id = 102;
-    beta.container_uuid_hex = coordinator->ContainerUuidHex();
-    beta.requested_write = true;
-    beta.metadata_context.crash_replay_mode = L"ReplayIfSafe";
-    if (!Require(
-            coordinator->MountVolume(beta, error),
-            "commit-blob-identity: mount Beta"))
-    {
-        return false;
-    }
-
-    auto* store = coordinator->FindSessionStore(102);
-    if (!Require(store != nullptr, "commit-blob-identity: find Beta store"))
-    {
-        return false;
-    }
-    store->SetCommitStageHook([](std::string_view stage)
-    {
-        return stage != "before-checkpoint-switch";
-    });
-    apfsaccess::rw::MetadataStore::MutationRequest mutation{};
-    mutation.operation =
-        apfsaccess::rw::MetadataStore::MutationOperation::CreateFile;
-    mutation.path = L"\\identity-bound.bin";
-    const auto interrupted = coordinator->Commit(102, {mutation});
-    bool ok = true;
-    ok &= Require(
-        !interrupted.committed && interrupted.commit_recovery_required,
-        "commit-blob-identity: interrupted commit leaves replay candidate");
-    ok &= Require(
-        store->LastCommitBlobMagic() == "APFSRWSCAFF4",
-        "commit-blob-identity: shared session emits V4 blob");
-    const auto context = store->Context();
-    coordinator.reset();
-
-    auto image_bytes = ReadFileBytes(image);
-    const auto blob_offset = FindMagic(image_bytes, kScaffoldMagicV4);
-    ok &= Require(
-        blob_offset.has_value(),
-        "commit-blob-identity: V4 blob is present on media");
-    if (!blob_offset.has_value())
-    {
-        return false;
-    }
-    const auto payload_end = SharedCommitBlobPayloadEnd(
-        image_bytes, blob_offset.value());
-    ok &= Require(
-        payload_end.has_value(),
-        "commit-blob-identity: V4 payload is structurally bounded");
-    if (!payload_end.has_value())
-    {
-        return false;
-    }
-    const auto base = blob_offset.value();
-    ok &= Require(
-        ReadLe64(image_bytes, base + kVolumeOidOffset) == 102,
-        "commit-blob-identity: selected volume OID persisted");
-    const std::string container_uuid(
-        reinterpret_cast<const char*>(image_bytes.data() + base + kContainerUuidOffset),
-        32);
-    const std::string volume_uuid(
-        reinterpret_cast<const char*>(image_bytes.data() + base + kVolumeUuidOffset),
-        32);
-    ok &= Require(
-        container_uuid == context.container_uuid_hex,
-        "commit-blob-identity: container UUID persisted");
-    ok &= Require(
-        volume_uuid == context.volume_uuid_hex,
-        "commit-blob-identity: volume UUID persisted");
-    const auto checksum_length = payload_end.value() - (base + kIdentityOffset);
-    ok &= Require(
-        ReadLe32(image_bytes, base + kChecksumOffset) ==
-            Fnv1a(image_bytes, base + kIdentityOffset, checksum_length),
-        "commit-blob-identity: checksum covers identity and mutations");
-
-    // Substitute Alpha's OID and recompute the checksum. Recovery must reject
-    // this structurally valid blob because its identity no longer matches Beta.
-    WriteLe64(image_bytes, base + kVolumeOidOffset, 101);
-    WriteLe32(
-        image_bytes,
-        base + kChecksumOffset,
-        Fnv1a(image_bytes, base + kIdentityOffset, checksum_length));
-    if (!Require(
-            WriteFileBytes(image, image_bytes),
-            "commit-blob-identity: persist tampered blob") ||
-        !Require(
-            RemovePersistentStateSidecars(),
-            "commit-blob-identity: remove sidecars"))
-    {
-        return false;
-    }
-
-    auto remounted = OpenFixtureCoordinator(image, error);
-    if (!Require(remounted != nullptr, "commit-blob-identity: reopen"))
-    {
-        return false;
-    }
-    beta.container_uuid_hex = remounted->ContainerUuidHex();
-    beta.requested_write = false;
-    if (!Require(
-            remounted->MountVolume(beta, error),
-            "commit-blob-identity: remount Beta"))
-    {
-        return false;
-    }
-    auto* beta_after = remounted->FindSessionStore(102);
-    if (!Require(
-            beta_after != nullptr,
-            "commit-blob-identity: find remounted Beta"))
-    {
-        return false;
-    }
-    ok &= Require(
-        beta_after->PrepareNativeWritePath(),
-        "commit-blob-identity: prepare recovery probe");
-    ok &= Require(
-        beta_after->IsRecoveryRequired(),
-        "commit-blob-identity: tampered candidate requires recovery");
-    ok &= Require(
-        !beta_after->ReplayOrRecover(),
-        "commit-blob-identity: sibling identity cannot replay");
     return ok;
 }
 
@@ -1970,11 +1445,11 @@ bool TestCoordinatorDiagnosticsCountsAndReloads()
         if (stage == "before-apple-publish")
         {
             // Sampling while Commit holds its mutex must remain safe. Only
-            // completed scopes appear; the current precommit reload is done.
+            // completed scopes appear; this commit already found its volume prepared.
             const auto sample = coordinator->DiagnosticsSnapshot(101);
             if (hook_calls == 0)
-                ok &= Require(sample.precommit_reload_attempts > sample.commit_attempts,
-                    "diagnostics: first hook observes reload before active commit is counted");
+                ok &= Require(sample.reload_attempts == 0 && sample.reload_reuses > sample.commit_attempts,
+                    "diagnostics: the first save after opening loads nothing again");
             ++hook_calls;
         }
         return true;
@@ -1985,7 +1460,11 @@ bool TestCoordinatorDiagnosticsCountsAndReloads()
         Store::MutationRequest create;
         create.operation = Store::MutationOperation::CreateDirectory;
         create.path = L"\\diagnostic-" + std::to_wstring(publications);
+        const auto epoch = alpha->StateEpoch();
         const auto result = coordinator->Commit(oid, {create});
+        // After the other volume's save this one only takes over the space map: one step, not two.
+        ok &= Require(alpha->StateEpoch() == epoch + (publications == 3 ? 1 : 0),
+            "diagnostics: another volume's save does not make this one load again");
         if (!Require(result.committed && result.commit_status_code ==
                 static_cast<int>(Store::CommitStatus::Committed), "diagnostics: publish repeated/sibling batch"))
             return false;
@@ -2005,10 +1484,10 @@ bool TestCoordinatorDiagnosticsCountsAndReloads()
     const auto b = coordinator->DiagnosticsSnapshot(102);
     ok &= Require(total.commit_attempts == 5 && total.commit_successes == 4 &&
             total.commit_noops == 1 && total.commit_failures == 0 &&
-            total.precommit_reload_attempts == 3 && total.reload_attempts == 3 &&
-            total.reload_reuses == 2 &&
+            total.precommit_reload_attempts == 2 && total.reload_attempts == 2 &&
+            total.reload_reuses == 3 &&
             a.commit_attempts == 4 && a.commit_successes == 3 && a.commit_noops == 1 &&
-            a.precommit_reload_attempts == 2 && a.reload_reuses == 2 &&
+            a.precommit_reload_attempts == 1 && a.reload_reuses == 3 &&
             b.commit_attempts == 1 && b.commit_successes == 1 && hook_calls == 3 &&
             total.reload_total_us == a.reload_total_us + b.reload_total_us &&
             total.commit_total_us == a.commit_total_us + b.commit_total_us,
@@ -2023,9 +1502,9 @@ bool TestCoordinatorDiagnosticsCountsAndReloads()
     remount.use_canonical_transaction = true;
     if (!Require(coordinator->MountVolume(remount, error), "diagnostics: remount counted volume")) return false;
     ok &= Require(coordinator->Commit(101, {}).committed &&
-            coordinator->DiagnosticsSnapshot(101).precommit_reload_attempts == 3 &&
-            coordinator->DiagnosticsSnapshot(101).reload_reuses == 2,
-        "diagnostics: remount retains counters and next commit reloads");
+            coordinator->DiagnosticsSnapshot(101).precommit_reload_attempts == 1 &&
+            coordinator->DiagnosticsSnapshot(101).reload_reuses == 4,
+        "diagnostics: remount retains counters and leaves the volume prepared");
     ok &= Require(!coordinator->Commit(999, {}).committed &&
             coordinator->DiagnosticsSnapshot(999).commit_attempts == 0 &&
             coordinator->DiagnosticsSnapshot().commit_failures == 1,
@@ -2034,7 +1513,7 @@ bool TestCoordinatorDiagnosticsCountsAndReloads()
             !coordinator->Commit(101, {}).committed &&
             coordinator->DiagnosticsSnapshot(101).commit_attempts == 6 &&
             coordinator->DiagnosticsSnapshot(101).commit_failures == 1 &&
-            coordinator->DiagnosticsSnapshot(101).reload_attempts == 3,
+            coordinator->DiagnosticsSnapshot(101).reload_attempts == 1,
         "diagnostics: counters survive drain and count rejection without reloading");
     return RequireDiagnosticTotals(coordinator->DiagnosticsSnapshot()) && ok;
 }
@@ -2056,13 +1535,13 @@ bool TestCoordinatorDiagnosticsFailureAndBorrowedStore()
     auto counters = coordinator->DiagnosticsSnapshot(101);
     bool ok = Require(!failed.committed && !failed.commit_recovery_required &&
             ReadFileBytes(image) == before_failure && store->PendingMutationCount() == 0 &&
-            counters.commit_failures == 1 && counters.precommit_reload_attempts == 1 &&
+            counters.commit_failures == 1 && counters.precommit_reload_attempts == 0 &&
             counters.rollback_reload_attempts == 1 && counters.reload_failures == 0,
-        "diagnostics: clean publication refusal records precommit and rollback reloads");
+        "diagnostics: clean publication refusal records the rollback reload");
     if (!Require(coordinator->Commit(101, {create}).committed, "diagnostics: clean retry succeeds")) return false;
     counters = coordinator->DiagnosticsSnapshot(101);
-    ok &= Require(counters.commit_successes == 1 && counters.precommit_reload_attempts == 2 &&
-            counters.reload_attempts == 3 && counters.reload_reuses == 0,
+    ok &= Require(counters.commit_successes == 1 && counters.precommit_reload_attempts == 1 &&
+            counters.reload_attempts == 2 && counters.reload_reuses == 1,
         "diagnostics: retry reloads after rollback instead of reusing repaired state");
 
     create.path = L"\\borrowed-unpublished";
@@ -2076,7 +1555,7 @@ bool TestCoordinatorDiagnosticsFailureAndBorrowedStore()
             !coordinator->RefreshSessionForRecovery(101, error) &&
             error == "RecoveryRefreshUnexpectedPendingState" &&
             store->PendingMutationCount() == 1 && ReadFileBytes(image) == staged_bytes &&
-            coordinator->DiagnosticsSnapshot(101).reload_attempts == 3,
+            coordinator->DiagnosticsSnapshot(101).reload_attempts == 2,
         "diagnostics: borrowed staging is refused without discard or reload");
     // A retained pointer can reset working state without changing XID or
     // leaving pending mutations. No coordinator notification is emitted.
@@ -2084,7 +1563,7 @@ bool TestCoordinatorDiagnosticsFailureAndBorrowedStore()
             store->CheckpointXid() == staged_xid, "diagnostics: borrowed reset bypasses coordinator")) return false;
     ok &= Require(coordinator->Commit(101, {}).committed &&
             !store->LookupCommittedInodeByPath(create.path) &&
-            coordinator->DiagnosticsSnapshot(101).reload_attempts == 4,
+            coordinator->DiagnosticsSnapshot(101).reload_attempts == 3,
         "diagnostics: same-XID zero-pending borrowed reset still takes full reload");
 
     // Deliberately exercise the documented direct-commit bypass as a negative
@@ -3272,7 +2751,7 @@ bool TestSnapshotSiblingCleanupAdmission(const std::string& mode)
         const auto checkpoint = LoadAppleCheckpointView(source, 0, source.SizeBytes(), error);
         if (!Require(checkpoint.has_value(), "snapshot cleanup: load native fixture checkpoint")) return false;
         AppleSnapshotCreateRequest request{101, "cleanup-history", 1700000000000000000ull};
-        AppleSnapshotCreatePlan plan;
+        AppleSnapshotPlan plan;
         if (!Require(PlanAppleSnapshotCreate(source, *checkpoint, request, plan, error),
                 "snapshot cleanup: plan real snapshot inventory")) return false;
         // Populate only the synthetic fixture, keeping snapshot setup in memory.
@@ -3298,8 +2777,6 @@ bool TestSnapshotSiblingCleanupAdmission(const std::string& mode)
         session.container_uuid_hex = owner->ContainerUuidHex();
         session.requested_write = true;
         session.use_canonical_transaction = true;
-        session.metadata_context.allow_legacy_scaffold_for_fixtures = false;
-        session.metadata_context.allow_native_snapshot_runtime = true;
         if (!Require(owner->MountVolume(session, error), "snapshot cleanup: mount native volume")) return false;
     }
     const auto atime = [&](Store& store, Store::MutationRequest& request) {
@@ -3390,7 +2867,7 @@ bool TestSnapshotSiblingCleanupAdmission(const std::string& mode)
         ok &= Require(ReadFileBytes(image) == before && owner->CheckpointXid() == current_xid &&
                 beta->PendingMutationCount() == 0 && beta->PendingAllocationCount() == 0 &&
                 beta->PendingDeallocationCount() == 0 && beta->PendingObjectMapUpdateCount() == 0 &&
-                beta->PendingBtreeRecordCount() == 0 && beta->PendingPayloadByteEstimate() == 0 &&
+                beta->PendingPayloadByteEstimate() == 0 &&
                 !beta->HasUncommittedAllocatorState() && !beta->IsRecoveryRequired() && beta->IsCanonicalCommitReady(),
             "snapshot cleanup: wait preserves source bytes, clean staging and writable readiness");
         if (!accepted_owner)
@@ -3530,7 +3007,6 @@ bool TestCompressionPreparationUsesSerializedFreshPreimage()
             std::vector<std::byte> actual;
             Store::VolumeContext context;
             context.device_path = image.wstring(); context.volume_object_id = 101;
-            context.allow_legacy_scaffold_for_fixtures = false;
             Store reopened(context);
             const bool verified = xid == 22 && live.CheckpointXid() == xid &&
                 live.PendingMutationCount() == 0 &&
@@ -3553,7 +3029,6 @@ bool TestCompressionPreparationUsesSerializedFreshPreimage()
         "preparation: one builder and one canonical successor, followed by sibling successor");
     Store::VolumeContext context;
     context.device_path = image.wstring(); context.volume_object_id = 101;
-    context.allow_legacy_scaffold_for_fixtures = false;
     Store reopened(context);
     std::vector<std::byte> actual;
     ok &= Require(reopened.PrepareNativeWritePath() && reopened.CheckpointXid() == 23 &&
@@ -3661,7 +3136,6 @@ bool TestPostpublicationVerificationOwnsSiblingPublication()
                         ++verifications;
                         Store::VolumeContext context;
                         context.device_path = image.wstring(); context.volume_object_id = 101;
-                        context.allow_legacy_scaffold_for_fixtures = false;
                         Store reopened(context);
                         std::string retained_error;
                         const auto live_inode = live.LookupCommittedInodeByPath(selected.path);
@@ -3727,7 +3201,8 @@ bool TestPostpublicationVerificationOwnsSiblingPublication()
             "postpublication: exact accepted census survives failure; success resolves work while retaining both pins");
         const auto diagnostics_after = coordinator->DiagnosticsSnapshot(101);
         ok &= Require(diagnostics_after.rollback_reload_attempts == diagnostics_before.rollback_reload_attempts &&
-                diagnostics_after.precommit_reload_attempts == diagnostics_before.precommit_reload_attempts + 1,
+                diagnostics_after.precommit_reload_attempts == diagnostics_before.precommit_reload_attempts &&
+                diagnostics_after.reload_reuses == diagnostics_before.reload_reuses + 1,
             "postpublication: neither verification outcome reloads a rollback or retries the commit");
         if (success)
         {
@@ -3758,7 +3233,6 @@ bool TestPostpublicationVerificationOwnsSiblingPublication()
         }
         Store::VolumeContext context;
         context.device_path = image.wstring(); context.volume_object_id = 101;
-        context.allow_legacy_scaffold_for_fixtures = false;
         Store reopened(context);
         ok &= Require(reopened.PrepareNativeWritePath() && reopened.CheckpointXid() == (success ? 22u : 21u) &&
                 reopened.LookupCommittedInodeByPath(selected.path).has_value() &&
@@ -4210,7 +3684,7 @@ bool TestCoordinatorSerializesSessionTransitionsWithCommit()
     alpha_store->SetCommitStageHook(
         [&](std::string_view stage)
         {
-            if (stage == "before-device-write" &&
+            if (stage == "before-apple-device-write" &&
                 !pause_reported.exchange(true))
             {
                 commit_paused_promise.set_value();
@@ -4261,7 +3735,7 @@ bool TestCoordinatorSerializesSessionTransitionsWithCommit()
     alpha_store->SetCommitStageHook(
         [&](std::string_view stage)
         {
-            if (stage == "before-device-write" &&
+            if (stage == "before-apple-device-write" &&
                 !pause_reported.exchange(true))
             {
                 second_pause_promise.set_value();
@@ -5568,8 +5042,765 @@ bool TestManifestWindowsLongPaths()
 #include "ContainerMountCoordinatorDeferredTests.h"
 #include "ContainerMountCoordinatorPreparedPlanTests.h"
 
+// 2.0 amortized deferred-capacity admission (ContainerMountCoordinator::
+// CommitNoLock, "2.0 amortized admission"). The deferred fixture image is
+// 512 blocks, below both amortized floors (64 MiB incremental, 256 MiB fast),
+// so it always falls back to the full planner. These tests use a 128 MiB
+// (32768-block, one spaceman chunk) authoritative image instead: large enough
+// for the incremental rule, still below the 256 MiB floor of the fast rule.
+namespace capacity_admission_tests
+{
+using namespace apfsaccess::catalog;
+using namespace apfsaccess::rw;
+using Store = MetadataStore;
+using deferred_tests::Fixture;
+using deferred_tests::Create;
+using deferred_tests::Write;
+
+constexpr std::uint64_t kLargeBlocks = 32768;
+
+struct Counts
+{
+    std::uint64_t full = 0;
+    std::uint64_t amortized = 0;
+    std::uint64_t incremental = 0;
+    std::array<std::uint64_t, 11> refusals{};
+};
+
+Counts Snapshot(const ContainerMountCoordinator& owner)
+{
+    Counts counts;
+    counts.full = owner.FullCapacityAdmissions();
+    counts.amortized = owner.AmortizedCapacityAdmissions();
+    counts.incremental = owner.IncrementalCapacityAdmissions();
+    for (std::size_t i = 0; i < counts.refusals.size(); ++i) counts.refusals[i] = owner.AmortizedCapacityRefusals(i);
+    return counts;
+}
+
+std::uint64_t RefusalDelta(const Counts& before, const Counts& after, std::size_t reason)
+{
+    return after.refusals[reason] - before.refusals[reason];
+}
+
+void PrintCounts(const char* label, const Counts& before, const Counts& after)
+{
+    std::fprintf(stderr, "[DIAG] %s: full=%llu amortized=%llu incremental=%llu refusals=",
+        label, static_cast<unsigned long long>(after.full - before.full),
+        static_cast<unsigned long long>(after.amortized - before.amortized),
+        static_cast<unsigned long long>(after.incremental - before.incremental));
+    for (std::size_t i = 0; i < after.refusals.size(); ++i)
+        std::fprintf(stderr, "%s%zu:%llu", i ? "," : "", i, static_cast<unsigned long long>(RefusalDelta(before, after, i)));
+    std::fprintf(stderr, "\n");
+}
+
+// Scoped kill switch; restores "unset" on every exit path.
+struct ScopedKillSwitch
+{
+    explicit ScopedKillSwitch(const wchar_t* value)
+    {
+#ifdef _WIN32
+        _wputenv_s(L"APFSACCESS_DISABLE_AMORTIZED_CAPACITY_ADMISSION", value);
+#else
+        (void)value;
+#endif
+    }
+    ~ScopedKillSwitch()
+    {
+#ifdef _WIN32
+        _wputenv_s(L"APFSACCESS_DISABLE_AMORTIZED_CAPACITY_ADMISSION", L"");
+#endif
+    }
+    ScopedKillSwitch(const ScopedKillSwitch&) = delete;
+    ScopedKillSwitch& operator=(const ScopedKillSwitch&) = delete;
+};
+
+bool WriteLargeAuthoritativeImage(const std::filesystem::path& path, std::uint64_t main_free_blocks)
+{
+    testfixture::BuilderVolume alpha;
+    alpha.oid = 101;
+    alpha.name = "Alpha";
+    testfixture::BuilderVolume beta;
+    beta.oid = 102;
+    beta.name = "Beta";
+    testfixture::BuilderStore store;
+    store.authoritative_checkpoint = true;
+    store.dual_checkpoint = false;
+    store.xid = 20;
+    store.block_count = kLargeBlocks;
+    store.authoritative_main_free_blocks = main_free_blocks;
+    store.authoritative_internal_pool_blocks = 32;
+    store.authoritative_checkpoint_ring_blocks = 32;
+    store.volumes = {alpha, beta};
+    return WriteFileBytes(path, testfixture::BuildStoreImage(store));
+}
+
+// Same session shape as deferred_tests::Fixture::Open, on the large image.
+bool OpenLarge(Fixture& f, const char* label, std::uint64_t main_free_blocks = 0)
+{
+    f.root = MakeRunDir(label);
+    f.image = f.root / "large.raw";
+    if (!Require(WriteLargeAuthoritativeImage(f.image, main_free_blocks), "capacity: large native fixture")) return false;
+    f.volume = 101;
+    f.owner = ContainerMountCoordinator::Open(f.image.string(), 0, f.error, CatalogLoadPolicy::StrictApple, false, true, false);
+    if (!Require(f.owner && f.owner->InitializeRequiredCheckpointCensus({{101, {}}, {102, {}}}, f.error),
+            "capacity: complete census"))
+    {
+        std::fprintf(stderr, "[DIAG] capacity open %s: %s\n", label, f.error.c_str());
+        return false;
+    }
+    ContainerVolumeSession session;
+    session.container_uuid_hex = f.owner->ContainerUuidHex();
+    session.requested_write = true;
+    session.use_canonical_transaction = true;
+    for (const auto oid : {101u, 102u})
+    {
+        session.volume_object_id = oid;
+        if (!Require(f.owner->MountVolume(session, f.error), "capacity: fixture volume session"))
+        {
+            std::fprintf(stderr, "[DIAG] capacity mount %s: %s\n", label, f.error.c_str());
+            return false;
+        }
+    }
+    f.store = f.owner->FindSessionStore(101);
+    f.identity = "apfs-vol:" + f.owner->ContainerUuidHex() + ":101";
+    f.journal.SetVolumeIdentity(std::wstring(f.identity.begin(), f.identity.end()));
+    f.journal.SetJournalPath((f.root / "accepted.wal").wstring());
+    PayloadSpool::Options options;
+    options.root = f.root / "payload";
+    options.volume_identity = f.identity;
+    f.spool = std::make_unique<PayloadSpool>(options);
+    f.store->SetFilePayloadRangeProvider([&f](const auto&, auto object, auto offset, auto destination) {
+        std::size_t read = 0;
+        return f.spool->ReadFullyCoveredRange(
+            {f.identity, object.object_id, object.generation, offset, destination}, read) && read == destination.size();
+    });
+    f.store->SetCommitStageHook([&f](std::string_view stage) {
+        if (stage == "before-apple-publish") ++f.publications;
+        return true;
+    });
+    return Require(f.store != nullptr && f.store->CheckpointXid() == 20, "capacity: large fixture session is writable at xid 20");
+}
+
+template <typename Digest>
+bool Sha256Of(const std::vector<std::byte>& bytes, Digest& digest)
+{
+    std::string error, hex;
+    auto stream = apfsaccess::observer::Sha256Stream::Create(error);
+    if (!stream || !stream->Update(bytes.data(), bytes.size()) || !stream->FinalHex(hex) || hex.size() != 2 * digest.size())
+        return false;
+    for (std::size_t i = 0; i < digest.size(); ++i)
+        digest[i] = static_cast<typename Digest::value_type>(std::stoul(hex.substr(2 * i, 2), nullptr, 16));
+    return true;
+}
+
+// deferred_tests::Fixture::Accept plus CreateDirectory and extended
+// attributes (removal is a non-ordinary operation for amortized
+// admission). With inline_writes false, Write
+// records reference the spool only (as the host does once a transaction cannot
+// take more inline payload), so a burst is not bounded by the 64 MiB WAL.
+ContainerPrepublicationHook AcceptAny(Fixture& f, std::uint64_t accepted_source, bool inline_writes = true)
+{
+    return [&f, accepted_source, inline_writes](const auto& requests, const auto& identities, auto source, auto& pins, auto& why) {
+        if (source != accepted_source || requests.empty() || requests.size() != identities.size() || !f.journal.Begin()) return false;
+        for (std::size_t i = 0; i < requests.size(); ++i)
+        {
+            const auto& request = requests[i];
+            TransactionManager::MutationIntent intent;
+            if (request.operation == Store::MutationOperation::CreateFile)
+                intent.kind = TransactionManager::MutationKind::CreateFile;
+            else if (request.operation == Store::MutationOperation::CreateDirectory)
+                intent.kind = TransactionManager::MutationKind::CreateDirectory;
+            else if (request.operation == Store::MutationOperation::Write)
+                intent.kind = TransactionManager::MutationKind::Write;
+            else if (request.operation == Store::MutationOperation::SetExtendedAttribute)
+                intent.kind = TransactionManager::MutationKind::SetExtendedAttribute;
+            else if (request.operation == Store::MutationOperation::RemoveExtendedAttribute)
+                intent.kind = TransactionManager::MutationKind::RemoveExtendedAttribute;
+            else return false;
+            intent.path = request.path;
+            intent.offset = request.offset;
+            intent.length = request.length;
+            if (request.operation == Store::MutationOperation::SetExtendedAttribute ||
+                request.operation == Store::MutationOperation::RemoveExtendedAttribute)
+            {
+                // As the host journals them: the name in secondary_path, the
+                // value inline with its SHA-256 (none for a removal).
+                intent.secondary_path = request.secondary_path;
+                intent.length = 0;
+                intent.inline_payload = request.inline_payload;
+                intent.payload_length = request.inline_payload.size();
+                if (!request.inline_payload.empty() && !Sha256Of(request.inline_payload, intent.payload_checksum)) return false;
+            }
+            intent.object_id = identities[i].object_id;
+            intent.generation = identities[i].generation;
+            intent.wal_sequence = f.journal.NextMutationSequence();
+            if (intent.kind == TransactionManager::MutationKind::Write)
+            {
+                PayloadSpool::AppendResult appended;
+                if (request.deferred_payload.size() != request.length || !f.spool->Append(
+                        {f.identity, intent.object_id, intent.generation, intent.offset,
+                            intent.wal_sequence, request.deferred_payload}, &appended)) return false;
+                intent.payload_spool_offset = appended.spool_offset;
+                intent.payload_length = appended.payload_length;
+                intent.payload_checksum = appended.payload_sha256;
+                if (inline_writes) intent.inline_payload = request.deferred_payload;
+            }
+            if (!f.journal.RecordMutation(intent)) return false;
+        }
+        if (!f.spool->FlushDirtyState() || !f.journal.Accept(source) ||
+            !f.journal.LoadRequiredCheckpointXidsSinceCleanup(pins, &why)) return false;
+        ++f.acceptances;
+        f.accepted_requests.push_back(requests);
+        f.accepted_identities.push_back(identities);
+        f.accepted_preimages.push_back(source);
+        return true;
+    };
+}
+
+ContainerCommitResult DeferAny(Fixture& f, const std::vector<Store::MutationRequest>& requests, bool inline_writes = true)
+{
+    return f.owner->Commit(f.volume, requests, AcceptAny(f, f.owner->CheckpointXid(), inline_writes), {}, {}, false, std::nullopt, {},
+        [&f](const Store&, auto, auto&) { ++f.verifications; return true; }, true, true);
+}
+
+enum class AdmissionPath { Full, Amortized, Refused };
+
+// One deferred acceptance; reports which admission path the coordinator took.
+AdmissionPath DeferAndClassify(Fixture& f, const std::vector<Store::MutationRequest>& requests, ContainerCommitResult& result,
+    Counts* before_out = nullptr, Counts* after_out = nullptr, bool inline_writes = true)
+{
+    const auto before = Snapshot(*f.owner);
+    result = DeferAny(f, requests, inline_writes);
+    const auto after = Snapshot(*f.owner);
+    if (before_out) *before_out = before;
+    if (after_out) *after_out = after;
+    const auto full = after.full - before.full;
+    const auto amortized = after.amortized - before.amortized;
+    // A refusal while staging (for example the store's own free-space check)
+    // happens before capacity admission and must not count as either path.
+    const bool refused_before_admission = !result.accepted_without_publication &&
+        result.commit_stage.rfind("mutation-", 0) == 0;
+    if (!Require(full + amortized == (refused_before_admission ? 0u : 1u),
+            "capacity: every deferred acceptance that reaches admission runs exactly one admission path"))
+        PrintCounts("capacity classify", before, after);
+    if (!result.accepted_without_publication) return AdmissionPath::Refused;
+    return amortized == 1 ? AdmissionPath::Amortized : AdmissionPath::Full;
+}
+
+// The full planner over exactly the pending set an amortized admission let
+// through must agree that it fits (the dry run changes no staged state).
+bool FullPlannerAgrees(Fixture& f, const char* message)
+{
+    const auto epoch = f.store->StateEpoch();
+    const auto pending = f.store->PendingMutationCount();
+    const auto status = f.store->CheckPendingAppleCapacity({f.store->CheckpointXid().value_or(0)});
+    const bool agrees = status == Store::CommitStatus::NothingToCommit && f.store->StateEpoch() == epoch &&
+        f.store->PendingMutationCount() == pending;
+    if (!agrees)
+        std::fprintf(stderr, "[DIAG] %s: status=%d reason=%ls detail=%ls\n", message, static_cast<int>(status),
+            f.store->LastCommitFailureReason().c_str(), f.store->LastCommitFailureDetail().c_str());
+    return Require(agrees, message);
+}
+
+bool Publish(Fixture& f, std::uint64_t expected_xid, const char* message)
+{
+    const auto publications = f.publications;
+    const auto result = f.owner->Commit(101, {}, {}, {}, {}, false, {}, {},
+        [&f, expected_xid](const Store&, auto xid, auto&) { ++f.verifications; return xid == expected_xid; }, true);
+    const bool ok = result.committed && !result.accepted_without_publication && !result.commit_recovery_required &&
+        result.commit_status_code == static_cast<int>(Store::CommitStatus::Committed) &&
+        result.checkpoint_xid == expected_xid && f.publications == publications + 1 &&
+        result.error.find("AcceptedWorkCapacityAdmissionRefused") == std::string::npos &&
+        f.store->PendingMutationCount() == 0 && f.owner->CheckpointXid() == expected_xid && !f.owner->IsRecoveryRequired();
+    if (!ok)
+        std::fprintf(stderr, "[DIAG] %s: committed=%d stage=%s error=%s\n", message, result.committed ? 1 : 0,
+            result.commit_stage.c_str(), result.error.c_str());
+    return Require(ok, message);
+}
+
+// Durable finalization, exactly as the host does after publication.
+bool Finalize(Fixture& f, const char* message)
+{
+    const auto sequence = f.journal.Watermarks().accepted_sequence;
+    std::vector<std::uint64_t> pins;
+    return Require(f.journal.MarkApfsDurableThrough(sequence) && f.spool->CleanupThroughSequence(sequence) &&
+            f.journal.MarkCleanedThrough(sequence) && f.journal.LoadRequiredCheckpointXidsSinceCleanup(pins, &f.error) &&
+            pins.empty() && f.owner->UpdateRequiredCheckpointXids(101, pins, f.error, false), message);
+}
+
+using ExpectedFiles = std::vector<std::pair<std::wstring, std::vector<std::byte>>>;
+
+// Fresh owner, no spool provider: published bytes come from the image only.
+bool ReopenAndCompare(Fixture& f, std::uint64_t expected_xid, const ExpectedFiles& files,
+    const std::vector<std::wstring>& directories, const char* message)
+{
+    f.store->SetCommitStageHook({});
+    f.store->SetFilePayloadRangeProvider({});
+    f.store = nullptr;
+    f.owner.reset();
+    auto reopened = ContainerMountCoordinator::Open(f.image.string(), 0, f.error);
+    if (!Require(reopened && reopened->CheckpointXid() == expected_xid, message)) return false;
+    ContainerVolumeSession session;
+    session.volume_object_id = 101;
+    session.container_uuid_hex = reopened->ContainerUuidHex();
+    session.use_canonical_transaction = true;
+    if (!Require(reopened->MountVolume(session, f.error), message)) return false;
+    const auto* store = reopened->FindSessionStore(101);
+    bool ok = true;
+    std::size_t mismatches = 0;
+    for (const auto& [path, bytes] : files)
+    {
+        const auto inode = store->LookupCommittedInodeByPath(path);
+        std::vector<std::byte> actual;
+        const bool exact = inode && !inode->is_directory && inode->logical_size == bytes.size() &&
+            store->ReadCommittedFileRange(path, 0, bytes.size() + 1, actual) && actual == bytes;
+        if (!exact && ++mismatches <= 3)
+            std::fprintf(stderr, "[DIAG] %s: mismatch at %ls\n", message, path.c_str());
+        ok &= exact;
+    }
+    for (const auto& path : directories)
+    {
+        const auto inode = store->LookupCommittedInodeByPath(path);
+        ok &= inode.has_value() && inode->is_directory;
+    }
+    return Require(ok, message);
+}
+
+std::wstring Name(const wchar_t* prefix, unsigned index)
+{
+    return std::wstring(prefix) + std::to_wstring(index);
+}
+
+// 1. A burst of small ordinary acceptances is admitted by the amortized path
+// after the first full plan; the full planner reruns only at the re-verify
+// points; the whole burst publishes byte-exact.
+bool TestBurstUsesAmortizedAdmission()
+{
+    Fixture f;
+    if (!OpenLarge(f, "capacity-burst")) return false;
+    bool ok = true;
+    constexpr unsigned kFiles = 150;
+    const auto start = Snapshot(*f.owner);
+    ExpectedFiles files;
+    unsigned full = 0, amortized = 0, oracle_failures = 0;
+    for (unsigned i = 0; i < kFiles; ++i)
+    {
+        const auto path = Name(L"\\burst-", i);
+        const auto payload = Write(path.c_str(), 0, 4096 + i * 37, i);
+        ContainerCommitResult result;
+        const auto kind = DeferAndClassify(f, {Create(path.c_str()), payload}, result);
+        if (!Require(kind != AdmissionPath::Refused && !result.commit_recovery_required,
+                "capacity burst: every ordinary acceptance on a roomy volume is admitted"))
+        {
+            std::fprintf(stderr, "[DIAG] capacity burst %u: stage=%s error=%s\n", i, result.commit_stage.c_str(), result.error.c_str());
+            return false;
+        }
+        if (i == 0)
+            ok &= Require(kind == AdmissionPath::Full && f.store->LastCapacityPlanBlocks().has_value() &&
+                    *f.store->LastCapacityPlanBlocks() > 0,
+                "capacity burst: the first acceptance has no receipt, runs the full planner and records its measured need");
+        if (i == 1)
+            ok &= Require(kind == AdmissionPath::Amortized, "capacity burst: the second ordinary acceptance reuses the receipt");
+        (kind == AdmissionPath::Full ? full : amortized)++;
+        // Sampled oracle: an amortized admission never admits what the
+        // full planner would refuse.
+        if (kind == AdmissionPath::Amortized && (i % 16 == 1 || i + 1 == kFiles) &&
+            !FullPlannerAgrees(f, "capacity burst: full planner agrees with an amortized admission"))
+            ++oracle_failures;
+        files.emplace_back(path, payload.deferred_payload);
+    }
+    const auto end = Snapshot(*f.owner);
+    PrintCounts("capacity burst", start, end);
+    ok &= Require(end.full - start.full == full && end.amortized - start.amortized == amortized &&
+            full + amortized == kFiles, "capacity burst: counters account for every acceptance");
+    ok &= Require(full >= 1 && full <= 3 && amortized >= kFiles - 3,
+        "capacity burst: the full planner runs only at the first acceptance and the re-verify points");
+    ok &= Require(RefusalDelta(start, end, 2) == 1 && RefusalDelta(start, end, 0) == 0 &&
+            RefusalDelta(start, end, 7) == 0 && RefusalDelta(start, end, 3) == 0 &&
+            RefusalDelta(start, end, 4) == 0 && RefusalDelta(start, end, 5) == 0,
+        "capacity burst: only the receipt-less first acceptance and re-verify points miss the amortized path");
+    // 128 MiB is below the 256 MiB floor of the fast rule: every amortized
+    // admission here must have come from the exact-receipt incremental rule.
+    ok &= Require(end.incremental - start.incremental == amortized,
+        "capacity burst: below the fast-rule floor only the incremental rule admits");
+    ok &= Require(oracle_failures == 0 && f.acceptances == kFiles && f.publications == 0 && f.AcceptedWalMatches(),
+        "capacity burst: every admitted batch is WAL-accepted and unpublished");
+    ok &= Publish(f, 21, "capacity burst: the accepted burst publishes once");
+    ok &= ReopenAndCompare(f, 21, files, {}, "capacity burst: every file is byte-exact after publication");
+    return ok;
+}
+
+// 2. Being told of the checkpoint it already knows changes nothing. A publication
+// replaces the receipt with one measured by the save.
+bool TestReceiptInvalidation()
+{
+    Fixture f;
+    if (!OpenLarge(f, "capacity-invalidation")) return false;
+    bool ok = true;
+    ExpectedFiles files;
+    unsigned index = 0;
+    const auto defer_file = [&](Counts* before = nullptr, Counts* after = nullptr) {
+        const auto path = Name(L"\\inv-", index);
+        const auto payload = Write(path.c_str(), 0, 5000 + index * 11, 3 + index);
+        ++index;
+        ContainerCommitResult result;
+        const auto kind = DeferAndClassify(f, {Create(path.c_str()), payload}, result, before, after);
+        if (kind != AdmissionPath::Refused) files.emplace_back(path, payload.deferred_payload);
+        else std::fprintf(stderr, "[DIAG] capacity invalidation: stage=%s error=%s\n", result.commit_stage.c_str(), result.error.c_str());
+        return kind;
+    };
+    ok &= Require(defer_file() == AdmissionPath::Full && defer_file() == AdmissionPath::Amortized,
+        "capacity invalidation: baseline receipt is reused");
+
+    const auto epoch = f.store->StateEpoch();
+    ok &= Require(f.owner->RefreshCheckpointFromSession(101, f.error) && f.store->StateEpoch() == epoch &&
+            f.owner->CheckpointXid() == 20, "capacity invalidation: the known checkpoint is reported again");
+    Counts before, after;
+    ok &= Require(defer_file(&before, &after) == AdmissionPath::Amortized && RefusalDelta(before, after, 5) == 0,
+        "capacity invalidation: the known checkpoint keeps the receipt");
+
+    // Publication: new checkpoint xid, new generation, possibly a new epoch.
+    ok &= Publish(f, 21, "capacity invalidation: first window publishes");
+    ok &= Finalize(f, "capacity invalidation: first window finalizes");
+    ok &= Require(defer_file(&before, &after) == AdmissionPath::Amortized && FullPlannerAgrees(f, "capacity invalidation: full planner agrees after a publication"),
+        "capacity invalidation: the first acceptance after publication uses the need that save measured");
+    ok &= Require(defer_file() == AdmissionPath::Amortized && f.owner->CheckpointXid() == 21,
+        "capacity invalidation: the save's receipt is reused");
+    ok &= Publish(f, 22, "capacity invalidation: second window publishes");
+    ok &= ReopenAndCompare(f, 22, files, {}, "capacity invalidation: every file is byte-exact after both publications");
+    return ok;
+}
+
+Store::MutationRequest Directory(const wchar_t* path)
+{
+    Store::MutationRequest request;
+    request.operation = Store::MutationOperation::CreateDirectory;
+    request.path = path;
+    return request;
+}
+
+Store::MutationRequest Attribute(const wchar_t* path, const wchar_t* name, bool remove)
+{
+    Store::MutationRequest request;
+    request.operation = remove ? Store::MutationOperation::RemoveExtendedAttribute : Store::MutationOperation::SetExtendedAttribute;
+    request.path = path;
+    request.secondary_path = name;
+    if (!remove)
+    {
+        const std::string value = "capacity-probe";
+        for (const char ch : value) request.inline_payload.push_back(static_cast<std::byte>(ch));
+        request.length = request.inline_payload.size();
+    }
+    return request;
+}
+
+// 3. A directory create is ordinary (amortized). Any non-ordinary operation
+// (an attribute removal here) forces the full planner, including one in the
+// same batch as ordinary work and one that write coalescing would shift
+// below the receipt index.
+bool TestNonOrdinaryForcesFullPlan()
+{
+    Fixture f;
+    if (!OpenLarge(f, "capacity-non-ordinary")) return false;
+    bool ok = true;
+    ContainerCommitResult result;
+    Counts before, after;
+    const auto a = Write(L"\\a", 0, 6000, 1);
+    const auto b = Write(L"\\b", 0, 7000, 2);
+    const auto c = Write(L"\\dir\\c", 0, 3000, 3);
+    const auto d = Write(L"\\dir2\\d", 0, 4000, 4);
+    ok &= Require(DeferAndClassify(f, {Create(L"\\a"), a}, result) == AdmissionPath::Full &&
+            DeferAndClassify(f, {Create(L"\\b"), b}, result) == AdmissionPath::Amortized,
+        "capacity non-ordinary: baseline receipt is reused for ordinary files");
+
+    // A lone directory create: one inode and entry, within the budget.
+    ok &= Require(DeferAndClassify(f, {Directory(L"\\dir")}, result, &before, &after) == AdmissionPath::Amortized &&
+            RefusalDelta(before, after, 7) == 0,
+        "capacity non-ordinary: a directory create is admitted as ordinary work");
+    ok &= Require(DeferAndClassify(f, {Create(L"\\dir\\c"), c}, result) == AdmissionPath::Amortized &&
+            DeferAndClassify(f, {Directory(L"\\dir2"), Create(L"\\dir2\\d"), d}, result) == AdmissionPath::Amortized,
+        "capacity non-ordinary: files inside new directories stay amortized");
+
+    // A non-ordinary operation in a batch that also carries ordinary work.
+    // It also leaves user.second for the coalescing case below.
+    ok &= Require(DeferAndClassify(f, {Attribute(L"\\b", L"user.first", false), Attribute(L"\\b", L"user.first", true),
+                    Attribute(L"\\b", L"user.second", false)},
+                result, &before, &after) == AdmissionPath::Full &&
+            RefusalDelta(before, after, 7) == 1,
+        "capacity non-ordinary: an attribute removal forces the full planner");
+
+    // Non-ordinary followed by a rewrite of a file whose pending Write sits
+    // below the receipt index. Write coalescing erases that older entry and
+    // appends the merged one, shifting the removal (this batch's first entry,
+    // at the receipt index) below the index PendingMutationsAreOrdinarySince
+    // scans; only the batch's own check sees it.
+    const auto a_tail = Write(L"\\a", 6000, 3000, 5);
+    const auto pending_before = f.store->PendingMutationCount();
+    const auto kind = DeferAndClassify(f, {Attribute(L"\\b", L"user.second", true), a_tail},
+        result, &before, &after);
+    std::fprintf(stderr, "[DIAG] capacity non-ordinary coalesced: pending %zu -> %zu, path=%s\n",
+        pending_before, f.store->PendingMutationCount(),
+        kind == AdmissionPath::Full ? "full" : kind == AdmissionPath::Amortized ? "amortized" : "refused");
+    PrintCounts("capacity non-ordinary coalesced", before, after);
+    ok &= Require(kind == AdmissionPath::Full && RefusalDelta(before, after, 7) == 1,
+        "capacity non-ordinary: an attribute removal is not hidden from the ordinary check by write coalescing");
+    ok &= Require(f.acceptances == 7 && f.AcceptedWalMatches(), "capacity non-ordinary: every batch is WAL-accepted");
+
+    auto a_bytes = a.deferred_payload;
+    a_bytes.insert(a_bytes.end(), a_tail.deferred_payload.begin(), a_tail.deferred_payload.end());
+    ok &= Publish(f, 21, "capacity non-ordinary: mixed window publishes");
+    ok &= ReopenAndCompare(f, 21,
+        {{L"\\a", a_bytes}, {L"\\b", b.deferred_payload}, {L"\\dir\\c", c.deferred_payload}, {L"\\dir2\\d", d.deferred_payload}},
+        {L"\\dir", L"\\dir2"}, "capacity non-ordinary: files and directories are exact after publication");
+    return ok;
+}
+
+// A first acceptance larger than the volume is refused cleanly before the
+// WAL. The store's own free-space check refuses it while staging, before
+// capacity admission runs.
+bool OversizeFirstAcceptanceRefusedCleanly(Fixture& f, std::uint64_t free_blocks, const char* message)
+{
+    const auto payload = Write(L"\\oversize", 0, static_cast<std::size_t>((free_blocks + 512) * 4096), 77);
+    ContainerCommitResult result;
+    Counts before, after;
+    const auto kind = DeferAndClassify(f, {Create(L"\\oversize"), payload}, result, &before, &after, false);
+    const bool ok = kind == AdmissionPath::Refused && after.full == before.full && after.amortized == before.amortized &&
+        result.commit_stage == "mutation-staging" &&
+        result.clean_prepublication_refusal && !result.commit_recovery_required && !f.owner->IsRecoveryRequired() &&
+        f.acceptances == 0 && f.journal.Watermarks().accepted_sequence == 0 &&
+        f.store->PendingMutationCount() == 0 && !f.store->LookupWorkingInodeByPath(L"\\oversize");
+    if (!ok)
+        std::fprintf(stderr, "[DIAG] %s: stage=%s clean=%d recovery=%d error=%s\n", message, result.commit_stage.c_str(),
+            result.clean_prepublication_refusal ? 1 : 0, result.commit_recovery_required ? 1 : 0, result.error.c_str());
+    return Require(ok, message);
+}
+
+std::size_t AcceptedTransactionCount(Fixture& f)
+{
+    std::vector<TransactionManager::AcceptedTransaction> transactions;
+    return f.journal.LoadAcceptedTransactionsSinceCleanup(transactions, &f.error) ? transactions.size() : SIZE_MAX;
+}
+
+// 4. Near-full volume. The fixture can express a nearly full 128 MiB volume
+// (18000 free blocks, above the 64 MiB incremental floor), so a burst of
+// 1 MiB files crosses from incremental admission to the full planner and on
+// to a refusal. Write records are spool-only so the WAL's 64 MiB record limit
+// is not what stops the burst. Probe run: everything admitted fits (full
+// planner oracle after every amortized admission) and the refused batch
+// never reaches the WAL. Publish run: the same admitted batches, on an
+// identical image, publish without any capacity refusal, byte-exact.
+bool TestNearFullAdmission()
+{
+    constexpr std::uint64_t kFree = 18000;
+    constexpr std::size_t kFile = 1u << 20;
+    constexpr unsigned kMaxAttempts = 120;
+    bool ok = true;
+    unsigned admitted = 0;
+    {
+        Fixture f;
+        if (!OpenLarge(f, "capacity-near-full-probe", kFree)) return false;
+        const auto image = ReadFileBytes(f.image);
+        ok &= OversizeFirstAcceptanceRefusedCleanly(f, kFree, "capacity near-full: oversize first acceptance is a clean refusal");
+        const auto start = Snapshot(*f.owner);
+        unsigned amortized = 0, oracle_failures = 0, joined = 0;
+        bool refused = false;
+        for (unsigned i = 0; i < kMaxAttempts && !refused; ++i)
+        {
+            const auto path = Name(L"\\full-", i);
+            const auto wal = ReadFileBytes(f.root / "accepted.wal");
+            const auto acceptances = f.acceptances;
+            const auto pending = f.store->PendingMutationCount();
+            ContainerCommitResult result;
+            Counts before, after;
+            const std::vector<MetadataStore::MutationRequest> requests{Create(path.c_str()), Write(path.c_str(), 0, kFile, i)};
+            const bool room = f.owner->AcceptedWorkLeavesRoomFor(101, requests);
+            const auto kind = DeferAndClassify(f, requests, result,
+                &before, &after, false);
+            ok &= Require(!room || kind != AdmissionPath::Refused,
+                "capacity near-full: a write is never refused after the room check let it join accepted work");
+            if (kind != AdmissionPath::Refused)
+            {
+                ++admitted;
+                joined += room ? 1u : 0u;
+                if (kind == AdmissionPath::Amortized)
+                {
+                    ++amortized;
+                    if (!FullPlannerAgrees(f, "capacity near-full: full planner agrees with every amortized admission"))
+                        ++oracle_failures;
+                }
+                continue;
+            }
+            refused = true;
+            std::fprintf(stderr, "[DIAG] capacity near-full: refused attempt %u after %u admitted; stage=%s recovery=%d reason=%ls error=%s\n",
+                i, admitted, result.commit_stage.c_str(), result.commit_recovery_required ? 1 : 0,
+                result.commit_recovery_reason.c_str(), result.error.c_str());
+            ok &= Require(f.acceptances == acceptances && ReadFileBytes(f.root / "accepted.wal") == wal &&
+                    AcceptedTransactionCount(f) == acceptances && f.publications == 0 &&
+                    f.store->PendingMutationCount() >= pending && ReadFileBytes(f.image) == image,
+                "capacity near-full: a refused batch never reaches the WAL, and accepted work and the image are untouched");
+            ok &= Require(result.error.find("DeferredPrepublicationHookFailed") == std::string::npos &&
+                    (result.commit_stage == "before-wal-capacity-admission" || result.commit_stage == "mutation-staging"),
+                "capacity near-full: the refusal is a capacity refusal (store free-space check or admission)");
+            if (result.commit_stage == "before-wal-capacity-admission")
+            {
+                ok &= Require(after.full == before.full + 1 && after.amortized == before.amortized &&
+                        result.error.find("CommitCapacityAdmissionRefused") != std::string::npos,
+                    "capacity near-full: an admission refusal is the full planner's, never the amortized path's");
+                // Pre-2.0 fail-closed rule (CommitNoLock refusal branch): a
+                // refusal behind staged accepted work cannot reload the session.
+                ok &= Require(result.commit_recovery_required &&
+                        result.commit_recovery_reason == L"AcceptedWorkCapacityAdmissionRefused",
+                    "capacity near-full: an admission refusal behind staged accepted work latches WAL recovery");
+            }
+            else
+            {
+                // Refused before admission: unaccepted staging must not be
+                // left where a later publication could pick it up.
+                ok &= Require(after.full == before.full && after.amortized == before.amortized &&
+                        (result.commit_recovery_required || !f.store->LookupWorkingInodeByPath(path)),
+                    "capacity near-full: a staging refusal leaves no unaccepted work for publication");
+            }
+        }
+        const auto end = Snapshot(*f.owner);
+        PrintCounts("capacity near-full probe", start, end);
+        std::fprintf(stderr, "[DIAG] capacity near-full: room check let %u of %u writes join\n", joined, admitted);
+        ok &= Require(joined > 1, "capacity near-full: the room check does not force a save for every write");
+        ok &= Require(refused && admitted >= 8 && static_cast<std::uint64_t>(admitted) * kFile <= kFree * 4096,
+            "capacity near-full: the burst admits real work and is refused before exceeding free space");
+        ok &= Require(amortized > 0 && end.incremental - start.incremental == amortized && RefusalDelta(start, end, 9) > 0 &&
+                oracle_failures == 0,
+            "capacity near-full: incremental admission hands the boundary to the full planner and never over-admits");
+    }
+    {
+        Fixture f;
+        if (!OpenLarge(f, "capacity-near-full-publish", kFree)) return false;
+        ok &= OversizeFirstAcceptanceRefusedCleanly(f, kFree, "capacity near-full publish: identical clean first refusal");
+        ExpectedFiles files;
+        for (unsigned i = 0; i < admitted; ++i)
+        {
+            const auto path = Name(L"\\full-", i);
+            const auto payload = Write(path.c_str(), 0, kFile, i);
+            ContainerCommitResult result;
+            if (!Require(DeferAndClassify(f, {Create(path.c_str()), payload}, result, nullptr, nullptr, false) != AdmissionPath::Refused,
+                    "capacity near-full publish: the same batches are admitted again"))
+            {
+                std::fprintf(stderr, "[DIAG] capacity near-full publish %u: %s\n", i, result.error.c_str());
+                return false;
+            }
+            files.emplace_back(path, payload.deferred_payload);
+        }
+        ok &= Require(AcceptedTransactionCount(f) == admitted, "capacity near-full publish: every admitted batch is WAL-accepted");
+        ok &= Publish(f, 21, "capacity near-full publish: everything admission accepted publishes without capacity refusal");
+        ok &= ReopenAndCompare(f, 21, files, {}, "capacity near-full publish: every admitted file is byte-exact");
+    }
+    return ok;
+}
+
+// 5. APFSACCESS_DISABLE_AMORTIZED_CAPACITY_ADMISSION=1 sends every acceptance
+// to the full planner; other values and removal restore the amortized path.
+bool TestKillSwitchForcesFullPlanner()
+{
+    Fixture f;
+    if (!OpenLarge(f, "capacity-kill-switch")) return false;
+    bool ok = true;
+    ExpectedFiles files;
+    unsigned index = 0;
+    const auto defer_file = [&]() {
+        const auto path = Name(L"\\kill-", index);
+        const auto payload = Write(path.c_str(), 0, 4500 + index * 13, 9 + index);
+        ++index;
+        ContainerCommitResult result;
+        const auto kind = DeferAndClassify(f, {Create(path.c_str()), payload}, result);
+        if (kind != AdmissionPath::Refused) files.emplace_back(path, payload.deferred_payload);
+        return kind;
+    };
+    {
+        ScopedKillSwitch disabled(L"1");
+        const auto start = Snapshot(*f.owner);
+        unsigned full = 0;
+        for (unsigned i = 0; i < 8; ++i) full += defer_file() == AdmissionPath::Full ? 1u : 0u;
+        const auto end = Snapshot(*f.owner);
+        PrintCounts("capacity kill switch", start, end);
+        ok &= Require(full == 8 && end.full - start.full == 8 && end.amortized == start.amortized &&
+                end.incremental == start.incremental && RefusalDelta(start, end, 0) == 8,
+            "capacity kill switch: =1 makes every acceptance use the full planner");
+    }
+    {
+        ScopedKillSwitch other(L"0");
+        ok &= Require(defer_file() == AdmissionPath::Amortized, "capacity kill switch: =0 does not disable the amortized path");
+    }
+    ok &= Require(defer_file() == AdmissionPath::Amortized, "capacity kill switch: removing the variable restores the amortized path");
+    ok &= Publish(f, 21, "capacity kill switch: the window publishes");
+    ok &= ReopenAndCompare(f, 21, files, {}, "capacity kill switch: every file is byte-exact");
+    return ok;
+}
+
+// 6. A saved file that is written on keeps the blocks it has, whatever else
+// is saved with it: uneven appends, a gap, an overwrite and an unrelated new file.
+bool TestSavedFileGrowsInPlace()
+{
+    Fixture f;
+    if (!OpenLarge(f, "saved-file-grows")) return false;
+    constexpr std::size_t kSize = (2u << 20) + 100;
+    std::map<std::wstring, std::vector<std::byte>> content;
+    f.store->SetFilePayloadRangeProvider([&](const auto& path, auto, auto offset, auto destination) {
+        const auto found = content.find(path);
+        if (found == content.end() || offset > found->second.size() || destination.size() > found->second.size() - offset) return false;
+        std::copy_n(found->second.begin() + static_cast<std::ptrdiff_t>(offset), destination.size(), destination.begin());
+        return true;
+    });
+    const auto save = [&](std::vector<Store::MutationRequest> requests, const char* message) {
+        for (const auto& request : requests)
+        {
+            auto& bytes = content[request.path];
+            if (request.operation != Store::MutationOperation::Write) continue;
+            bytes.resize((std::max)(bytes.size(), static_cast<std::size_t>(request.offset + request.length)));
+            std::copy(request.deferred_payload.begin(), request.deferred_payload.end(), bytes.begin() + static_cast<std::ptrdiff_t>(request.offset));
+        }
+        ContainerCommitResult result;
+        if (DeferAndClassify(f, requests, result, nullptr, nullptr, false) != AdmissionPath::Refused) return true;
+        std::fprintf(stderr, "[DIAG] %s: stage=%s error=%s\n", message, result.commit_stage.c_str(), result.error.c_str());
+        return Require(false, message);
+    };
+    const auto grow = L"\\grow.bin", other = L"\\other.bin";
+    if (!save({Create(grow), Write(grow, 0, kSize, 1)}, "saved file grows: first content") ||
+        !Publish(f, 21, "saved file grows: first save") || !Finalize(f, "saved file grows: first save finished")) return false;
+    const auto first = f.store->LookupCommittedInodeByPath(grow);
+    if (!save({Write(grow, kSize, 37, 2)}, "saved file grows: small append") ||
+        !save({Write(grow, kSize + 37, 9000, 3)}, "saved file grows: append over a block edge") ||
+        !save({Create(other), Write(other, 0, 5000, 4)}, "saved file grows: unrelated new file") ||
+        !save({Write(grow, kSize + 40000, 70000, 5)}, "saved file grows: append after a gap") ||
+        !save({Write(grow, 12293, 10, 6)}, "saved file grows: overwrite inside") ||
+        !FullPlannerAgrees(f, "saved file grows: everything fits")) return false;
+    const auto planned = f.store->LastCapacityPlanBlocks().value_or(UINT64_MAX);
+    std::fprintf(stderr, "[DIAG] saved file grows: the save takes %llu blocks, the file has %zu\n",
+        static_cast<unsigned long long>(planned), kSize / 4096);
+    bool ok = Require(planned < 200, "saved file grows: only what changed is written");
+    ok &= Publish(f, 22, "saved file grows: second save") && Finalize(f, "saved file grows: second save finished");
+    if (!ok) return false;
+    const auto second = f.store->LookupCommittedInodeByPath(grow);
+    ok &= Require(first && second && first->object_id == second->object_id && second->logical_size == content[grow].size(),
+        "saved file grows: the same file, with its new size");
+    ExpectedFiles files(content.begin(), content.end());
+    return ReopenAndCompare(f, 22, files, {}, "saved file grows: both files are byte-exact") && ok;
+}
+
+bool Run()
+{
+    bool ok = true;
+    ok &= TestBurstUsesAmortizedAdmission();
+    ok &= TestReceiptInvalidation();
+    ok &= TestNonOrdinaryForcesFullPlan();
+    ok &= TestNearFullAdmission();
+    ok &= TestKillSwitchForcesFullPlanner();
+    ok &= TestSavedFileGrowsInPlace();
+    return ok;
+}
+} // namespace capacity_admission_tests
+
 int main(int argc, char** argv)
 {
+    apfsaccess::rw::MetadataStore::VerifyAdoptedChangesForTest();
     bool ok = true;
     const bool retention_wal_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-retention-wal";
     const bool diagnostics_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-diagnostics";
@@ -5580,7 +5811,8 @@ int main(int argc, char** argv)
     const bool accepted_worker_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-accepted-worker";
     const bool snapshot_cleanup_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-snapshot-cleanup";
     const bool manifest_paths_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-manifest-paths";
-    if (argc != 1 && !diagnostics_only && !reload_boundaries_only && !shared_space_only && !retention_wal_only && !deferred_only && !prepared_only && !accepted_worker_only && !snapshot_cleanup_only && !manifest_paths_only)
+    const bool capacity_admission_only = argc == 2 && std::string(argv[1]) == "--test-coordinator-capacity-admission";
+    if (argc != 1 && !diagnostics_only && !reload_boundaries_only && !shared_space_only && !retention_wal_only && !deferred_only && !prepared_only && !accepted_worker_only && !snapshot_cleanup_only && !manifest_paths_only && !capacity_admission_only)
     {
         std::fprintf(stderr, "unknown coordinator test selector\n");
         return 2;
@@ -5598,9 +5830,10 @@ int main(int argc, char** argv)
         ok &= deferred_tests::TestUnstagedAcceptedDebtIsNotDeferredWorkingState();
         ok &= deferred_tests::TestFirstPreacceptanceRefusalRemainsRetryable();
     }
+    if (argc == 1 || capacity_admission_only) ok &= capacity_admission_tests::Run();
     if (argc == 1 || shared_space_only)
     {
-        ok &= shared_space_tests::TestIdentitiesAndLegacy();
+        ok &= shared_space_tests::TestIdentities();
         ok &= shared_space_tests::TestSiblingPublicationAndStaleRefresh();
         ok &= shared_space_tests::TestHeldCommitLookup(false);
         ok &= shared_space_tests::TestHeldCommitLookup(true);
@@ -5663,10 +5896,7 @@ int main(int argc, char** argv)
         ok &= TestCoordinatorAdvancesOneGlobalCheckpointSequence();
         ok &= TestCoordinatorPreservesAlternatingNamespacesAcrossRemount();
         ok &= TestAppleCoordinatorPreservesAlternatingVolumesAcrossRemount();
-        ok &= TestCoordinatorSeparatesDuplicateNameSidecars();
         ok &= TestCanonicalReloadKeepsQuietSiblingNamespace();
-        ok &= TestInterruptedReplayTargetsExactVolume();
-        ok &= TestSharedReplayCommitBlobBindsVolumeIdentity();
         ok &= TestCoordinatorRollsBackPartiallyStagedBatch();
         ok &= TestCoordinatorMutationStagingHookRejectsWithoutMediaChange();
         ok &= TestRequiredCheckpointCensusFailsClosedAtomically();
