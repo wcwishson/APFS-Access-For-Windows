@@ -116,7 +116,7 @@ const TOOLS: [(&str, &str, &str); 9] = [
     ("erase", "Erase", "Deletes everything on this drive and sets it up again. It asks first."),
     ("resize", "Resize", "Makes this container larger or smaller. All files stay."),
     ("rename", "Rename", "Gives this volume another name"),
-    ("limit", "Size Limit", "Sets how much space this volume may use at most"),
+    ("limit", "Quota Size", "Sets how much space this volume may use at most"),
     ("snapshot", "Snapshots", "Keeps all files as they are now, to look at them later"),
     ("check", "Check", "Looks for damage on this drive. It changes and repairs nothing."),
     ("info", "Info", "Shows everything that is known about it"),
@@ -134,10 +134,10 @@ fn elsewhere(page: Page, icon: &str) -> &'static str {
     match (icon, page) {
         ("erase", _) => "Only a whole drive can be erased. Select the drive first.",
         ("check", _) => "Check looks at the whole drive. Select the drive first.",
-        ("resize", Page::Volume) => "Volumes share the space of their container. Select the container, or set a size limit.",
+        ("resize", Page::Volume) => "Volumes share the space of their container. Select the container, or set a quota size.",
         ("add" | "resize", _) => "Select a container first.",
         ("rename", Page::Container) => "A container has no name. Select a volume to rename it.",
-        ("limit", Page::Container) => "Resize changes the size of the container. A size limit is for one volume, so select that first.",
+        ("limit", Page::Container) => "Resize changes the size of the container. A quota is for one volume, so select that first.",
         _ => "Select a volume first.",
     }
 }
@@ -400,7 +400,7 @@ fn volume_node(state: &State, drive: &Drive, container: &Container, index: usize
         "tools": toolbar(Page::Volume, tools),
         "facts": [
             ["Mount Point", letter.unwrap_or("Not mounted")], ["Type", format_of(volume)], ["Capacity", size(container.size)],
-            ["Available", size(available)], ["Used", size(volume.used)], ["Size Limit", if volume.limit > 0 { size(volume.limit) } else { "None".into() }],
+            ["Available", size(available)], ["Used", size(volume.used)], ["Quota Size", if volume.limit > 0 { size(volume.limit) } else { "None".into() }],
             ["Connection", drive.connection], ["Device", device_name(drive)],
         ],
         "cards": cards(state, drive, |v| v.volume_id == volume.id), "actions": [], "children": [],
@@ -609,7 +609,7 @@ fn info_dialog(status: &StatusChangedPayload, drive: &Drive, key: &str) -> Value
         if let Some(v) = c.volumes.iter().find(|v| v.id == key) {
             name = &v.name;
             facts.extend([("Volume", v.name.clone()), ("Format", format_of(v).into()), ("Mount point", v.mount_point.clone().unwrap_or("Not mounted".into()))]);
-            facts.extend([("Used", exact(v.used)), ("Size limit", if v.limit > 0 { exact(v.limit) } else { "None".into() })]);
+            facts.extend([("Used", exact(v.used)), ("Quota Size", if v.limit > 0 { exact(v.limit) } else { "None".into() })]);
         }
         facts.extend([("Container size", exact(c.size)), ("Container free", exact(c.free)), ("Container starts at", exact(c.start)), ("Container UUID", c.uuid.clone())]);
     }
@@ -787,7 +787,7 @@ impl App {
 
     pub(crate) fn ask_limit(&self, volume: &str, name: &str, seen: u64) {
         let limit = DriveQuestion::Limit { volume: volume.into(), seen };
-        self.ask(dialog("limit", format!("Size limit of “{name}”"), LIMIT.into(), limit_fields(seen), "OK"), Some(Question::Drive(limit)));
+        self.ask(dialog("limit", format!("Quota size of “{name}”"), LIMIT.into(), limit_fields(seen), "OK"), Some(Question::Drive(limit)));
     }
 
     pub(crate) fn answer_about_drive(self: &Arc<Self>, question: DriveQuestion, value: impl Fn(&str) -> String) {
@@ -987,7 +987,7 @@ mod tests {
         let works = |node: &Value, label: &str| named(node, label)["id"].is_string();
         for (label, wanted) in [
             ("Add Volume", [false, true, false]), ("Delete Volume", [false, false, true]), ("Erase", [true, false, false]), ("Resize", [false, true, false]), ("Rename", [false, false, true]),
-            ("Size Limit", [false, false, true]), ("Snapshots", [false, false, true]), ("Check", [true, false, false]), ("Info", [true; 3]),
+            ("Quota Size", [false, false, true]), ("Snapshots", [false, false, true]), ("Check", [true, false, false]), ("Info", [true; 3]),
         ] {
             let nodes = [node, container, volume];
             assert_eq!(nodes.map(|n| works(n, label)), wanted, "{label}");
@@ -1014,7 +1014,7 @@ mod tests {
         alone.containers[0].volumes.truncate(1);
         let alone = &tree(&[alone])[0];
         assert!(!works(&alone["children"][0]["children"][0], "Delete Volume"), "the last volume stays");
-        for label in ["Rename", "Size Limit", "Snapshots"] {
+        for label in ["Rename", "Quota Size", "Snapshots"] {
             assert!(!works(alone, label) && !works(&alone["children"][0], label), "{label} is only on the page of a volume, also when there is one");
         }
         let text = erase_dialog(&view::tests::state_with(vec![drive()]), &drive())["text"].to_string();
@@ -1070,13 +1070,13 @@ mod tests {
         };
         let image = Container { uuid: "3333".into(), size: 16 << 20, free: 12 << 20, least: 16 << 20, whole: 16 << 20, most: 90 * GB, volumes: vec![Volume { used: 3 << 20, ..volume("Backup", 0, None) }], start: 0 };
         let image = Drive { id: r"D:\Images\Backup.img".into(), device: r"D:\Images\Backup.img".into(), name: "Backup.img".into(), size: 16 << 20, connection: "Image file".into(), is_image: true, containers: vec![image], ..Drive::default() };
-        let log = ["Getting ready to check the drive…", "Checking how the space is used…", "Checking the files and folders of ‘Work’…"];
+        let log = ["Getting ready to check the drive…", "Checking how the space is used…", "Checking the files and folders of 'Work'…"];
         let job = |job: Job| [Drive { job: Some(Job { log: log.map(str::to_string).into(), ..job }), ..samsung.clone() }];
         let sheet = |drives: &[Drive]| progress(&Sheet { drive: samsung.id.clone(), kind: JobKind::Check, name: samsung.name.clone(), is_started: true, refusal: None }, drives);
         let finding = |is_error, path: &str, text: &str| Finding { is_error, volume: "Work".into(), path: path.into(), text: text.into() };
         let running = job(Job { is_running: true, can_cancel: true, percent: Some(62), message: log[2].into(), ..Job::default() });
         let good = job(Job { success: true, message: "No problems found. 48,112 files and folders checked.".into(), ..Job::default() });
-        let findings = vec![finding(true, "/Holiday/2019/beach.mov", "The contents of this file are damaged."), finding(false, "", "Some free space is counted as used.")];
+        let findings = vec![finding(true, "/Holiday/2019/beach.mov", "The contents of this file are damaged."), finding(false, "", "Lost space: 12.0 MB (places: 3) of the drive are marked as used, but belong to nothing. No file is affected.")];
         let bad = job(Job { success: true, findings, more: 3, message: "Problems found. Copy important files to another drive, then erase this one.".into(), ..Job::default() });
         let mut dialogs = json!({
             "erase": erase_dialog(&view::tests::state_with(vec![samsung.clone()]), &samsung), "resize": resize_dialog(&samsung, 0), "add": add_dialog(&samsung, &samsung.containers[0]), "delete": delete_dialog(&samsung.containers[0].volumes[1]), "info": info_dialog(&view::tests::state_with(vec![samsung.clone()]).status, &samsung, "Photos"), "running": sheet(&running), "good": sheet(&good), "bad": sheet(&bad),
@@ -1087,7 +1087,7 @@ mod tests {
                          { "title": "2026-12-23 18.40", "time": 1_798_000_000_000u64, "actions": [{ "id": "o", "label": "Open" }, { "id": "d", "label": "Delete" }] }],
                 "fields": [{ "key": "name", "label": "Name of a new snapshot", "value": "2026-12-24 09.15" }],
             }),
-            "limit": dialog("limit", "Size limit of “Photos”".into(), LIMIT.into(), limit_fields(200 * GB), "OK"),
+            "limit": dialog("limit", "Quota size of “Photos”".into(), LIMIT.into(), limit_fields(200 * GB), "OK"),
             "unlock": crate::images::unlock_dialog("Secret.dmg"),
         });
         for (id, shown) in dialogs.as_object_mut().unwrap() {

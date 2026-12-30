@@ -110,7 +110,7 @@ pub fn at_session_end(work: impl Fn() + Send + Sync + 'static) {
     unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match message {
             WM_QUERYENDSESSION => {
-                let reason = wide("Finishing writes to your APFS drives…");
+                let reason = wide(&crate::words::say("Finishing writes to your APFS drives…"));
                 // SAFETY: called by Windows for this window on the thread that owns it.
                 unsafe { ShutdownBlockReasonCreate(window, reason.as_ptr()) };
                 1

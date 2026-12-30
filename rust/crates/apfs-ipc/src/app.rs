@@ -48,6 +48,13 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("theme-system", "settings set theme"),
     ("theme-light", "settings set theme"),
     ("theme-dark", "settings set theme"),
+    ("language-system", "settings set language"),
+    ("language-en", "settings set language"),
+    ("language-ar", "settings set language"),
+    ("language-zh", "settings set language"),
+    ("language-fr", "settings set language"),
+    ("language-ru", "settings set language"),
+    ("language-es", "settings set language"),
     ("start-with-windows", "settings set start-with-windows"),
     ("start-minimized", "settings set start-minimized"),
     ("show-tips", "settings set show-tips"),
@@ -55,6 +62,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("check-update", "update"),
     ("install-update", "update --install"),
     ("open-github", "window press"),
+    ("star-github", "window press"),
     ("show", "window show"),
 ];
 

@@ -1,0 +1,731 @@
+#1
+Rescan
+Looks for connected APFS drives again
+Disk images
+For image files that hold an APFS drive
+Settings
+Settings, updates and help
+Working
+What to do with the selection
+Drives
+External
+Internal
+Open
+Shows the files in File Explorer
+Lock
+Finishes saving and locks it. The password opens it again.
+Eject
+Finishes saving and disconnects this volume. Mount brings it back.
+More actions for this volume
+Changes the letter this volume has in File Explorer
+Eject {0}
+Ejects {0}
+Show
+Volumes
+Wait until the present work is done.
+Looking for drives…
+No APFS drive connected
+Plug in an APFS drive. It will appear here and in File Explorer under This PC.
+What is copied
+Unit
+Another volume
+Remove this volume
+Use all available space
+Size
+{0!} shrinks from {1!} to {2!}. All files stay as they are.
+{0!} grows from {1!} to {2!}. That is {3!} more. All files stay as they are.
+{0!} grows from {1!} to {2!}. That is {3!} more for {4}. All files stay as they are.
+Enter a size.
+This is the size it has now.
+There is only room for {0!}.
+It has {0!} now and needs at least {1!}.
+It has {0!} now and can only get larger, because it is full.
+#2
+Show Details
+Hide Details
+Relaunch to update
+Relaunch to update to {0}
+APFS Access {0} is ready. Your drives are ejected safely, the new version is installed and starts by itself.
+Restore Full Access
+Looks for damage on the whole drive first, then tries to open the volume with write access again
+Healthy read/write
+Finishing writes
+Read-only
+Needs attention
+Problem
+Reconnecting
+Locked
+Not mounted
+Full read/write access is available.
+Recent writes are still settling. Wait a moment before unplugging.
+APFS Access is finishing pending work before shutdown or eject.
+A file operation is still in progress.
+Mounted read-only, as you chose. Files can be opened and copied, but not changed.
+It is read-only, because changing files on it was not safe. They can still be opened and copied.
+Reason: {0!}
+Something is not right with this volume. Restore Full Access checks the drive and mounts it again.
+Files on it cannot be changed now. Reason: {0!}
+Something went wrong with this volume. Restore Full Access checks the drive and mounts it again.
+The drive could not be ejected because files or folders on it are open. Close File Explorer windows and programs that use the drive, then try again.
+The drive could not be started safely. Disconnect and reconnect it, or restart APFS Access.
+The drive is still being released. Wait a few seconds and try again; if that does not help, reconnect it.
+Another program is using the drive right now. Wait a moment, then click Rescan.
+The drive is not ready yet. Wait a moment, then click Rescan.
+No readable APFS volumes were found on this drive.
+Not every check for safe writing passed, so the drive can only be read. Files can be opened and copied from it.
+Something went wrong. Reconnect the drive or restart APFS Access.
+Details: {0}
+{0!} free of {1!}
+#3
+none
+None
+This drive is being worked on.
+Waiting for the drive to come back after sleep.
+The volume is unlocked. Its files can be opened and copied, but not changed.
+Not unlocked. Try again.
+This volume is locked. Its password opens it for reading.
+This image is locked. Its password opens it.
+This volume is encrypted, so it cannot be mounted.
+The APFS volume is not mounted.
+This volume belongs to macOS and can only be opened read-only.
+Another volume of this drive is encrypted. APFS Access cannot open this one next to it yet.
+This volume uses APFS features that APFS Access does not support.
+Unlock…
+Asks for the password and opens the volume
+Mount
+Makes the files available in File Explorer
+Inspect read-only
+Opens the volume for looking at files and copying them
+Remove from this list
+The image file itself is not deleted
+Mount again read-only
+Protects the files from being changed until you allow it again
+Mount again with write access
+Files can be changed again
+Mount read-only
+Files can be opened and copied, but not changed
+Change drive letter…
+The letter this volume gets in File Explorer
+This volume has no letter of its own that could be saved.
+#4
+Looking for APFS drives…
+No APFS volumes mounted.
+1 APFS volume mounted. {0!}
+{0#} APFS volumes mounted. {1!}
+Finishing recent writes.
+At least one is read-only.
+At least one needs attention.
+Follow Windows
+Light
+Dark
+Language
+Start minimized to the tray
+When it starts together with Windows, only the icon beside the clock appears
+This only counts when APFS Access starts with Windows.
+Open encrypted image…
+Choose an image file from a Mac that is locked with a password
+Start with Windows
+Your drives are ready as soon as you sign in
+Show tips
+Short explanations like this one
+Theme
+Copy problem report…
+Shows the text first. It has no names or files in it, and nothing is sent.
+Open GitHub page
+Opens your browser: news, help and problem reports
+Star APFS Access on GitHub
+Do you like the app? Opens your browser, where a click on Star helps others find it.
+Check for updates
+Only looks for a newer version. You decide when it is installed.
+Quit APFS Access
+Ejects all APFS volumes safely first
+APFS Access: a problem needs attention
+APFS Access: 1 volume mounted
+APFS Access: {0#} volumes mounted
+APFS Access: 1 volume mounted, one needs attention
+APFS Access: {0#} volumes mounted, one needs attention
+APFS Access: 1 volume mounted, still saving
+APFS Access: {0#} volumes mounted, still saving
+APFS Access: looking for drives
+APFS Access: closing
+APFS Access: no volumes mounted
+Eject APFS drives
+Eject APFS drives ({0#})
+Eject all
+Show APFS Access
+Quit
+#5
+Encrypted APFS Volume
+ENCRYPTED
+NO APFS
+1 CONTAINER WITH 1 VOLUME
+1 CONTAINER WITH {0#} VOLUMES
+{0#} CONTAINERS WITH 1 VOLUME
+{0#} CONTAINERS WITH {1#} VOLUMES
+SHARED BY 1 VOLUME
+SHARED BY {0#} VOLUMES
+Mount Point
+Type
+Connection
+Device
+Capacity
+Partition Map
+Used by APFS
+Not used
+Available
+Used
+Can grow to
+No more space
+File
+Access
+Read and write
+Writing
+Safety
+Recovery
+not needed
+Unsaved changes
+Last commit
+Reserve
+Write block
+Restrictions
+Volume UUID
+Volume ID
+Device ID
+Volume
+Format
+Mount point
+Container size
+Container free
+Container starts at
+Container UUID
+Drive
+Drive size
+Partition map
+Serial number
+{0!} ({1#} bytes)
+#6
+Eject image
+Finishes saving and disconnects every volume of this image
+Eject drive
+Finishes saving and disconnects every volume, so that you can unplug the drive
+Eject container
+Finishes saving and disconnects every volume in this container
+Mount all
+Mounts every volume here that is not mounted yet
+Add Volume
+Makes another volume, which shares the space of this container
+Delete Volume
+Deletes this volume and everything on it. It asks first.
+Erase
+Deletes everything on this drive and sets it up again. It asks first.
+Resize
+Makes this container larger or smaller. All files stay.
+Rename
+Gives this volume another name
+Sets how much space this volume may use at most
+Snapshots
+Keeps all files as they are now, to look at them later
+Check
+Looks for damage on this drive. It changes and repairs nothing.
+Info
+Shows everything that is known about it
+#7
+Only a whole drive can be erased. Select the drive first.
+Check looks at the whole drive. Select the drive first.
+Volumes share the space of their container. Select the container, or set a quota size.
+Select a container first.
+A container has no name. Select a volume to rename it.
+Resize changes the size of the container. A quota is for one volume, so select that first.
+Select a volume first.
+An encrypted image can only be unlocked and locked here.
+Encrypted Disk Image
+Wait until the work on this drive is finished.
+There is no APFS on this drive.
+An encrypted volume can only be opened for reading.
+It is full, and there is no unused space behind it.
+Other
+Disk Image
+{0} External Physical Disk
+{0} Internal Physical Disk
+Not divided
+GUID Partition Map
+Master Boot Record
+Image file
+Reserved
+Windows recovery
+An image file cannot be erased. Delete the file instead.
+Container
+Container {0}
+Disk {0}
+APFS itself
+Free
+APFS Container
+APFS Container on {0}
+APFS Volume · {0!}
+{0!} · {1!}
+APFS (Case-sensitive)
+APFS (Encrypted)
+APFS (Case-sensitive, Encrypted)
+macOS made this volume for itself, so it is left alone.
+This volume is encrypted. APFS Access can open it for reading, but cannot change it on a drive yet.
+This is the only volume. Delete the image file instead.
+This is the only volume. Erase the drive instead.
+Other volumes
+#8
+Checking “{0}”
+Check of “{0}”
+Resizing “{0}”
+Resize of “{0}”
+Adding a Volume to “{0}”
+New Volume on “{0}”
+Deleting a Volume of “{0}”
+Deleted Volume of “{0}”
+New Snapshot on “{0}”
+Deleting a Snapshot of “{0}”
+Deleted Snapshot of “{0}”
+Erasing “{0}”
+Erase of “{0}”
+{0!} did not work
+Done
+Getting ready…
+and {0#} more
+Hide
+Stop
+The drive is no longer connected.
+Name
+APFS is right for almost everybody. With Case-sensitive, “Photo” and “photo” can be two different files.
+Shown in File Explorer and on a Mac. You can change it later.
+Leave empty for no limit. The volume can then use all the free space in the container, which it shares with the other volumes.
+#9
+Add a volume to “{0}”?
+The new volume shares the {0!} of free space with the others. The volumes are unmounted for a few seconds, so close files on them first.
+Quota Size (optional)
+Quota Size
+Add
+Delete the volume “{0}”?
+The volume and everything on it, {0!} of files, are permanently deleted and cannot be brought back. The other volumes stay as they are.
+To confirm, type the name of the volume: {0}
+Delete
+• {0}: {1!} of files
+• {0}: an encrypted volume
+• {0!}: a part of {1!}
+It looks empty to Windows.
+Erase “{0}”?
+Everything on this {0} drive of {1!} is permanently deleted and cannot be brought back:
+Add another volume
+To confirm, type the name of the drive: {0}
+Resize “{0!}” on {1}?
+Drag the handle or enter a size. The volumes are unmounted for a few seconds, so close files on them first.
+Apply
+APFS Access looks for damage on the whole drive. It only looks and repairs nothing. The volumes are unmounted for the check and come back afterwards, so close files on them first.
+Finds files whose contents were damaged. It reads everything on the drive, which can take hours.
+Also read every file (takes much longer)
+The volumes of a container share its space. A limit keeps this one from using more than its part.
+Quota size of “{0}”
+Check “{0}”?
+This drive is no longer connected.
+Name of a new snapshot
+So that you find the right one later
+Snapshots of “{0}”
+Take Snapshot
+Files that were deleted or changed since then can no longer be looked up in it. The files on the volume stay as they are. The volumes are unmounted for a few seconds, so close files on them first.
+Delete the snapshot “{0}”?
+Shown in File Explorer and on a Mac
+Rename “{0}”?
+The files on it stay as they are.
+#10
+Nothing was done
+Renaming…
+The volume was not renamed
+The limit was not changed
+Enter a size such as 200 GB, or nothing for no limit.
+Saving…
+The volume was not added
+Enter a quota such as 200 GB, or nothing for none.
+Stopping the check…
+APFS Access is still running
+Ejecting APFS drives…
+Stop the check?
+A drive is still being checked. Nothing on it is changed when you stop.
+Stop and quit
+Please wait a moment
+Quitting now could damage the drive. Do not unplug it. This takes only a short time; quit again afterwards.
+Cancel
+Close
+OK
+#11
+Looking for an update…
+APFS Access was updated to {0}.
+APFS Access is closing.
+The update was not installed.
+APFS Access is up to date.
+APFS Access {0} is out. This copy comes from the ZIP package: download the new ZIP from the GitHub page.
+Downloading update: {0}
+APFS Access {0} is ready. Click "Relaunch to update" to install it.
+Looking for open files…
+{0!} while files are open?
+Changes that are not saved there yet would be lost.
+It is better to close the files first.
+{0!} anyway
+Mount again
+Change the letter
+Update
+Looking for drives failed
+The setting was not saved
+Preparing the report…
+The report could not be made
+Copy this problem report?
+This is all that is copied. The names of your drives, volumes and files, their ids and places are left out. Nothing is sent: the report only leaves this PC if you paste it somewhere. Everybody can read what is on GitHub.
+Copy
+The update could not be downloaded
+Updating. APFS Access starts again by itself…
+The update was not installed
+#12
+Ejecting APFS drive…
+Ejecting all volumes…
+This volume is no longer connected.
+This volume cannot be used
+{0} could not be mounted
+Opening drive…
+{0} is ready.
+Locking…
+The volume could not be locked
+The volume is locked.
+{0} could not be ejected
+Removing…
+The image was not removed
+Removed from the list. The file is still there.
+Changing the drive letter…
+The drive letter was not changed
+Restoring full access…
+Full access to {0} was not restored
+Full access to {0} is restored.
+Reading snapshots…
+The snapshots could not be read
+The drive letter of this volume cannot be changed.
+Drive letter for {0}
+This volume gets the letter every time it is mounted, as long as the letter is free.
+Only letters that are free now are in the list
+Letter
+Save
+Copied. You can paste it into a report on GitHub now.
+Another program is using the clipboard. Try again.
+Saving preferred letter…
+The drive letter was not saved
+Use {0}: now?
+{0} is ejected for a moment and comes back as {1}:. Close files and folders on it first. Otherwise the new letter is used next time.
+Change now
+Next time
+{0}: is saved.
+Not every volume was ejected
+Safely ejected.
+This drive or container is no longer connected, or has no volumes.
+Mounting all volumes…
+Not every volume could be mounted
+All volumes are mounted.
+No APFS volume is mounted.
+Not every drive could be ejected
+All APFS volumes are safely ejected.
+Please wait until the current operation is done.
+The operation ended unexpectedly.
+It could not be opened
+You can unplug the drive now.
+Windows uses another part of this drive. Eject that in File Explorer before you unplug the drive.
+{0} is still mounted, so do not unplug the drive yet.
+{0} and {1} are still mounted, so do not unplug the drive yet.
+{0} is in use by {1}.
+#13
+A snapshot keeps all files as they are at that time and takes space only for what changes later. The volumes are unmounted for a few seconds to take one.
+There are none yet.
+Unlock
+Unlock {0}
+The password is only used to open it. It is not saved.
+Password
+The one that was set on the Mac
+Password {0}
+Open with
+Looking into the image…
+This image cannot be opened
+Open encrypted image
+No encrypted APFS volume was found in this file. Compressed and encrypted Mac images (made with "encryption" in Disk Utility) must first be converted on a Mac.
+Also allow changes to the files
+Without it, files can only be opened and copied
+Looking into the drive…
+This volume cannot be opened
+APFS Access cannot read the kind of encryption this volume uses.
+The password is only used to open the volume. It is not saved. The files can be read and copied, but not changed.
+Unlocking…
+The volume was not unlocked
+Enter the password.
+The volume is unlocked.
+The volume could not be opened.
+Eject the volumes of the image to open one.
+Opening the snapshot…
+The snapshot could not be opened
+The snapshot could not be read. If another program is using the drive or image, close it and try again.
+The snapshot is open
+Copy the files you need. When you are done, close the snapshot here.
+Close snapshot
+APFS Access is already running, perhaps for somebody else who is signed in on this PC. Quit it there, then start it here.
+#14
+The password is not right.
+Wait five seconds before the next try.
+An encrypted volume of this drive is open. Eject it first.
+Eject the other volumes of this drive first. An encrypted volume can only be read while nothing else on it changes.
+Another program is using the image. Close it and try again.
+{0} is in use by {1}. It has to be unmounted for a moment before '{2}' can be mounted. Close the files, then try again.
+Another program is using this drive. Close files and programs that use it, then try again.
+A snapshot of this drive is open. Close it first, then try again.
+Windows did not allow access to this drive. Another program may be using it. Close it, then try again.
+The drive changed in the meantime, so nothing was done. Look at it again, then retry.
+The drive is no longer connected. Plug it in again, then retry.
+The drive could not be opened. Unplug it, plug it in again, then retry.
+The drive is too small. APFS needs at least 512 MB.
+This name cannot be used. Leave out / \ : and quotation marks, and shorten it if it is very long.
+That is too many volumes for a drive of this size. Choose fewer.
+This drive divides its space in a way that APFS Access does not support.
+A Windows volume on this drive also uses another drive. Remove that volume in Windows first.
+Windows did not say what is stored on this drive. Unplug it, plug it in again, then retry.
+The drive did not keep what was written to it. Check the cable and the connection. If it happens again, the drive is probably failing.
+A part of the drive could not be read. Check the cable and the connection, and copy important files elsewhere soon.
+#15
+Windows runs from this disk, so it cannot be changed here.
+Windows keeps a page file on this disk, so it cannot be changed here.
+APFS Access itself runs from this disk, so it cannot be changed here.
+APFS Access could not find out which disk Windows runs from, so it changes none.
+The drive is write protected. Look for a small switch on it, then try again.
+This drive has no serial number, so APFS Access cannot be sure that it stays the same drive.
+Only drives connected directly to this PC can be changed, not network, virtual or pooled disks.
+Some files saved earlier have not reached the drive yet. Mount its volumes, eject them, then try again.
+The volumes cannot get that large. Choose a smaller size.
+This volume is no longer there. Look at the drive again.
+APFS Access could not prepare this change safely, so nothing was done. Run Check on the drive.
+The drive is divided in a way that APFS Access cannot change safely. Nothing was done.
+This drive is half of a Fusion Drive. Only a Mac with both halves can work with it.
+This PC does not have enough free memory for a drive with this many files.
+The limit was changed in the meantime. Look at it again, then retry.
+The volume already has this limit.
+The volume already uses more than that. Choose a higher limit, or delete files first.
+The drive is full. Delete some files, then try again.
+The volume can only be read at the moment. Mount it with write access first.
+The volume is busy. Wait a moment, then try again.
+#16
+Something went wrong. Unplug the drive, plug it in again, then retry.
+The drive stopped answering. Unplug it, plug it in again, then retry.
+A part of APFS Access ended unexpectedly. Try again.
+A part of APFS Access is missing. Install it again.
+{0} is in use by {1}. Close it, then try again.
+Done. The volumes now share {0!}.
+What is on it needs at least {0!}.
+The volume '{0}' is added.
+The volume '{0}' is deleted.
+{0!} of space became free.
+The snapshot '{0}' keeps '{1}' as it is now.
+The snapshot is deleted.
+The name does not match the volume, so nothing was deleted.
+The name does not match the drive, so nothing was erased.
+Give the volume a name.
+Give the new volume a name.
+The drive is erased and has {0!} for 1 new volume.
+Unplug it and plug it in again so that Windows notices.
+Erasing was interrupted. What was on the drive may be gone; erase it again.
+The check was stopped.
+The check could not be finished.
+#17
+Checking the files and folders…
+Checking the files and folders of '{0}'…
+Reading the files…
+Reading the files of '{0}'…
+Checking how the space is used…
+Checking the structure of the drive…
+'{0}' is now called '{1}'.
+'{0}' may use all free space now.
+'{0}' may use {1!} at most now.
+The quota size stays as it is.
+Getting ready to check the drive…
+This drive is being checked or changed. Wait until that is finished.
+Changing the size…
+Adding the volume…
+Deleting the volume…
+Taking the snapshot…
+Deleting the snapshot…
+Erasing the drive…
+There is nothing to stop.
+No problems found.
+1 file or folder checked.
+{0#} files and folders checked.
+The drive is in order; there is one thing to know about.
+The drive is in order; there are {0#} things to know about.
+1 problem found.
+{0#} problems found.
+Copy important files to another drive, then erase this one.
+The contents of this file are damaged.
+A part of the contents of this file is missing.
+The drive is erased and has {0!} for {1#} new volumes.
+#18
+Finishing writes to your APFS drives…
+All files
+The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands.
+Install or repair the Microsoft Edge WebView2 Runtime and try again.
+#19
+The {0!} is damaged: {1!}.
+The same place on the drive is used twice, once by the {0!}. One of the two has been overwritten.
+An address in the {0!} points outside the drive.
+An entry in the index of the {0!} is out of date.
+The description of the {0!} does not match its contents.
+The {0!} holds an invalid entry.
+The {0!} holds {1#} records, but {2#} are noted.
+list of space used by files
+container's list of volumes
+volume's list of metadata blocks
+list of snapshots
+description of a volume
+description of a snapshot
+list of files and folders
+list of files in a snapshot
+list of space that is about to be freed
+map of free space
+beginning of the drive
+list of saved states
+encryption keys
+Mac start file
+contents of a file
+its address is outside the drive
+it cannot be read
+its checksum is wrong
+another block is in its place
+it is newer than the drive's last saved state
+a part of it is missing
+two places in it lead to the same part
+an address in it points outside the drive
+a part of it is also used by something else
+a part of it is missing or used twice
+a part of it cannot be read
+a checksum is wrong
+another block is in the place of a part of it
+a part of it is an old copy; a change was never written
+a part of it is newer than the rest
+a part of it has the wrong form
+the layout of a part of it is wrong
+a record reaches outside its block
+a record has an invalid key
+its records are not in order
+a record has the wrong size
+records lie on top of each other
+its description is missing
+its description cannot be read
+it does not fit the size of the drive
+an address in it is invalid
+an address in it is invalid or used twice
+a table of it cannot be used
+a table of it holds an invalid entry
+a part of it is marked as free
+#20
+The number of snapshots does not match the list of snapshots.
+The lists of snapshots do not match each other.
+"{0}" in this folder has an invalid name.
+"{0}" in this folder is filed under the wrong name, so it cannot be opened.
+A file in a snapshot uses space that is not reserved for it.
+The {0!} record of this file or folder is damaged.
+main
+attribute
+hard link
+encryption
+folder
+contents
+name
+Items in this folder: {0#} found, {1#} noted.
+This file has items in it as if it were a folder.
+The target of this symbolic link is missing.
+The compressed contents of this file are missing.
+The main name of this file does not match its list of names.
+The noted size of the empty parts of this file is wrong.
+This is not a normal file, but it has contents like one.
+Records of a file or folder exist, but the file or folder itself is missing.
+A name in this folder leads to a file that does not exist.
+The top folder is not listed as a folder. This is harmless; early versions of APFS Access made drives like that.
+This folder is in no other folder, so nobody can open it.
+This file is in no folder, so nobody can open it.
+This folder is in more than one place.
+Names of this file: {0#} found, {1#} noted.
+The folder shows this item as another kind than it is.
+A name of this file is missing in its list of names.
+The name or folder noted in this item is not where it is.
+Folders lie inside each other in a circle, so nobody can open them.
+The list of names of this file does not match the names in its folders.
+The contents of an attribute of this file are missing.
+The contents of this file are missing.
+{0!} takes up {1!} instead of the noted {2!}.
+{0!} is noted as {1!} long, but has only {2!} of space.
+The file
+An attribute of the file
+File contents that belong to no file take up {0!}.
+Files that share these contents: {0#} found, {1#} noted.
+The same place on the drive is noted twice for files.
+The file uses space that is not reserved for it. It could be overwritten.
+Space is reserved for file contents that no longer exist.
+More files are noted for a place on the drive than use it, so its space is never freed.
+Fewer files are noted for a place on the drive than use it. The contents of a file could be overwritten.
+{0!} of this file cannot be read from the drive.
+{0!} of the file contents cannot be read from the drive.
+#21
+The description of a volume is damaged.
+The name of the volume is invalid.
+The size limit of the volume is {0!}, but it uses or reserves more.
+This volume is encrypted. Its files and folders were not checked, because that needs the password.
+This is a sealed system volume of a Mac. Its files and folders were not checked.
+The next new file would get a number that is already in use, which damages both files.
+The list of metadata blocks holds a block that nothing uses.
+{0!} in this volume: {1#} found, {2#} noted.
+Files
+Folders
+Symbolic links
+Special files
+The volume uses {0!}, but {1!} is noted.
+This file uses {0!} that are marked as free space. New files could overwrite it.
+The drive's own records use {0!} that are marked as free space. New files could overwrite it.
+Space that is still in use ({0!}) is about to be freed. New files could overwrite it.
+The noted amount of space that is about to be freed is wrong.
+The noted amount of free space is wrong: {0!} instead of {1!}.
+The noted amount of free space is wrong for one part of the drive.
+The noted amount of space kept free for volumes is wrong.
+Lost space: {0!} (places: {1#}) of the drive are marked as used, but belong to nothing. No file is affected.
+The map of free space keeps {0#} blocks that it does not use. No file is affected.
+The description of the drive is damaged.
+The description of the drive at its beginning is damaged.
+The drive says it is larger than the space it lies in. Files at its end are missing.
+The drive holds no complete saved state.
+The beginning of the drive was saved only in part. The drive opens all the same, and no file is affected.
+Changing the size of this drive was interrupted. It has its old size, and the files are safe. Change the size again to finish.
+The newest state of the drive was not saved completely. The state before it is used.
+A volume of this drive is missing.
+The drive stopped answering. It may have been unplugged.
+The index of this drive is too large to check.
+The beginning of the drive cannot be read.
+This is not an APFS drive, or its beginning is destroyed.
+This is one half of a Fusion Drive. Fusion Drives cannot be checked.
+There is not enough memory to check this drive.
+#22
+The snapshots could not be read. Run Check on the drive.
+No readable APFS was found on this drive.
+The quota size of an encrypted volume cannot be changed here.
+The drive could not be handled ({0}). Unplug it, plug it in again, then retry.
+Some files saved to '{0}' earlier have not reached the drive yet. Mount it, eject it, then try again.
+The volumes share {0!}, so a larger limit would change nothing.
+There is no APFS on this drive that could be checked.
+The work ended unexpectedly. Look at the drive again.
+The name is still '{0}'.
+The volumes could not be ejected safely, so nothing was done.
+APFS Access is still starting. Try again in a moment.
+The image is unlocked already.
+The image was unlocked but is not ready. Lock it and try again.
+The image is in use or was not locked safely.
+The image has changed since it was added. Open it again.
+The image was opened for reading only. Open it for changes to change its password.
+It is not certain whether the password was changed. Open the image again and try the new password, then the old one.
+The encrypted volume is no longer connected.
+This image does not have exactly one password, so it can only be opened for reading.
+This image has snapshots, so it can only be opened for reading.
+This image holds too many files to change it here. It can only be opened for reading.
+This volume, or a copy of it, is open already.
+APFS drive '{0}' is reconnecting after sleep.

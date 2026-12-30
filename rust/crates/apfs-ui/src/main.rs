@@ -19,6 +19,7 @@ mod report;
 mod settings;
 mod shell;
 mod view;
+mod words;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};

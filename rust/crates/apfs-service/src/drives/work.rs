@@ -481,7 +481,7 @@ impl Service {
         found.fits(container, limit)?;
         let limit = whole_blocks(limit);
         if limit == seen {
-            return Ok("The size limit stays as it is.".into());
+            return Ok("The quota size stays as it is.".into());
         }
         if self.writable_mount_of(id)?.is_some() {
             let done = self.engine.backend.set_live_volume_limit(container, object, seen, limit, &CancelToken::none()).map_err(|e| e.to_string())?;

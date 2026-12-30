@@ -1,0 +1,731 @@
+#1
+Actualiser
+Recherche à nouveau les disques APFS connectés
+Images disque
+Pour les fichiers image qui contiennent un disque APFS
+Paramètres
+Paramètres, mises à jour et aide
+Opération en cours
+Actions pour la sélection
+Disques
+Externes
+Internes
+Ouvrir
+Affiche les fichiers dans l’Explorateur de fichiers
+Verrouiller
+Termine l’enregistrement, puis verrouille le volume. Le mot de passe permet de le rouvrir.
+Éjecter
+Termine l’enregistrement et démonte ce volume. « Monter » le rend de nouveau accessible.
+Autres actions pour ce volume
+Change la lettre de ce volume dans l’Explorateur de fichiers
+Éjecter {0}
+Éjecte {0}
+Afficher
+Volumes
+Attendez la fin de l’opération en cours.
+Recherche de disques…
+Aucun disque APFS connecté
+Branchez un disque APFS. Il apparaîtra ici et dans l’Explorateur de fichiers, sous Ce PC.
+Texte copié
+Unité
+Autre volume
+Retirer ce volume
+Utiliser tout l’espace disponible
+Taille
+{0} passe de {1} à {2}. Tous les fichiers restent intacts.
+{0} passe de {1} à {2}, soit {3} de plus. Tous les fichiers restent intacts.
+{0} passe de {1} à {2}, soit {3} de plus pour {4}. Tous les fichiers restent intacts.
+Entrez une taille.
+C’est la taille actuelle.
+Il n’y a de la place que pour {0}.
+Sa taille est de {0} et il lui faut au moins {1}.
+Sa taille est de {0} et il ne peut que grandir, car il est plein.
+#2
+Afficher les détails
+Masquer les détails
+Relancer pour mettre à jour
+Relancer pour passer à la version {0}
+APFS Access {0} est prêt. Vos disques sont éjectés en toute sécurité, puis la nouvelle version s’installe et démarre toute seule.
+Rétablir l’accès complet
+Recherche d’abord des dommages sur tout le disque, puis essaie de rouvrir le volume en écriture
+Lecture et écriture
+Écriture en cours
+Lecture seule
+À vérifier
+Problème
+Reconnexion
+Verrouillé
+Non monté
+L’accès complet en lecture et en écriture est disponible.
+Les dernières modifications sont en cours d’enregistrement. Attendez un instant avant de débrancher le disque.
+APFS Access termine les opérations en attente avant l’arrêt ou l’éjection.
+Une opération sur un fichier est encore en cours.
+Monté en lecture seule, selon votre choix. Les fichiers peuvent être ouverts et copiés, mais pas modifiés.
+Il est en lecture seule, car modifier ses fichiers n’était pas sûr. Ils peuvent toujours être ouverts et copiés.
+Raison : {0}
+Quelque chose ne va pas avec ce volume. « Rétablir l’accès complet » vérifie le disque et remonte le volume.
+Ses fichiers ne peuvent pas être modifiés pour l’instant. Raison : {0}
+Un problème est survenu avec ce volume. « Rétablir l’accès complet » vérifie le disque et remonte le volume.
+Le disque n’a pas pu être éjecté, car des fichiers ou dossiers y sont ouverts. Fermez les fenêtres de l’Explorateur de fichiers et les programmes qui utilisent le disque, puis réessayez.
+Le disque n’a pas pu être ouvert en toute sécurité. Débranchez-le et rebranchez-le, ou redémarrez APFS Access.
+Le disque est encore en cours de libération. Attendez quelques secondes et réessayez ; si cela ne suffit pas, rebranchez-le.
+Un autre programme utilise le disque en ce moment. Attendez un instant, puis cliquez sur « Actualiser ».
+Le disque n’est pas encore prêt. Attendez un instant, puis cliquez sur « Actualiser ».
+Aucun volume APFS lisible n’a été trouvé sur ce disque.
+Les vérifications pour une écriture sûre n’ont pas toutes réussi : le disque peut seulement être lu. Vous pouvez ouvrir et copier ses fichiers.
+Un problème est survenu. Rebranchez le disque ou redémarrez APFS Access.
+Détails : {0}
+{0} libres sur {1}
+#3
+aucun
+Aucune
+Une opération est en cours sur ce disque.
+En attente du retour du disque après la mise en veille.
+Le volume est déverrouillé. Ses fichiers peuvent être ouverts et copiés, mais pas modifiés.
+Non déverrouillé. Réessayez.
+Ce volume est verrouillé. Son mot de passe l’ouvre en lecture.
+Cette image est verrouillée. Son mot de passe l’ouvre.
+Ce volume est chiffré et ne peut donc pas être monté.
+Le volume APFS n’est pas monté.
+Ce volume appartient à macOS et ne peut être ouvert qu’en lecture seule.
+Un autre volume de ce disque est chiffré. APFS Access ne peut pas encore ouvrir celui-ci en même temps.
+Ce volume utilise des fonctions APFS qu’APFS Access ne prend pas en charge.
+Déverrouiller…
+Demande le mot de passe et ouvre le volume
+Monter
+Rend les fichiers accessibles dans l’Explorateur de fichiers
+Consulter en lecture seule
+Ouvre le volume pour consulter et copier ses fichiers
+Retirer de cette liste
+Le fichier image lui-même n’est pas supprimé
+Remonter en lecture seule
+Protège les fichiers contre toute modification jusqu’à ce que vous l’autorisiez de nouveau
+Remonter avec accès en écriture
+Les fichiers pourront de nouveau être modifiés
+Monter en lecture seule
+Les fichiers peuvent être ouverts et copiés, mais pas modifiés
+Changer la lettre de lecteur…
+La lettre de ce volume dans l’Explorateur de fichiers
+Ce volume n’a pas de lettre attribuée qui puisse être enregistrée.
+#4
+Recherche de disques APFS…
+Aucun volume APFS monté.
+1 volume APFS monté. {0}
+{0} volumes APFS montés. {1}
+Les dernières écritures se terminent.
+Au moins un est en lecture seule.
+Au moins un est à vérifier.
+Comme Windows
+Clair
+Sombre
+Langue (Language)
+Démarrer réduit dans la zone de notification
+Au démarrage avec Windows, seule l’icône à côté de l’horloge apparaît
+Ne s’applique que si APFS Access démarre avec Windows.
+Ouvrir une image chiffrée…
+Choisissez un fichier image de Mac protégé par un mot de passe
+Démarrer avec Windows
+Vos disques sont prêts dès l’ouverture de session
+Afficher les conseils
+De courtes explications comme celle-ci
+Thème
+Copier le rapport de problème…
+Affiche d’abord le texte. Il ne contient ni noms ni fichiers, et rien n’est envoyé.
+Ouvrir la page GitHub
+Ouvre votre navigateur : nouveautés, aide et signalement de problèmes
+Donner une étoile sur GitHub
+L’application vous plaît ? Ouvre votre navigateur : un clic sur Star aide d’autres personnes à la trouver.
+Rechercher des mises à jour
+Recherche seulement une version plus récente. C’est vous qui décidez quand l’installer.
+Quitter APFS Access
+Éjecte d’abord tous les volumes APFS en toute sécurité
+APFS Access : un problème demande votre attention
+APFS Access : 1 volume monté
+APFS Access : {0} volumes montés
+APFS Access : 1 volume monté, à vérifier
+APFS Access : {0} volumes montés, un à vérifier
+APFS Access : 1 volume monté, enregistrement en cours
+APFS Access : {0} volumes montés, enregistrement en cours
+APFS Access : recherche de disques
+APFS Access : fermeture
+APFS Access : aucun volume monté
+Éjecter les disques APFS
+Éjecter les disques APFS ({0})
+Tout éjecter
+Afficher APFS Access
+Quitter
+#5
+Volume APFS chiffré
+CHIFFRÉ
+SANS APFS
+1 CONTENEUR, 1 VOLUME
+1 CONTENEUR, {0} VOLUMES
+{0} CONTENEURS, 1 VOLUME
+{0} CONTENEURS, {1} VOLUMES
+UTILISÉ PAR 1 VOLUME
+PARTAGÉ PAR {0} VOLUMES
+Point de montage
+Type
+Connexion
+Appareil
+Capacité
+Table de partition
+Utilisé par APFS
+Non utilisé
+Disponible
+Utilisé
+Extensible jusqu’à
+Aucun espace en plus
+Fichier
+Accès
+Lecture et écriture
+Écriture
+Sécurité
+Récupération
+non nécessaire
+Modifications non enregistrées
+Dernier enregistrement
+Réserve
+Blocage d’écriture
+Restrictions
+UUID du volume
+ID du volume
+ID de l’appareil
+Volume
+Format
+Point de montage
+Taille du conteneur
+Espace libre du conteneur
+Début du conteneur
+UUID du conteneur
+Disque
+Taille du disque
+Table de partition
+Numéro de série
+{0} ({1} octets)
+#6
+Éjecter l’image
+Termine l’enregistrement et démonte tous les volumes de cette image
+Éjecter le disque
+Termine l’enregistrement et démonte tous les volumes, pour que vous puissiez débrancher le disque
+Éjecter le conteneur
+Termine l’enregistrement et démonte tous les volumes de ce conteneur
+Tout monter
+Monte ici tous les volumes qui ne sont pas encore montés
+Ajouter
+Crée un autre volume, qui partage l’espace de ce conteneur
+Supprimer
+Supprime ce volume et tout son contenu. Une confirmation est demandée.
+Effacer
+Supprime tout le contenu de ce disque et le reconfigure. Une confirmation est demandée.
+Redimensionner
+Agrandit ou réduit ce conteneur. Tous les fichiers sont conservés.
+Renommer
+Donne un autre nom à ce volume
+Définit l’espace maximal que ce volume peut utiliser
+Instantanés
+Conserve tous les fichiers dans leur état actuel, pour les consulter plus tard
+Vérifier
+Recherche des dommages sur ce disque. Ne modifie et ne répare rien.
+Informations
+Affiche toutes les informations connues
+#7
+Seul un disque entier peut être effacé. Sélectionnez d’abord le disque.
+« Vérifier » examine tout le disque. Sélectionnez d’abord le disque.
+Les volumes partagent l’espace de leur conteneur. Sélectionnez le conteneur ou définissez une taille du quota.
+Sélectionnez d’abord un conteneur.
+Un conteneur n’a pas de nom. Sélectionnez un volume pour le renommer.
+« Redimensionner » change la taille du conteneur. Un quota concerne un seul volume : sélectionnez-le d’abord.
+Sélectionnez d’abord un volume.
+Une image chiffrée peut seulement être déverrouillée et verrouillée ici.
+Image disque chiffrée
+Attendez la fin de l’opération sur ce disque.
+Il n’y a pas d’APFS sur ce disque.
+Un volume chiffré ne peut être ouvert qu’en lecture.
+Il est plein et il n’y a pas d’espace inutilisé juste après.
+Autre
+Image disque
+Disque physique externe {0}
+Disque physique interne {0}
+Non partitionné
+Table de partition GUID
+Enregistrement de démarrage principal (MBR)
+Fichier image
+Réservé
+Récupération Windows
+Un fichier image ne peut pas être effacé. Supprimez plutôt le fichier.
+Conteneur
+Conteneur {0}
+Disque {0}
+APFS lui-même
+Libre
+Conteneur APFS
+Conteneur APFS sur {0}
+Volume APFS · {0}
+{0} · {1}
+APFS (sensible à la casse)
+APFS (chiffré)
+APFS (sensible à la casse, chiffré)
+macOS a créé ce volume pour lui-même : il n’est donc pas modifié.
+Ce volume est chiffré. APFS Access peut l’ouvrir en lecture, mais pas encore le modifier sur un disque.
+C’est le seul volume. Supprimez plutôt le fichier image.
+C’est le seul volume. Effacez plutôt le disque.
+Autres volumes
+#8
+Vérification de « {0} »
+Vérification de « {0} »
+Redimensionnement de « {0} »
+Redimensionnement de « {0} »
+Ajout d’un volume à « {0} »
+Nouveau volume sur « {0} »
+Suppression d’un volume de « {0} »
+Volume supprimé de « {0} »
+Nouvel instantané sur « {0} »
+Suppression d’un instantané de « {0} »
+Instantané supprimé de « {0} »
+Effacement de « {0} »
+Effacement de « {0} »
+Échec : {0}
+Terminé
+Préparation…
+et {0} de plus
+Masquer
+Arrêter
+Le disque n’est plus connecté.
+Nom
+APFS convient à presque tout le monde. Avec « sensible à la casse », « Photo » et « photo » peuvent être deux fichiers différents.
+Affiché dans l’Explorateur de fichiers et sur un Mac. Vous pourrez le changer plus tard.
+Laissez vide pour ne pas fixer de limite. Le volume peut alors utiliser tout l’espace libre du conteneur, qu’il partage avec les autres volumes.
+#9
+Ajouter un volume à « {0} » ?
+Le nouveau volume partage les {0} d’espace libre avec les autres. Les volumes sont démontés pendant quelques secondes : fermez d’abord leurs fichiers.
+Taille du quota (facultative)
+Taille du quota
+Ajouter
+Supprimer le volume « {0} » ?
+Le volume et tout son contenu, {0} de fichiers, seront supprimés définitivement et ne pourront pas être récupérés. Les autres volumes restent intacts.
+Pour confirmer, tapez le nom du volume : {0}
+Supprimer
+• {0} : {1} de fichiers
+• {0} : un volume chiffré
+• {0} : une partition de {1}
+Pour Windows, il semble vide.
+Effacer « {0} » ?
+Tout le contenu de ce disque {0} de {1} sera supprimé définitivement et ne pourra pas être récupéré :
+Ajouter un autre volume
+Pour confirmer, tapez le nom du disque : {0}
+Redimensionner « {0} » sur {1} ?
+Faites glisser la poignée ou entrez une taille. Les volumes sont démontés pendant quelques secondes : fermez d’abord leurs fichiers.
+Appliquer
+APFS Access recherche des dommages sur tout le disque. Il ne fait que regarder et ne répare rien. Les volumes sont démontés pendant la vérification, puis remontés : fermez d’abord leurs fichiers.
+Trouve les fichiers dont le contenu est endommagé. Lit tout le disque, ce qui peut prendre des heures.
+Lire aussi chaque fichier (bien plus long)
+Les volumes d’un conteneur partagent son espace. Une limite empêche celui-ci d’en utiliser plus que sa part.
+Taille du quota de « {0} »
+Vérifier « {0} » ?
+Ce disque n’est plus connecté.
+Nom du nouvel instantané
+Pour retrouver le bon plus tard
+Instantanés de « {0} »
+Créer un instantané
+Vous ne pourrez plus y retrouver les fichiers supprimés ou modifiés depuis. Les fichiers du volume restent intacts. Les volumes sont démontés pendant quelques secondes : fermez d’abord leurs fichiers.
+Supprimer l’instantané « {0} » ?
+Affiché dans l’Explorateur de fichiers et sur un Mac
+Renommer « {0} » ?
+Ses fichiers restent intacts.
+#10
+Rien n’a été fait
+Changement de nom…
+Le volume n’a pas été renommé
+La limite n’a pas été modifiée
+Entrez une taille, par exemple 200 Go, ou rien pour ne pas fixer de limite.
+Enregistrement…
+Le volume n’a pas été ajouté
+Entrez un quota, par exemple 200 Go, ou rien pour ne pas en fixer.
+Arrêt de la vérification…
+APFS Access est toujours en cours d’exécution
+Éjection des disques APFS…
+Arrêter la vérification ?
+Un disque est encore en cours de vérification. Arrêter la vérification ne modifie rien sur le disque.
+Arrêter et quitter
+Veuillez patienter un instant
+Quitter maintenant pourrait endommager le disque. Ne le débranchez pas. Cela ne dure qu’un court instant ; quittez de nouveau ensuite.
+Annuler
+Fermer
+OK
+#11
+Recherche d’une mise à jour…
+APFS Access est passé à la version {0}.
+APFS Access se ferme.
+La mise à jour n’a pas été installée.
+APFS Access est à jour.
+APFS Access {0} est disponible. Cette copie vient du paquet ZIP : téléchargez le nouveau ZIP sur la page GitHub.
+Téléchargement de la mise à jour : {0}
+APFS Access {0} est prêt. Cliquez sur « Relancer pour mettre à jour » pour l’installer.
+Recherche de fichiers ouverts…
+{0} alors que des fichiers sont ouverts ?
+Les modifications qui n’y sont pas encore enregistrées seraient perdues.
+Mieux vaut d’abord fermer les fichiers.
+{0} quand même
+Remonter
+Changer la lettre
+Mettre à jour
+La recherche de disques a échoué
+Le paramètre n’a pas été enregistré
+Préparation du rapport…
+Le rapport n’a pas pu être créé
+Copier ce rapport de problème ?
+Voici tout ce qui est copié. Les noms de vos disques, volumes et fichiers, leurs identifiants et leurs emplacements sont omis. Rien n’est envoyé : le rapport ne quitte ce PC que si vous le collez quelque part. Tout le monde peut lire ce qui est sur GitHub.
+Copier
+La mise à jour n’a pas pu être téléchargée
+Mise à jour. APFS Access redémarre tout seul…
+La mise à jour n’a pas été installée
+#12
+Éjection du disque APFS…
+Éjection de tous les volumes…
+Ce volume n’est plus connecté.
+Ce volume ne peut pas être utilisé
+{0} n’a pas pu être monté
+Ouverture du disque…
+{0} est prêt.
+Verrouillage…
+Le volume n’a pas pu être verrouillé
+Le volume est verrouillé.
+{0} n’a pas pu être éjecté
+Retrait…
+L’image n’a pas été retirée
+Retirée de la liste. Le fichier est toujours là.
+Changement de la lettre de lecteur…
+La lettre de lecteur n’a pas été modifiée
+Rétablissement de l’accès complet…
+L’accès complet à {0} n’a pas été rétabli
+L’accès complet à {0} est rétabli.
+Lecture des instantanés…
+Les instantanés n’ont pas pu être lus
+La lettre de lecteur de ce volume ne peut pas être modifiée.
+Lettre de lecteur pour {0}
+Ce volume reçoit cette lettre à chaque montage, tant qu’elle est libre.
+Seules les lettres libres en ce moment figurent dans la liste
+Lettre
+Enregistrer
+Copié. Vous pouvez maintenant le coller dans un signalement sur GitHub.
+Un autre programme utilise le presse-papiers. Réessayez.
+Enregistrement de la lettre préférée…
+La lettre de lecteur n’a pas été enregistrée
+Utiliser {0}: maintenant ?
+{0} est éjecté un instant et revient avec la lettre {1}:. Fermez d’abord ses fichiers et dossiers. Sinon, la nouvelle lettre servira la prochaine fois.
+Changer maintenant
+La prochaine fois
+La lettre {0}: est enregistrée.
+Au moins un volume n’a pas été éjecté
+Éjecté en toute sécurité.
+Ce disque ou conteneur n’est plus connecté, ou ne contient aucun volume.
+Montage de tous les volumes…
+Au moins un volume n’a pas pu être monté
+Tous les volumes sont montés.
+Aucun volume APFS n’est monté.
+Au moins un disque n’a pas pu être éjecté
+Tous les volumes APFS sont éjectés en toute sécurité.
+Veuillez attendre la fin de l’opération en cours.
+L’opération s’est terminée de façon inattendue.
+Impossible de l’ouvrir
+Vous pouvez débrancher le disque maintenant.
+Windows utilise une autre partie de ce disque. Éjectez-la dans l’Explorateur de fichiers avant de débrancher le disque.
+{0} est encore monté : ne débranchez pas encore le disque.
+{0} et {1} sont encore montés : ne débranchez pas encore le disque.
+{0} est utilisé par {1}.
+#13
+Un instantané conserve tous les fichiers tels qu’ils sont à ce moment et n’occupe de l’espace que pour ce qui change ensuite. Les volumes sont démontés pendant quelques secondes pour le créer.
+Il n’y en a pas encore.
+Déverrouiller
+Déverrouiller {0}
+Le mot de passe sert seulement à l’ouvrir. Il n’est pas enregistré.
+Mot de passe
+Celui qui a été défini sur le Mac
+Mot de passe {0}
+Ouvrir avec
+Examen de l’image…
+Cette image ne peut pas être ouverte
+Ouvrir une image chiffrée
+Aucun volume APFS chiffré n’a été trouvé dans ce fichier. Les images Mac compressées et chiffrées (créées avec « Chiffrement » dans Utilitaire de disque) doivent d’abord être converties sur un Mac.
+Autoriser aussi la modification des fichiers
+Sinon, les fichiers peuvent seulement être ouverts et copiés
+Examen du disque…
+Ce volume ne peut pas être ouvert
+APFS Access ne sait pas lire le type de chiffrement de ce volume.
+Le mot de passe sert seulement à ouvrir le volume. Il n’est pas enregistré. Les fichiers peuvent être lus et copiés, mais pas modifiés.
+Déverrouillage…
+Le volume n’a pas été déverrouillé
+Entrez le mot de passe.
+Le volume est déverrouillé.
+Le volume n’a pas pu être ouvert.
+Éjectez les volumes de l’image pour ouvrir un instantané.
+Ouverture de l’instantané…
+L’instantané n’a pas pu être ouvert
+L’instantané n’a pas pu être lu. Si un autre programme utilise le disque ou l’image, fermez-le et réessayez.
+L’instantané est ouvert
+Copiez les fichiers dont vous avez besoin. Ensuite, fermez l’instantané ici.
+Fermer l’instantané
+APFS Access est déjà ouvert, peut-être pour une autre personne connectée à ce PC. Quittez-le là-bas, puis démarrez-le ici.
+#14
+Le mot de passe est incorrect.
+Attendez cinq secondes avant de réessayer.
+Un volume chiffré de ce disque est ouvert. Éjectez-le d’abord.
+Éjectez d’abord les autres volumes de ce disque. Un volume chiffré ne peut être lu que si rien d’autre n’y change.
+Un autre programme utilise l’image. Fermez-le et réessayez.
+{0} est utilisé par {1}. Il doit être démonté un instant pour que « {2} » puisse être monté. Fermez les fichiers, puis réessayez.
+Un autre programme utilise ce disque. Fermez les fichiers et programmes qui l’utilisent, puis réessayez.
+Un instantané de ce disque est ouvert. Fermez-le d’abord, puis réessayez.
+Windows n’a pas autorisé l’accès à ce disque. Un autre programme l’utilise peut-être. Fermez-le, puis réessayez.
+Le disque a changé entre-temps : rien n’a été fait. Examinez-le de nouveau, puis réessayez.
+Le disque n’est plus connecté. Rebranchez-le, puis réessayez.
+Le disque n’a pas pu être ouvert. Débranchez-le, rebranchez-le, puis réessayez.
+Le disque est trop petit. APFS a besoin d’au moins 512 Mo.
+Ce nom ne peut pas être utilisé. Évitez / \ : et les guillemets, et raccourcissez-le s’il est très long.
+C’est trop de volumes pour un disque de cette taille. Choisissez-en moins.
+Ce disque divise son espace d’une façon qu’APFS Access ne prend pas en charge.
+Un volume Windows de ce disque utilise aussi un autre disque. Supprimez d’abord ce volume dans Windows.
+Windows n’a pas indiqué ce que contient ce disque. Débranchez-le, rebranchez-le, puis réessayez.
+Le disque n’a pas conservé ce qui y a été écrit. Vérifiez le câble et la connexion. Si cela se reproduit, le disque est probablement défaillant.
+Une partie du disque n’a pas pu être lue. Vérifiez le câble et la connexion, et copiez vite les fichiers importants ailleurs.
+#15
+Windows s’exécute depuis ce disque : il ne peut donc pas être modifié ici.
+Windows garde un fichier d’échange sur ce disque : il ne peut donc pas être modifié ici.
+APFS Access s’exécute lui-même depuis ce disque : il ne peut donc pas être modifié ici.
+APFS Access n’a pas pu déterminer depuis quel disque Windows s’exécute et n’en modifie donc aucun.
+Le disque est protégé en écriture. Regardez s’il comporte un petit interrupteur, puis réessayez.
+Ce disque n’a pas de numéro de série : APFS Access ne peut pas être sûr qu’il s’agit toujours du même disque.
+Seuls les disques connectés directement à ce PC peuvent être modifiés, pas les disques réseau, virtuels ou d’un pool de stockage.
+Des fichiers enregistrés plus tôt ne sont pas encore arrivés sur le disque. Montez ses volumes, éjectez-les, puis réessayez.
+Les volumes ne peuvent pas devenir aussi grands. Choisissez une taille plus petite.
+Ce volume n’est plus là. Examinez de nouveau le disque.
+APFS Access n’a pas pu préparer cette modification en toute sécurité : rien n’a été fait. Lancez « Vérifier » sur le disque.
+Le disque est partitionné d’une façon qu’APFS Access ne peut pas modifier en toute sécurité. Rien n’a été fait.
+Ce disque est la moitié d’un Fusion Drive. Seul un Mac avec les deux moitiés peut l’utiliser.
+Ce PC n’a pas assez de mémoire libre pour un disque contenant autant de fichiers.
+La limite a été modifiée entre-temps. Examinez-la de nouveau, puis réessayez.
+Le volume a déjà cette limite.
+Le volume utilise déjà plus que cela. Choisissez une limite plus haute ou supprimez d’abord des fichiers.
+Le disque est plein. Supprimez des fichiers, puis réessayez.
+Pour le moment, le volume peut seulement être lu. Montez-le d’abord avec accès en écriture.
+Le volume est occupé. Attendez un instant, puis réessayez.
+#16
+Un problème est survenu. Débranchez le disque, rebranchez-le, puis réessayez.
+Le disque ne répond plus. Débranchez-le, rebranchez-le, puis réessayez.
+Une partie d’APFS Access s’est arrêtée de façon inattendue. Réessayez.
+Il manque une partie d’APFS Access. Réinstallez-le.
+{0} est utilisé par {1}. Fermez ce programme, puis réessayez.
+Terminé. Les volumes partagent maintenant {0}.
+Son contenu a besoin d’au moins {0}.
+Le volume « {0} » est ajouté.
+Le volume « {0} » est supprimé.
+{0} d’espace ont été libérés.
+L’instantané « {0} » conserve « {1} » dans son état actuel.
+L’instantané est supprimé.
+Le nom ne correspond pas au volume : rien n’a été supprimé.
+Le nom ne correspond pas au disque : rien n’a été effacé.
+Donnez un nom au volume.
+Donnez un nom au nouveau volume.
+Le disque est effacé et offre {0} pour 1 nouveau volume.
+Débranchez-le et rebranchez-le pour que Windows détecte le changement.
+L’effacement a été interrompu. Le contenu du disque est peut-être perdu ; effacez-le de nouveau.
+La vérification a été arrêtée.
+La vérification n’a pas pu se terminer.
+#17
+Vérification des fichiers et dossiers…
+Vérification des fichiers et dossiers de « {0} »…
+Lecture des fichiers…
+Lecture des fichiers de « {0} »…
+Vérification de l’utilisation de l’espace…
+Vérification de la structure du disque…
+« {0} » s’appelle maintenant « {1} ».
+« {0} » peut maintenant utiliser tout l’espace libre.
+« {0} » peut maintenant utiliser {1} au maximum.
+La taille du quota reste inchangée.
+Préparation de la vérification du disque…
+Ce disque est en cours de vérification ou de modification. Attendez la fin de l’opération.
+Changement de la taille…
+Ajout du volume…
+Suppression du volume…
+Création de l’instantané…
+Suppression de l’instantané…
+Effacement du disque…
+Il n’y a rien à arrêter.
+Aucun problème trouvé.
+1 fichier ou dossier vérifié.
+{0} fichiers et dossiers vérifiés.
+Le disque est en ordre ; il y a une chose à savoir.
+Le disque est en ordre ; il y a {0} choses à savoir.
+1 problème trouvé.
+{0} problèmes trouvés.
+Copiez les fichiers importants sur un autre disque, puis effacez celui-ci.
+Le contenu de ce fichier est endommagé.
+Une partie du contenu de ce fichier manque.
+Le disque est effacé et offre {0} pour {1} nouveaux volumes.
+#18
+Finalisation de l’écriture sur vos disques APFS…
+Tous les fichiers
+La fenêtre d’APFS Access n’a pas pu s’ouvrir. Vos disques continuent de fonctionner ; l’icône de la zone de notification donne accès aux commandes principales.
+Installez ou réparez Microsoft Edge WebView2 Runtime, puis réessayez.
+#19
+L’élément « {0} » est endommagé : {1}.
+Le même emplacement du disque est utilisé deux fois, dont une fois par l’élément « {0} ». L’un des deux contenus a été écrasé.
+Dans l’élément « {0} », une adresse pointe en dehors du disque.
+Dans l’élément « {0} », une entrée de l’index n’est plus à jour.
+La description de l’élément « {0} » ne correspond pas à son contenu.
+L’élément « {0} » contient une entrée non valide.
+L’élément « {0} » contient {1} enregistrements, mais {2} sont indiqués.
+liste de l’espace utilisé par les fichiers
+liste des volumes du conteneur
+liste des blocs de métadonnées du volume
+liste des instantanés
+description d’un volume
+description d’un instantané
+liste des fichiers et dossiers
+liste des fichiers d’un instantané
+liste de l’espace bientôt libéré
+carte de l’espace libre
+début du disque
+liste des états enregistrés
+clés de chiffrement
+fichier de démarrage du Mac
+contenu d’un fichier
+son adresse est en dehors du disque
+il est illisible
+sa somme de contrôle est incorrecte
+un autre bloc se trouve à sa place
+il est plus récent que le dernier état enregistré du disque
+il en manque une partie
+deux de ses emplacements mènent à la même partie
+une de ses adresses pointe en dehors du disque
+une de ses parties est aussi utilisée par autre chose
+une de ses parties manque ou est utilisée deux fois
+une de ses parties est illisible
+une somme de contrôle est incorrecte
+un autre bloc se trouve à la place d’une de ses parties
+une de ses parties est une ancienne copie ; une modification n’a jamais été écrite
+une de ses parties est plus récente que le reste
+une de ses parties n’a pas la bonne forme
+la disposition d’une de ses parties est incorrecte
+un enregistrement dépasse les limites de son bloc
+un enregistrement a une clé non valide
+ses enregistrements ne sont pas dans l’ordre
+un enregistrement n’a pas la bonne taille
+des enregistrements se chevauchent
+sa description manque
+sa description est illisible
+il ne correspond pas à la taille du disque
+une de ses adresses n’est pas valide
+une de ses adresses n’est pas valide ou est utilisée deux fois
+une de ses tables est inutilisable
+une de ses tables contient une entrée non valide
+une de ses parties est marquée comme libre
+#20
+Le nombre d’instantanés ne correspond pas à la liste des instantanés.
+Les listes d’instantanés ne concordent pas.
+Dans ce dossier, « {0} » a un nom non valide.
+Dans ce dossier, « {0} » est classé sous un mauvais nom et ne peut donc pas être ouvert.
+Un fichier d’un instantané utilise de l’espace qui ne lui est pas réservé.
+L’enregistrement « {0} » de ce fichier ou dossier est endommagé.
+principal
+attribut
+lien physique
+chiffrement
+dossier
+contenu
+nom
+Éléments de ce dossier : nombre trouvé {0}, nombre indiqué {1}.
+Ce fichier contient des éléments comme s’il s’agissait d’un dossier.
+La cible de ce lien symbolique manque.
+Le contenu compressé de ce fichier manque.
+Le nom principal de ce fichier ne correspond pas à sa liste de noms.
+La taille indiquée pour les parties vides de ce fichier est incorrecte.
+Ce n’est pas un fichier normal, mais il a un contenu comme s’il en était un.
+Il existe des enregistrements d’un fichier ou dossier, mais le fichier ou dossier lui-même manque.
+Un nom de ce dossier mène à un fichier qui n’existe pas.
+Le dossier principal n’est pas répertorié comme dossier. C’est sans gravité ; les premières versions d’APFS Access créaient des disques de ce type.
+Ce dossier ne se trouve dans aucun autre dossier : personne ne peut donc l’ouvrir.
+Ce fichier ne se trouve dans aucun dossier : personne ne peut donc l’ouvrir.
+Ce dossier se trouve à plusieurs endroits.
+Noms de ce fichier : nombre trouvé {0}, nombre indiqué {1}.
+Le dossier présente cet élément comme étant d’un autre type que le sien.
+Un nom de ce fichier manque dans sa liste de noms.
+Le nom ou le dossier indiqué dans cet élément ne correspond pas à son emplacement réel.
+Des dossiers se contiennent les uns les autres en boucle : personne ne peut donc les ouvrir.
+La liste de noms de ce fichier ne correspond pas aux noms présents dans ses dossiers.
+Le contenu d’un attribut de ce fichier manque.
+Le contenu de ce fichier manque.
+{0} occupe {1} au lieu des {2} indiqués.
+{0} devrait avoir une taille de {1}, mais ne dispose que de {2} d’espace.
+Le fichier
+Un attribut du fichier
+Des contenus de fichiers qui n’appartiennent à aucun fichier occupent {0}.
+Fichiers partageant ce contenu : nombre trouvé {0}, nombre indiqué {1}.
+Le même emplacement du disque est indiqué deux fois pour des fichiers.
+Le fichier utilise de l’espace qui ne lui est pas réservé. Il pourrait être écrasé.
+De l’espace est réservé pour des contenus de fichiers qui n’existent plus.
+Un emplacement du disque est utilisé par moins de fichiers qu’indiqué : son espace n’est donc jamais libéré.
+Un emplacement du disque est utilisé par plus de fichiers qu’indiqué. Le contenu d’un fichier pourrait être écrasé.
+Impossible de lire {0} de ce fichier sur le disque.
+Impossible de lire {0} du contenu des fichiers sur le disque.
+#21
+La description d’un volume est endommagée.
+Le nom du volume n’est pas valide.
+La limite de taille du volume est de {0}, mais il en utilise ou en réserve davantage.
+Ce volume est chiffré. Ses fichiers et dossiers n’ont pas été vérifiés, car cela nécessite le mot de passe.
+Ceci est un volume système scellé d’un Mac. Ses fichiers et dossiers n’ont pas été vérifiés.
+Le prochain nouveau fichier recevrait un numéro déjà utilisé, ce qui endommagerait les deux fichiers.
+La liste des blocs de métadonnées contient un bloc que rien n’utilise.
+{0} dans ce volume : nombre trouvé {1}, nombre indiqué {2}.
+Fichiers
+Dossiers
+Liens symboliques
+Fichiers spéciaux
+Le volume utilise {0}, mais {1} sont indiqués.
+Ce fichier utilise {0} marqués comme espace libre. De nouveaux fichiers pourraient l’écraser.
+Les données internes du disque utilisent {0} marqués comme espace libre. De nouveaux fichiers pourraient les écraser.
+De l’espace encore utilisé ({0}) est sur le point d’être libéré. De nouveaux fichiers pourraient l’écraser.
+La quantité indiquée d’espace bientôt libéré est incorrecte.
+La quantité indiquée d’espace libre est incorrecte : {0} au lieu de {1}.
+La quantité indiquée d’espace libre est incorrecte pour une partie du disque.
+La quantité indiquée d’espace réservé aux volumes est incorrecte.
+Espace perdu : {0} du disque (emplacements : {1}) sont marqués comme utilisés, mais n’appartiennent à rien. Aucun fichier n’est concerné.
+La carte de l’espace libre conserve {0} blocs qu’elle n’utilise pas. Aucun fichier n’est concerné.
+La description du disque est endommagée.
+La description du disque située à son début est endommagée.
+Le disque se dit plus grand que l’espace où il se trouve. Il manque des fichiers à la fin.
+Le disque ne contient aucun état enregistré complet.
+Le début du disque n’a été enregistré qu’en partie. Le disque s’ouvre quand même et aucun fichier n’est concerné.
+Le changement de taille de ce disque a été interrompu. Il a gardé son ancienne taille et les fichiers sont intacts. Changez de nouveau la taille pour terminer.
+Le dernier état du disque n’a pas été enregistré complètement. L’état précédent est utilisé.
+Il manque un volume de ce disque.
+Le disque ne répond plus. Il a peut-être été débranché.
+L’index de ce disque est trop grand pour être vérifié.
+Le début du disque est illisible.
+Ce n’est pas un disque APFS, ou son début est détruit.
+Ceci est la moitié d’un Fusion Drive. Les Fusion Drive ne peuvent pas être vérifiés.
+Il n’y a pas assez de mémoire pour vérifier ce disque.
+#22
+Les instantanés n’ont pas pu être lus. Lancez « Vérifier » sur le disque.
+Aucun APFS lisible n’a été trouvé sur ce disque.
+La taille du quota d’un volume chiffré ne peut pas être modifiée ici.
+Le disque n’a pas pu être traité ({0}). Débranchez-le, rebranchez-le, puis réessayez.
+Certains fichiers enregistrés auparavant sur « {0} » ne sont pas encore arrivés sur le disque. Montez-le, éjectez-le, puis réessayez.
+Les volumes partagent {0} : une limite plus élevée ne changerait rien.
+Ce disque ne contient pas d’APFS à vérifier.
+L’opération s’est arrêtée de façon inattendue. Examinez de nouveau le disque.
+Le nom est toujours « {0} ».
+Les volumes n’ont pas pu être éjectés en toute sécurité : rien n’a été fait.
+APFS Access est en cours de démarrage. Réessayez dans un instant.
+L’image est déjà déverrouillée.
+L’image a été déverrouillée, mais elle n’est pas prête. Verrouillez-la et réessayez.
+L’image est utilisée ou n’a pas été verrouillée correctement.
+L’image a changé depuis son ajout. Ouvrez-la de nouveau.
+L’image a été ouverte en lecture seule. Pour changer son mot de passe, ouvrez-la avec possibilité de modification.
+Il n’est pas certain que le mot de passe ait été changé. Ouvrez de nouveau l’image et essayez le nouveau mot de passe, puis l’ancien.
+Le volume chiffré n’est plus connecté.
+Cette image n’a pas exactement un mot de passe : elle ne peut être ouverte qu’en lecture.
+Cette image contient des instantanés : elle ne peut être ouverte qu’en lecture.
+Cette image contient trop de fichiers pour être modifiée ici. Elle ne peut être ouverte qu’en lecture.
+Ce volume, ou une copie de celui-ci, est déjà ouvert.
+Le disque APFS « {0} » se reconnecte après la veille.

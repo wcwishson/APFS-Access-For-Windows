@@ -7,7 +7,7 @@
 // id to an operation. Nothing here talks to the service.
 //
 // View model:
-//   { theme: "dark"|"light", tips: whether explanations are shown, summary, busy, busyText, rescanEnabled, update: {label, hint, enabled}|null, diskImages: Menu|null, settings: Menu,
+//   { theme: "dark"|"light", language: "en"|"fr"|... (the texts come in English, words.js translates them), tips: whether explanations are shown, summary, busy, busyText, rescanEnabled, update: {label, hint, enabled}|null, diskImages: Menu|null, settings: Menu,
 //     drives: [Node], isLooking, footer, toast: string|null, toastId: number, dialog: Dialog|null }
 //   Node      a drive, container or volume of the tree, see drives.js
 //   Card      { key, title, letter|null, letterId|null, palette: "Green"|"Blue"|"Yellow"|"Orange"|"Red"|"Gray",
@@ -27,8 +27,11 @@
 "use strict";
 
 const apfs = (() => {
+  const { say } = apfsWords;
   const $ = (id) => document.getElementById(id);
   let model = null;
+  let latest = null;
+  let isLoading = false;
   let toastTimer = 0;
   let lastToastId = -1;
 
@@ -175,6 +178,9 @@ const apfs = (() => {
     if (node === tipFor && tip.matches(":popover-open") && tip.textContent !== tipText(node)) hideTip();
   }
 
+  // The arrow key that leads further in, or back out.
+  const onward = (isBack = false) => (apfsWords.isRtl() === isBack ? "ArrowRight" : "ArrowLeft");
+
   // ----- menus -----
   // As in Windows: one row is marked, the one under the mouse or the one the keys went to. A row with
   // more behind it opens a second panel beside it.
@@ -211,7 +217,7 @@ const apfs = (() => {
     const [width, height] = [panel.offsetWidth, panel.offsetHeight];
     const below = at.bottom + 4;
     const top = below + height > window.innerHeight - 8 ? at.top - height - 4 : below;
-    place(panel, Math.min(at.right - width, window.innerWidth - width - 8), top);
+    place(panel, Math.min(apfsWords.isRtl() ? at.left : at.right - width, window.innerWidth - width - 8), top);
     (byKey ? rowsOf(panel)[0] : panel).focus();
   }
 
@@ -288,7 +294,9 @@ const apfs = (() => {
       const width = panel.offsetWidth;
       const [right, left] = [at.right - 2, at.left - width + 2];
       // The settings are at the right edge of the window, so it often opens to the left.
-      place(panel, right + width <= window.innerWidth - 8 ? right : left >= 8 ? left : window.innerWidth - width - 8, row.getBoundingClientRect().top - 5);
+      const [fitsRight, fitsLeft] = [right + width <= window.innerWidth - 8, left >= 8];
+      const goesLeft = fitsLeft && (apfsWords.isRtl() || !fitsRight);
+      place(panel, goesLeft ? left : fitsRight ? right : window.innerWidth - width - 8, row.getBoundingClientRect().top - 5);
     }
     if (byKey) rowsOf(panels[level + 1])[0].focus();
   }
@@ -331,8 +339,8 @@ const apfs = (() => {
     else if (e.key === "ArrowUp") (rows[index - 1] || rows.at(-1)).focus();
     else if (e.key === "Home") rows[0].focus();
     else if (e.key === "End") rows.at(-1).focus();
-    else if (e.key === "ArrowRight") { if (marked?._item.items) openSide(marked, true); }
-    else if (e.key === "ArrowLeft") { if (parentRow) back(); }
+    else if (e.key === onward()) { if (marked?._item.items) openSide(marked, true); }
+    else if (e.key === onward(true)) { if (parentRow) back(); }
     else if (e.key === "Tab") closeMenu();
     else return;
     e.preventDefault();
@@ -347,11 +355,9 @@ const apfs = (() => {
     });
   }
 
-  function menuButton(className, glyph, label) {
+  function menuButton(className, glyph) {
     const button = el("button", className, glyph);
     button.setAttribute("aria-haspopup", "menu");
-    button.setAttribute("aria-label", label);
-    setTip(button, label);
     opensMenu(button);
     return button;
   }
@@ -369,8 +375,9 @@ const apfs = (() => {
     const main = el("div", "main");
     const line1 = el("div", "line1");
     const name = el("div", "name");
+    name.dir = "auto";
     const letter = el("button", "chip");
-    setTip(letter, "Changes the letter this volume has in File Explorer");
+    letter.dir = "ltr";
     onClickAction(letter);
     const pill = el("span", "pill");
     line1.append(name, letter, pill);
@@ -386,11 +393,11 @@ const apfs = (() => {
     const actions = el("div", "actions");
     const primary = el("button");
     onClickAction(primary);
-    const open = el("button", null, "Open");
+    const open = el("button");
     onClickAction(open);
     const eject = el("button");
     onClickAction(eject);
-    const more = menuButton("icon", "", "More actions for this volume");
+    const more = menuButton("icon", "");
     actions.append(primary, open, eject, more);
 
     row.append(dot, main, actions);
@@ -406,6 +413,9 @@ const apfs = (() => {
     setText(row._name, v.title);
     row._letter.hidden = !v.letter;
     setText(row._letter, v.letter ? `${v.letter}:` : "");
+    setTip(row._letter, say("Changes the letter this volume has in File Explorer"));
+    setAttr(row._more, "aria-label", say("More actions for this volume"));
+    setTip(row._more, say("More actions for this volume"));
     row._letter.dataset.action = v.letterId || "";
     row._letter.disabled = !v.letterId || !!model.busy;
     setText(row._pill, v.stateText);
@@ -416,9 +426,9 @@ const apfs = (() => {
       setText(row._spaceText, v.space.text);
     }
     setButton(row._primary, v.primary);
-    setButton(row._open, v.openId ? { id: v.openId, label: "Open", tooltip: "Shows the files in File Explorer" } : null);
+    setButton(row._open, v.openId ? { id: v.openId, label: say("Open"), tooltip: say("Shows the files in File Explorer") } : null);
     const [eject, tooltip] = v.locks ? ["Lock", "Finishes saving and locks it. The password opens it again."] : ["Eject", "Finishes saving and disconnects this volume. Mount brings it back."];
-    setButton(row._eject, v.ejectId ? { id: v.ejectId, label: eject, tooltip } : null);
+    setButton(row._eject, v.ejectId ? { id: v.ejectId, label: say(eject), tooltip: say(tooltip) } : null);
     setMenu(row._more, v.menu);
   }
 
@@ -489,7 +499,7 @@ const apfs = (() => {
       const list = el("div", "rows");
       syncRows(list, next.rows, () => row("row", ["span", "name"], ["span", "time"], ["div", "actions"]), (line, r) => {
         setText(line.children[0], r.title);
-        setText(line.children[1], r.time ? new Date(r.time).toLocaleString() : "");
+        setText(line.children[1], r.time ? apfsWords.time(r.time) : "");
         for (const { id, label, harms } of r.actions) {
           const button = el("button", harms ? "harms" : null, label);
           button.type = "button";
@@ -517,6 +527,7 @@ const apfs = (() => {
       if (field.must) checks.push(() => plain(input.value) === plain(field.must));
       else if (!field.check && !field.options) checks.push(() => field.secret ? input.value : input.value.trim());
       input.spellcheck = false;
+      if (!field.options) input.dir = "auto";
       for (const [value, text] of field.options || []) {
         const option = el("option", null, text);
         option.value = value;
@@ -533,7 +544,8 @@ const apfs = (() => {
       const text = el("textarea", "report");
       text.readOnly = true;
       text.value = next.report;
-      text.setAttribute("aria-label", "What is copied");
+      text.dir = "ltr";
+      text.setAttribute("aria-label", say("What is copied"));
       form.append(text);
     }
     const bar = el("div", "buttons");
@@ -584,7 +596,36 @@ const apfs = (() => {
   });
 
   // ----- page -----
-  function render(next) {
+  // The parts of index.html that never change otherwise.
+  function setLanguage() {
+    const root = document.documentElement;
+    [root.lang, root.dir] = [apfsWords.language, apfsWords.isRtl() ? "rtl" : "ltr"];
+    setText($("rescan"), say("Rescan"));
+    setTip($("rescan"), say("Looks for connected APFS drives again"));
+    setText($("disk-images"), `${say("Disk images")} \u25BE`);
+    setTip($("disk-images"), say("For image files that hold an APFS drive"));
+    setTip($("settings"), say("Settings, updates and help"));
+    for (const [id, label] of [["settings", "Settings"], ["busy", "Working"], ["disk-tools", "What to do with the selection"], ["disk-tree", "Drives"]]) {
+      setAttr($(id), "aria-label", say(label));
+    }
+  }
+
+  async function render(next) {
+    latest = next;
+    const wanted = next.language || "en";
+    if (isLoading) return;
+    if (wanted !== apfsWords.language) {
+      isLoading = true;
+      // Without its list the window stays readable, in the language it had.
+      await apfsWords.load(wanted).catch(() => { latest = { ...latest, language: apfsWords.language }; });
+      isLoading = false;
+      setLanguage();
+      return render(latest);
+    }
+    draw(apfsWords.localize(next));
+  }
+
+  function draw(next) {
     model = next;
     document.documentElement.dataset.theme = next.theme === "light" ? "light" : "dark";
     setAttr(document.documentElement, "data-no-tips", next.tips === false);
@@ -627,5 +668,5 @@ const apfs = (() => {
   });
   window.addEventListener("load", () => post({ type: "ready" }));
 
-  return { render, action, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows };
+  return { render, action, onward, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows };
 })();

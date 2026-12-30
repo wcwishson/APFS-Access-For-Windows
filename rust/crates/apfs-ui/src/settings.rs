@@ -12,6 +12,8 @@ use windows_sys::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
 };
 
+use crate::words;
+
 const LAST_CHECK: &str = "LastAutoUpdateCheckUtc";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,11 +43,13 @@ pub struct Settings {
     pub start_minimized: bool,
     pub show_tips: bool,
     pub theme: ThemeMode,
+    /// One of `words::choices`.
+    pub language: &'static str,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { start_minimized: false, show_tips: true, theme: ThemeMode::System }
+        Settings { start_minimized: false, show_tips: true, theme: ThemeMode::System, language: words::SYSTEM }
     }
 }
 
@@ -102,11 +106,12 @@ impl Store {
     /// A missing or damaged file means the defaults.
     pub fn load(&self) -> Settings {
         let members = members(&self.file);
-        let theme = members.get("ThemeMode").and_then(Value::as_str).unwrap_or_default();
+        let text = |name: &str| members.get(name).and_then(Value::as_str).unwrap_or_default();
         Settings {
             start_minimized: members.get("StartMinimized").and_then(Value::as_bool).unwrap_or(false),
             show_tips: members.get("ShowTips").and_then(Value::as_bool).unwrap_or(true),
-            theme: [ThemeMode::Light, ThemeMode::Dark].into_iter().find(|t| t.name().eq_ignore_ascii_case(theme)).unwrap_or_default(),
+            theme: [ThemeMode::Light, ThemeMode::Dark].into_iter().find(|t| t.name().eq_ignore_ascii_case(text("ThemeMode"))).unwrap_or_default(),
+            language: words::choice(text("Language")).unwrap_or(words::SYSTEM),
         }
     }
 
@@ -116,6 +121,7 @@ impl Store {
             members.insert("StartMinimized".into(), settings.start_minimized.into());
             members.insert("ShowTips".into(), settings.show_tips.into());
             members.insert("ThemeMode".into(), settings.theme.name().into());
+            members.insert("Language".into(), settings.language.into());
             members.entry(LAST_CHECK).or_insert(Value::Null);
         })
     }
@@ -217,8 +223,8 @@ mod tests {
         assert_eq!(store.load(), Settings::default());
         std::fs::write(&store.file, r#"{"StartMinimized":true,"ThemeMode":"dark","LastAutoUpdateCheckUtc":"2026-12-21T07:16:55+00:00"}"#).unwrap();
         let mut settings = store.load();
-        assert_eq!(settings, Settings { start_minimized: true, show_tips: true, theme: ThemeMode::Dark });
-        (settings.theme, settings.show_tips) = (ThemeMode::Light, false);
+        assert_eq!(settings, Settings { start_minimized: true, show_tips: true, theme: ThemeMode::Dark, language: "system" });
+        (settings.theme, settings.show_tips, settings.language) = (ThemeMode::Light, false, "ru");
         store.save(&settings).unwrap();
         assert_eq!(store.load(), settings);
         assert_eq!(members(&store.file)["LastAutoUpdateCheckUtc"], "2026-12-21T07:16:55+00:00");

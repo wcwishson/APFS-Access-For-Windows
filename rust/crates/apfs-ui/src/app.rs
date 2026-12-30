@@ -27,6 +27,7 @@ use crate::images::{self, OpenSnapshot};
 use crate::settings::{launcher, Store, ThemeMode};
 use crate::shell::{HostCommand, HostEvent, HostHandle, TrayIconKind, TrayItem};
 use crate::view::{self, State};
+use crate::words;
 
 const GITHUB: &str = "https://github.com/wcwishson/APFS-Access-For-Windows";
 /// The longest an operation may take; the service allows no more.
@@ -100,6 +101,7 @@ impl App {
             status: service.engine.status.latest().1,
             starts_with_windows: store.starts_with_windows(),
             dark: settings.theme.is_dark(),
+            language: words::set(settings.language),
             settings,
             busy: None,
             update: None,
@@ -160,7 +162,7 @@ impl App {
                     if let Some(release) = lock(&self.installing).take() {
                         let started = std::env::current_exe().and_then(|program| update::start(&program, &release, &launcher()));
                         if let Err(error) = started {
-                            apfs_win::dialog::message(&format!("The update was not installed. {error}"));
+                            apfs_win::dialog::message(&format!("{} {error}", words::say("The update was not installed.")));
                         }
                     }
                     self.handle.send(HostCommand::Quit);
@@ -239,9 +241,10 @@ impl App {
     fn draw(&self) {
         // Held throughout, so that frames arrive in the order of the states they show.
         let mut drawn = lock(&self.drawn);
-        let (page, dark, tray, menu) = {
+        let (page, dark, tray, menu): (_, _, _, Vec<TrayItem>) = {
             let state = lock(&self.state);
-            (view::page(&state).to_string(), state.dark, view::tray(&state.status), view::tray_menu(&state))
+            let (icon, tooltip) = view::tray(&state.status);
+            (view::page(&state).to_string(), state.dark, (icon, words::say(&tooltip)), view::tray_menu(&state).into_iter().map(TrayItem::said).collect())
         };
         if drawn.page != page {
             self.handle.send(HostCommand::Render { json: page.clone(), dark });
@@ -336,6 +339,7 @@ impl App {
                 AppAnswer::with_json(json!({
                     "start-with-windows": state.starts_with_windows, "start-minimized": state.settings.start_minimized,
                     "show-tips": state.settings.show_tips, "theme": state.settings.theme.name().to_lowercase(),
+                    "language": state.settings.language,
                 }))
             }
             AppRequest::Set { name, value } => self.set(&name, &value),
@@ -386,6 +390,13 @@ impl App {
         };
         let button = match (name, value) {
             ("theme", "system" | "light" | "dark") => Some(format!("theme-{value}")),
+            ("language", _) => match words::choice(value) {
+                Some(code) => Some(format!("language-{code}")),
+                None => {
+                    let known: Vec<&str> = words::choices().map(|(code, _)| code).collect();
+                    return AppAnswer::of(Err(format!("The language can be one of: {}.", known.join(", "))));
+                }
+            },
             (_, "on" | "off") => match page.iter().find(|(known, _)| *known == name) {
                 Some((_, now)) if *now == (value == "on") => None,
                 Some(_) => Some(name.into()),
@@ -411,7 +422,9 @@ impl App {
                 self.handle.send(HostCommand::Show);
             }
             HostEvent::WindowFailed(error) => apfs_win::dialog::message(&format!(
-                "The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands.\n\nInstall or repair the Microsoft Edge WebView2 Runtime and try again.\n\n{error}"
+                "{}\n\n{}\n\n{error}",
+                words::say("The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands."),
+                words::say("Install or repair the Microsoft Edge WebView2 Runtime and try again."),
             )),
             HostEvent::Shown(is_open) => {
                 self.change(|state| {
@@ -498,6 +511,12 @@ impl App {
             ["theme-system"] => self.set_theme(ThemeMode::System),
             ["theme-light"] => self.set_theme(ThemeMode::Light),
             ["theme-dark"] => self.set_theme(ThemeMode::Dark),
+            [id] if id.starts_with("language-") => {
+                if let Some(code) = words::choice(&id["language-".len()..]) {
+                    self.change(|state| (state.settings.language, state.language) = (code, words::set(code)));
+                    self.save();
+                }
+            }
             ["start-minimized"] => {
                 lock(&self.state).settings.start_minimized ^= true;
                 self.save();
@@ -540,7 +559,7 @@ impl App {
                 *lock(&app.installing) = lock(&app.state).update.clone();
                 app.service.quit().map(|()| String::new()).inspect_err(|_| *lock(&app.installing) = None)
             }),
-            ["open-github"] => self.open(GITHUB),
+            ["open-github" | "star-github"] => self.open(GITHUB),
             ["open-image"] => self.choose_image(),
             ["open-snapshot", image, container, object, xid] => self.open_snapshot(image, container, object, xid),
             ["delete-snapshot", volume, number, name] => self.ask_snapshot_deletion(volume, number, name),

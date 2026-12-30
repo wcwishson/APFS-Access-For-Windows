@@ -4,6 +4,10 @@ Plug a Mac-formatted APFS drive into a Windows PC and open it under **This PC** 
 
 **[Download APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest)** · Windows 10 or 11 (64-bit) · Free
 
+English · العربية · 中文 · Français · Русский · Español
+
+![The APFS Access window: the connected drives on the left, the selected drive with its volumes on the right](docs/images/window.png)
+
 Choose **`APFS.Access.exe`** for the single-file launcher. Back up important files before writing to a drive. Check the status color first. Green means you can read and write, and yellow means you can only read or copy files off the drive.
 
 Using a Windows drive on a Mac instead? See [NTFS Access for macOS](https://github.com/wcwishson/NTFS-Access-for-macOS).
@@ -24,7 +28,7 @@ Each time you start the launcher, it verifies its bundled files, repairs anythin
 APFS Access gives you a clean dashboard window and a quick-access icon in the Windows system tray (near the clock).
 
 - **Drives on the left:** Every connected drive with its volumes, and the disk images you opened. Click the eject symbol next to a name to eject it.
-- **Actions at the top:** **`Check`**, **`Add Volume`**, **`Resize`**, **`Erase`**, **`Rename`**, **`Size Limit`**, **`Snapshots`**, **`Delete Volume`**, **`Mount`** and **`Info`** for the drive or volume you selected. Actions that do not fit your selection are grayed out; point at one to see what to select instead. Actions that delete something are red, and they always ask first.
+- **Actions at the top:** **`Check`**, **`Add Volume`**, **`Resize`**, **`Erase`**, **`Rename`**, **`Quota Size`**, **`Snapshots`**, **`Delete Volume`**, **`Mount`** and **`Info`** for the drive or volume you selected. Actions that do not fit your selection are grayed out; point at one to see what to select instead. Actions that delete something are red, and they always ask first.
 - **Details on the right:** A storage usage bar, and a card for each volume with its status, drive letter, free space and the button you need next: **`Open`**, **`Mount`** or **`Restore Full Access`**.
 - **Status colors at a glance:**
   - **Green:** Ready for normal reading and writing.
@@ -39,9 +43,16 @@ APFS Access gives you a clean dashboard window and a quick-access icon in the Wi
   - **`Start minimized to the tray`** shows only the tray icon when APFS Access starts together with Windows. When you start it yourself, the window always opens.
   - **`Show tips`** turns the short explanations on buttons and below input boxes on or off.
   - **`Theme`** switches between Follow Windows, Light, and Dark modes.
+  - **`Language`** switches between English, Arabic, Chinese, French, Russian and Spanish. At first it follows the language of Windows.
   - **`Check for updates`** looks for a newer release right away. APFS Access also does this by itself once a week.
 - **Updates:** When a new version is ready, **`Relaunch to update`** appears at the bottom left of the window and in the tray menu. Nothing pops up. One click ejects your drives safely, installs the new version, starts it, and brings your drives back.
 - **Tray shortcuts:** Closing the dashboard keeps APFS Access running in the tray. Left-click the tray icon to bring back the dashboard, or right-click to eject volumes, switch themes, install an update, or **`Quit`**.
+
+### In Your Language
+
+APFS Access speaks the six official languages of the United Nations. It uses the language of Windows if it is one of them, and you can choose another one at any time: click the gear button, then **`Language`**. The window, the tray menu and the messages change right away. Names of your drives, volumes and files always stay as they are.
+
+![The same window in Arabic, Chinese, French and Russian, in light and dark](docs/images/languages.png)
 
 ## Everyday Use
 
@@ -63,9 +74,11 @@ Select a drive or volume on the left, then choose at the top:
 - **`Resize`:** Make the APFS part of a drive larger, up to the whole drive, or smaller. Your files stay. Making it larger takes seconds; making it smaller can take longer when files have to be moved out of the way.
 - **`Erase`:** Set up a whole drive as APFS, with one or more volumes. This deletes everything on it, so APFS Access shows you what will be lost and asks you to type the drive's name.
 - **`Add Volume`** and **`Delete Volume`:** All volumes of a drive share its space, so adding one needs no planning.
-- **`Rename`** a volume, or give it a **`Size Limit`** so that it cannot fill the whole drive.
+- **`Rename`** a volume, or give it a **`Quota Size`** so that it cannot fill the whole drive.
 - **`Snapshots`:** Freeze a volume as it is now. Later, open the snapshot and copy files back out of it. Snapshots made by Time Machine or macOS are listed too.
 - **`Check`:** Looks for damage without changing anything, and names the files that are affected.
+
+![Making an APFS container larger by dragging the handle of a pie chart](docs/images/resize.png)
 
 APFS Access always shows what will happen before it changes a drive. If a change is interrupted, for example by an unplugged cable, the drive is either as before or completely changed, never in between. The exception is **`Erase`**: if that is interrupted, erase the drive again. The disk Windows runs from is shown but locked.
 
@@ -106,11 +119,13 @@ APFS Access never sends anything about you or your drives. It only goes online t
 - **Windows SmartScreen prompt:** For unsigned open-source releases, click **More info** → **Run anyway** if you downloaded from this repository's Releases page.
 - **Need help?** Click **`Copy problem report…`** in the settings menu and paste it on [GitHub Issues](https://github.com/wcwishson/APFS-Access-For-Windows/issues). Everybody can read what is posted there, so please add no private information yourself.
 
+If you like APFS Access, a star helps other people find it. **`Star APFS Access on GitHub`** in the settings menu takes you to the right page.
+
 ---
 
 ## Command Line & Developer Notes
 
-Scripts can run `.\APFS.Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the ZIP) for all commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify` and the drive tools). Everything the window can do has a command, and commands never bring the window to the front. Answers are JSON.
+Scripts can run `.\APFS.Access.exe --cli --help` (or `ApfsAccess.Cli.exe` in the ZIP) for all commands (`list`, `status`, `mount`, `fix`, `eject`, `quit`, `snapshots`, `verify` and the drive tools). Everything the window can do has a command, and commands never bring the window to the front. Answers are JSON and always in English.
 
 To build it yourself you need Rust, CMake, the Visual Studio C++ build tools and WinFsp:
 

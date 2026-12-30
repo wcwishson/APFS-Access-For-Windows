@@ -66,13 +66,13 @@ window.apfsSamples = {
           [
             "Yellow",
             "Work",
-            "Some free space is counted as used."
+            "Lost space: 12.0 MB (places: 3) of the drive are marked as used, but belong to nothing. No file is affected."
           ]
         ],
         "log": [
           "Getting ready to check the drive…",
           "Checking how the space is used…",
-          "Checking the files and folders of ‘Work’…"
+          "Checking the files and folders of 'Work'…"
         ],
         "more": "and 3 more",
         "palette": "Red",
@@ -175,7 +175,7 @@ window.apfsSamples = {
         "log": [
           "Getting ready to check the drive…",
           "Checking how the space is used…",
-          "Checking the files and folders of ‘Work’…"
+          "Checking the files and folders of 'Work'…"
         ],
         "more": null,
         "palette": "Green",
@@ -206,7 +206,7 @@ window.apfsSamples = {
           "111.0 GB (119185342464 bytes)"
         ],
         [
-          "Size limit",
+          "Quota Size",
           "200.0 GB (214748364800 bytes)"
         ],
         [
@@ -313,7 +313,7 @@ window.apfsSamples = {
       "id": "limit",
       "stays": false,
       "text": "The volumes of a container share its space. A limit keeps this one from using more than its part.",
-      "title": "Size limit of “Photos”"
+      "title": "Quota size of “Photos”"
     },
     "report": {
       "close": "Cancel",
@@ -378,13 +378,13 @@ window.apfsSamples = {
         "log": [
           "Getting ready to check the drive…",
           "Checking how the space is used…",
-          "Checking the files and folders of ‘Work’…"
+          "Checking the files and folders of 'Work'…"
         ],
         "more": null,
         "palette": "Blue",
         "percent": 62,
         "running": true,
-        "text": "Checking the files and folders of ‘Work’…"
+        "text": "Checking the files and folders of 'Work'…"
       },
       "title": "Checking “Samsung Portable SSD T7”"
     },
@@ -513,6 +513,7 @@ window.apfsSamples = {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
               "label": "Change drive letter…",
+              "reason": "This volume has no letter of its own that could be saved.",
               "tip": "The letter this volume gets in File Explorer"
             }
           ],
@@ -542,6 +543,7 @@ window.apfsSamples = {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
               "label": "Change drive letter…",
+              "reason": "This volume has no letter of its own that could be saved.",
               "tip": "The letter this volume gets in File Explorer"
             }
           ],
@@ -571,6 +573,7 @@ window.apfsSamples = {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
               "label": "Change drive letter…",
+              "reason": "This volume has no letter of its own that could be saved.",
               "tip": "The letter this volume gets in File Explorer"
             }
           ],
@@ -654,6 +657,7 @@ window.apfsSamples = {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
                   "label": "Change drive letter…",
+                  "reason": "This volume has no letter of its own that could be saved.",
                   "tip": "The letter this volume gets in File Explorer"
                 }
               ],
@@ -683,6 +687,7 @@ window.apfsSamples = {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
                   "label": "Change drive letter…",
+                  "reason": "This volume has no letter of its own that could be saved.",
                   "tip": "The letter this volume gets in File Explorer"
                 }
               ],
@@ -712,6 +717,7 @@ window.apfsSamples = {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
                   "label": "Change drive letter…",
+                  "reason": "This volume has no letter of its own that could be saved.",
                   "tip": "The letter this volume gets in File Explorer"
                 }
               ],
@@ -778,6 +784,7 @@ window.apfsSamples = {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
                       "label": "Change drive letter…",
+                      "reason": "This volume has no letter of its own that could be saved.",
                       "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
@@ -816,7 +823,7 @@ window.apfsSamples = {
                   "180.0 GB"
                 ],
                 [
-                  "Size Limit",
+                  "Quota Size",
                   "None"
                 ],
                 [
@@ -858,7 +865,7 @@ window.apfsSamples = {
                 {
                   "icon": "resize",
                   "label": "Resize",
-                  "reason": "Volumes share the space of their container. Select the container, or set a size limit."
+                  "reason": "Volumes share the space of their container. Select the container, or set a quota size."
                 },
                 {
                   "icon": "rename",
@@ -869,7 +876,7 @@ window.apfsSamples = {
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Size Limit",
+                  "label": "Quota Size",
                   "tip": "Sets how much space this volume may use at most"
                 },
                 {
@@ -938,6 +945,7 @@ window.apfsSamples = {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
                       "label": "Change drive letter…",
+                      "reason": "This volume has no letter of its own that could be saved.",
                       "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
@@ -976,7 +984,7 @@ window.apfsSamples = {
                   "111.0 GB"
                 ],
                 [
-                  "Size Limit",
+                  "Quota Size",
                   "200.0 GB"
                 ],
                 [
@@ -1018,7 +1026,7 @@ window.apfsSamples = {
                 {
                   "icon": "resize",
                   "label": "Resize",
-                  "reason": "Volumes share the space of their container. Select the container, or set a size limit."
+                  "reason": "Volumes share the space of their container. Select the container, or set a quota size."
                 },
                 {
                   "icon": "rename",
@@ -1029,7 +1037,7 @@ window.apfsSamples = {
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Size Limit",
+                  "label": "Quota Size",
                   "tip": "Sets how much space this volume may use at most"
                 },
                 {
@@ -1098,6 +1106,7 @@ window.apfsSamples = {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
                       "label": "Change drive letter…",
+                      "reason": "This volume has no letter of its own that could be saved.",
                       "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
@@ -1141,7 +1150,7 @@ window.apfsSamples = {
                   "18.0 GB"
                 ],
                 [
-                  "Size Limit",
+                  "Quota Size",
                   "None"
                 ],
                 [
@@ -1183,7 +1192,7 @@ window.apfsSamples = {
                 {
                   "icon": "resize",
                   "label": "Resize",
-                  "reason": "Volumes share the space of their container. Select the container, or set a size limit."
+                  "reason": "Volumes share the space of their container. Select the container, or set a quota size."
                 },
                 {
                   "icon": "rename",
@@ -1194,7 +1203,7 @@ window.apfsSamples = {
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Size Limit",
+                  "label": "Quota Size",
                   "tip": "Sets how much space this volume may use at most"
                 },
                 {
@@ -1291,8 +1300,8 @@ window.apfsSamples = {
             },
             {
               "icon": "limit",
-              "label": "Size Limit",
-              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
+              "label": "Quota Size",
+              "reason": "Resize changes the size of the container. A quota is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -1383,7 +1392,7 @@ window.apfsSamples = {
         },
         {
           "icon": "limit",
-          "label": "Size Limit",
+          "label": "Quota Size",
           "reason": "Select a volume first."
         },
         {
@@ -1446,6 +1455,7 @@ window.apfsSamples = {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
               "label": "Change drive letter…",
+              "reason": "This volume has no letter of its own that could be saved.",
               "tip": "The letter this volume gets in File Explorer"
             }
           ],
@@ -1501,6 +1511,7 @@ window.apfsSamples = {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
                   "label": "Change drive letter…",
+                  "reason": "This volume has no letter of its own that could be saved.",
                   "tip": "The letter this volume gets in File Explorer"
                 }
               ],
@@ -1550,6 +1561,7 @@ window.apfsSamples = {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
                       "label": "Change drive letter…",
+                      "reason": "This volume has no letter of its own that could be saved.",
                       "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
@@ -1588,7 +1600,7 @@ window.apfsSamples = {
                   "0 bytes"
                 ],
                 [
-                  "Size Limit",
+                  "Quota Size",
                   "None"
                 ],
                 [
@@ -1629,7 +1641,7 @@ window.apfsSamples = {
                 {
                   "icon": "resize",
                   "label": "Resize",
-                  "reason": "Volumes share the space of their container. Select the container, or set a size limit."
+                  "reason": "Volumes share the space of their container. Select the container, or set a quota size."
                 },
                 {
                   "icon": "rename",
@@ -1640,7 +1652,7 @@ window.apfsSamples = {
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Size Limit",
+                  "label": "Quota Size",
                   "tip": "Sets how much space this volume may use at most"
                 },
                 {
@@ -1737,8 +1749,8 @@ window.apfsSamples = {
             },
             {
               "icon": "limit",
-              "label": "Size Limit",
-              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
+              "label": "Quota Size",
+              "reason": "Resize changes the size of the container. A quota is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -1829,7 +1841,7 @@ window.apfsSamples = {
         },
         {
           "icon": "limit",
-          "label": "Size Limit",
+          "label": "Quota Size",
           "reason": "Select a volume first."
         },
         {
@@ -1945,7 +1957,7 @@ window.apfsSamples = {
         },
         {
           "icon": "limit",
-          "label": "Size Limit",
+          "label": "Quota Size",
           "reason": "There is no APFS on this drive."
         },
         {
@@ -2001,6 +2013,7 @@ window.apfsSamples = {
               "disabled": true,
               "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
               "label": "Change drive letter…",
+              "reason": "This volume has no letter of its own that could be saved.",
               "tip": "The letter this volume gets in File Explorer"
             }
           ],
@@ -2067,6 +2080,7 @@ window.apfsSamples = {
                   "disabled": true,
                   "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
                   "label": "Change drive letter…",
+                  "reason": "This volume has no letter of its own that could be saved.",
                   "tip": "The letter this volume gets in File Explorer"
                 }
               ],
@@ -2127,6 +2141,7 @@ window.apfsSamples = {
                       "disabled": true,
                       "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
                       "label": "Change drive letter…",
+                      "reason": "This volume has no letter of its own that could be saved.",
                       "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
@@ -2170,7 +2185,7 @@ window.apfsSamples = {
                   "3.0 MB"
                 ],
                 [
-                  "Size Limit",
+                  "Quota Size",
                   "None"
                 ],
                 [
@@ -2211,7 +2226,7 @@ window.apfsSamples = {
                 {
                   "icon": "resize",
                   "label": "Resize",
-                  "reason": "Volumes share the space of their container. Select the container, or set a size limit."
+                  "reason": "Volumes share the space of their container. Select the container, or set a quota size."
                 },
                 {
                   "icon": "rename",
@@ -2222,7 +2237,7 @@ window.apfsSamples = {
                 {
                   "icon": "limit",
                   "id": "limit\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Size Limit",
+                  "label": "Quota Size",
                   "tip": "Sets how much space this volume may use at most"
                 },
                 {
@@ -2319,8 +2334,8 @@ window.apfsSamples = {
             },
             {
               "icon": "limit",
-              "label": "Size Limit",
-              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
+              "label": "Quota Size",
+              "reason": "Resize changes the size of the container. A quota is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -2410,7 +2425,7 @@ window.apfsSamples = {
         },
         {
           "icon": "limit",
-          "label": "Size Limit",
+          "label": "Quota Size",
           "reason": "Select a volume first."
         },
         {
@@ -2477,6 +2492,47 @@ window.apfsSamples = {
       "label": "Theme"
     },
     {
+      "id": "language",
+      "items": [
+        {
+          "checked": true,
+          "id": "language-system",
+          "label": "Follow Windows"
+        },
+        {
+          "checked": false,
+          "id": "language-en",
+          "label": "English"
+        },
+        {
+          "checked": false,
+          "id": "language-ar",
+          "label": "العربية"
+        },
+        {
+          "checked": false,
+          "id": "language-zh",
+          "label": "中文"
+        },
+        {
+          "checked": false,
+          "id": "language-fr",
+          "label": "Français"
+        },
+        {
+          "checked": false,
+          "id": "language-ru",
+          "label": "Русский"
+        },
+        {
+          "checked": false,
+          "id": "language-es",
+          "label": "Español"
+        }
+      ],
+      "label": "Language"
+    },
+    {
       "separator": true
     },
     {
@@ -2490,6 +2546,12 @@ window.apfsSamples = {
       "id": "open-github",
       "label": "Open GitHub page",
       "tip": "Opens your browser: news, help and problem reports"
+    },
+    {
+      "disabled": false,
+      "id": "star-github",
+      "label": "Star APFS Access on GitHub",
+      "tip": "Do you like the app? Opens your browser, where a click on Star helps others find it."
     },
     {
       "disabled": false,

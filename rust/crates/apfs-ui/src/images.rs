@@ -24,6 +24,7 @@ use crate::app::{lock, request, App, Finished, Question, Subject};
 use crate::caller;
 use crate::desktop;
 use crate::view::action;
+use crate::words::say;
 
 /// A mounted snapshot. The command line program holds it, until its input ends.
 pub struct OpenSnapshot {
@@ -69,7 +70,8 @@ impl App {
             return self.refuse("This asks for a file on the screen. Use \"images open\" with --image.");
         }
         self.work("Looking into the image…", "This image cannot be opened", |app| {
-            let Some(path) = desktop::choose_file("Open encrypted image", "Disk images\0*.dmg;*.img;*.raw;*.image\0All files\0*.*\0") else {
+            let kinds = format!("{}\0*.dmg;*.img;*.raw;*.image\0{}\0*.*\0", say("Disk images"), say("All files"));
+            let Some(path) = desktop::choose_file(&say("Open encrypted image"), &kinds) else {
                 return Ok(String::new());
             };
             let volumes = app.service.encrypted_volumes(&path, &CancelToken::none()).map_err(|e| e.to_string())?;

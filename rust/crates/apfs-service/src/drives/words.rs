@@ -48,7 +48,7 @@ const MEANINGS: &[(&[&str], &str)] = &[
     (&["FusionNotSupported"], "This drive is half of a Fusion Drive. Only a Mac with both halves can work with it."),
     (&["NotApfs"], "No readable APFS was found on this drive."),
     (&["OutOfMemory", "TooLarge"], "This PC does not have enough free memory for a drive with this many files."),
-    (&["QuotaUnsupported"], "The size limit of an encrypted volume cannot be changed here."),
+    (&["QuotaUnsupported"], "The quota size of an encrypted volume cannot be changed here."),
     (&["QuotaChangedMeanwhile"], "The limit was changed in the meantime. Look at it again, then retry."),
     (&["QuotaUnchanged"], "The volume already has this limit."),
     (&["QuotaBelowUsedSpace"], "The volume already uses more than that. Choose a higher limit, or delete files first."),

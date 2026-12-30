@@ -16,10 +16,13 @@ use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW};
 use wry::{WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
+use crate::words::{self, say};
+
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_CSS: &str = include_str!("../assets/app.css");
 const APP_JS: &str = include_str!("../assets/app.js");
 const DRIVES_JS: &str = include_str!("../assets/drives.js");
+const WORDS_JS: &str = include_str!("../assets/words.js");
 
 const PROTOCOL: &str = "apfs";
 /// WebView2 maps custom protocols to http://<scheme>.localhost/.
@@ -51,6 +54,18 @@ pub enum TrayItem {
     Item { id: String, label: String, enabled: bool },
     Check { id: String, label: String, checked: bool },
     Group { label: String, items: Vec<TrayItem> },
+}
+
+impl TrayItem {
+    /// The same in the language of the app.
+    pub fn said(self) -> Self {
+        match self {
+            TrayItem::Separator => self,
+            TrayItem::Item { id, label, enabled } => TrayItem::Item { id, label: say(&label), enabled },
+            TrayItem::Check { id, label, checked } => TrayItem::Check { id, label: say(&label), checked },
+            TrayItem::Group { label, items } => TrayItem::Group { label: say(&label), items: items.into_iter().map(Self::said).collect() },
+        }
+    }
 }
 
 /// Which tray icon to show.
@@ -129,11 +144,15 @@ impl HostHandle {
 }
 
 fn asset(request: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
-    let (body, kind): (&'static str, &str) = match request.uri().path() {
+    let path = request.uri().path();
+    let texts = path.strip_prefix("/words/").and_then(|name| words::list(name.strip_suffix(".txt")?));
+    let (body, kind): (&'static str, &str) = match path {
+        _ if texts.is_some() => (texts.unwrap_or_default(), "text/plain; charset=utf-8"),
         "/" | "/index.html" => (INDEX_HTML, "text/html; charset=utf-8"),
         "/app.css" => (APP_CSS, "text/css; charset=utf-8"),
         "/app.js" => (APP_JS, "text/javascript; charset=utf-8"),
         "/drives.js" => (DRIVES_JS, "text/javascript; charset=utf-8"),
+        "/words.js" => (WORDS_JS, "text/javascript; charset=utf-8"),
         _ => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)

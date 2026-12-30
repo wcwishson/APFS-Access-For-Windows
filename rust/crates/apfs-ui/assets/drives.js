@@ -9,7 +9,8 @@
 "use strict";
 
 apfs.drives = (() => {
-  const { action, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows } = apfs;
+  const { say, unit: unitName } = apfsWords;
+  const { action, onward, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows } = apfs;
   const $ = (id) => document.getElementById(id);
 
   // ----- icons -----
@@ -100,7 +101,9 @@ apfs.drives = (() => {
     const eject = el("button", "eject");
     eject.append(icon("unmount"));
     eject.tabIndex = -1;
-    line.append(triangle, el("span", "place"), el("span", "name"), eject);
+    const name = el("span", "name");
+    name.dir = "auto";
+    line.append(triangle, el("span", "place"), name, eject);
     line.addEventListener("click", (e) => {
       if (e.target === triangle) fold(line.dataset.key, !folded.has(line.dataset.key));
       else if (eject.contains(e.target)) action(eject.dataset.action);
@@ -116,7 +119,7 @@ apfs.drives = (() => {
   }
 
   function updateLine(line, item) {
-    if (item.heading) return setText(line, item.heading);
+    if (item.heading) return setText(line, say(item.heading));
     const { node, level } = item;
     const [triangle, place, name, eject] = line.children;
     const isSelected = node.key === selected;
@@ -133,8 +136,8 @@ apfs.drives = (() => {
     setText(name, node.name);
     eject.hidden = !node.ejectId;
     eject.dataset.action = node.ejectId || "";
-    setAttr(eject, "aria-label", `Eject ${node.name}`);
-    setTip(eject, `Ejects ${node.name}`);
+    setAttr(eject, "aria-label", say(`Eject ${node.name}`));
+    setTip(eject, say(`Ejects ${node.name}`));
   }
 
   tree.addEventListener("keydown", (e) => {
@@ -146,8 +149,8 @@ apfs.drives = (() => {
     const to = { ArrowDown: lines[at + 1]?.node, ArrowUp: lines[at - 1]?.node, Home: lines[0].node, End: lines.at(-1).node }[e.key];
     if (to) select(to.key, true);
     else if (e.key === "Enter") action(node.openId);
-    else if (e.key === "ArrowRight" && node.children.length) isOpen ? select(node.children[0].key, true) : fold(node.key, false);
-    else if (e.key === "ArrowLeft") isOpen ? fold(node.key, true) : parent && select(parent.key, true);
+    else if (e.key === onward() && node.children.length) isOpen ? select(node.children[0].key, true) : fold(node.key, false);
+    else if (e.key === onward(true)) isOpen ? fold(node.key, true) : parent && select(parent.key, true);
     else if (!["ArrowDown", "ArrowUp"].includes(e.key)) return;
     e.preventDefault();
   });
@@ -160,11 +163,10 @@ apfs.drives = (() => {
   head.append(big, titles, capacity);
   const note = el("div", "note");
   const work = el("div", "work");
-  const workShow = el("button", null, "Show");
+  const workShow = el("button");
   workShow.addEventListener("click", () => action(workShow.dataset.action));
   work.append(el("span", "dot"), el("span", "text"), workShow);
   const together = row("together", ["h3"], ["div", "actions"]);
-  setText(together.children[0], "Volumes");
   const cards = el("div", "cards");
   const usage = el("div", "usage");
   usage.setAttribute("aria-hidden", "true");
@@ -189,7 +191,7 @@ apfs.drives = (() => {
       button.dataset.action = id || "";
       // Not `disabled`: that would hide the reason from the keyboard and from screen readers.
       setAttr(button, "aria-disabled", id ? null : "true");
-      setTip(button, tool.tip, tool.reason || (isBusy && "Wait until the present work is done."));
+      setTip(button, tool.tip, tool.reason || (isBusy && say("Wait until the present work is done.")));
     });
   }
 
@@ -219,6 +221,7 @@ apfs.drives = (() => {
     setText(note, node.note);
     const isAlone = node.icon === "volume";
     together.hidden = isAlone || !node.cards.length;
+    setText(together.children[0], say("Volumes"));
     syncRows(together.children[1], node.actions, () => {
       const button = el("button");
       onClickAction(button);
@@ -231,6 +234,7 @@ apfs.drives = (() => {
     if (node.job) {
       setAttr(work, "data-palette", node.job.palette);
       setText(work.children[1], node.job.text);
+      setText(workShow, say("Show"));
       workShow.dataset.action = node.job.id;
     }
     usage.hidden = !node.bar.length;
@@ -244,7 +248,11 @@ apfs.drives = (() => {
       setText(entry.children[1], name);
       setText(entry.children[2], size);
     });
-    syncRows(facts, node.facts, () => row("fact", ["dt"], ["dd"]), (line, [label, value]) => {
+    syncRows(facts, node.facts, () => {
+      const line = row("fact", ["dt"], ["dd"]);
+      line.children[1].dir = "auto";
+      return line;
+    }, (line, [label, value]) => {
       setText(line.children[0], label);
       setText(line.children[1], value);
       setAttr(line.children[1], "data-full", value);
@@ -258,8 +266,8 @@ apfs.drives = (() => {
     // The selection stays; when it is gone, its drive takes over. Until somebody chose, it is the first that can be used.
     const usable = () => roots.find((node) => node.cards.length) || roots.find((node) => !node.isGrey);
     if (!isChosen || !find(selected)) selected = ((isChosen && find(selectedDrive)) || usable())?.key ?? null;
-    setText(none.children[1], isLooking ? "Looking for drives…" : "No APFS drive connected");
-    setText(none.children[2], isLooking ? "" : "Plug in an APFS drive. It will appear here and in File Explorer under This PC.");
+    setText(none.children[1], say(isLooking ? "Looking for drives…" : "No APFS drive connected"));
+    setText(none.children[2], isLooking ? "" : say("Plug in an APFS drive. It will appear here and in File Explorer under This PC."));
     draw();
   }
 
@@ -278,13 +286,17 @@ apfs.drives = (() => {
     const number = el("input");
     number.inputMode = "decimal";
     const unit = el("select");
-    unit.setAttribute("aria-label", "Unit");
-    for (const name of units) unit.append(el("option", null, name));
+    unit.setAttribute("aria-label", say("Unit"));
+    for (const name of units) {
+      const option = el("option", null, unitName(name));
+      option.value = name;
+      unit.append(option);
+    }
     pair.append(number, unit);
     node.append(pair);
     const show = (bytes) => {
       const [name, one] = UNITS.find(([name, one]) => bytes >= one && units.includes(name)) || UNITS.find(([name]) => name === units[0]);
-      number.value = String(+(bytes / one).toFixed(2));
+      number.value = apfsWords.decimal(String(+(bytes / one).toFixed(2)));
       unit.value = name;
     };
     const read = () => {
@@ -301,7 +313,7 @@ apfs.drives = (() => {
   function limitField(field) {
     const [number, unit] = field.value.split(" ");
     const size = sizeField(field.label, field.units);
-    if (number) [size.number.value, size.unit.value] = [String(+number), unit];
+    if (number) [size.number.value, size.unit.value] = [apfsWords.decimal(String(+number)), unit];
     // The field rounds, so a limit nobody touched goes back as it came.
     let isTouched = false;
     size.node.addEventListener("input", () => { isTouched = true; });
@@ -316,16 +328,17 @@ apfs.drives = (() => {
     more.type = "button";
     const names = () => [...node.querySelectorAll("input")];
     const add = (value) => {
-      const label = el("label", null, names().length ? "Another volume" : field.label);
+      const label = el("label", null, names().length ? say("Another volume") : field.label);
       const pair = el("span", "pair");
       const input = el("input");
       input.value = value;
+      input.dir = "auto";
       input.spellcheck = false;
       pair.append(input);
       if (names().length) {
         const remove = el("button", "icon", "\uE738");
         remove.type = "button";
-        remove.setAttribute("aria-label", "Remove this volume");
+        remove.setAttribute("aria-label", say("Remove this volume"));
         remove.addEventListener("click", () => { label.remove(); more.focus(); node.dispatchEvent(new Event("input", { bubbles: true })); });
         pair.append(remove);
       }
@@ -370,10 +383,10 @@ apfs.drives = (() => {
     const now = shape("path", "now");
     const handle = shape("circle", "handle");
     handle.setAttribute("r", 9);
-    for (const [name, value] of [["tabindex", "0"], ["role", "slider"], ["aria-label", "Size"], ["aria-valuemin", r.least], ["aria-valuemax", r.most]]) handle.setAttribute(name, value);
+    for (const [name, value] of [["tabindex", "0"], ["role", "slider"], ["aria-label", say("Size")], ["aria-valuemin", r.least], ["aria-valuemax", r.most]]) handle.setAttribute(name, value);
 
     const size = sizeField(label, ["MB", "GB", "TB"]);
-    const all = el("button", null, "Use all available space");
+    const all = el("button", null, say("Use all available space"));
     all.type = "button";
     const preview = el("p", "preview");
     preview.setAttribute("aria-live", "polite");
@@ -392,18 +405,18 @@ apfs.drives = (() => {
       handle.setAttribute("cx", x);
       handle.setAttribute("cy", y);
       handle.setAttribute("aria-valuenow", end);
-      handle.setAttribute("aria-valuetext", sizeText(end));
+      handle.setAttribute("aria-valuetext", say(sizeText(end)));
       if (!isTyped) size.show(bytes);
       all.disabled = bytes === r.most;
       const names = r.volumes ? ` for ${r.volumes}` : "";
-      setText(preview, isGood()
+      setText(preview, say(isGood()
         ? bytes < r.now ? `${r.name} shrinks from ${sizeText(r.now)} to ${sizeText(bytes)}. All files stay as they are.`
         : `${r.name} grows from ${sizeText(r.now)} to ${sizeText(bytes)}. That is ${sizeText(bytes - r.now)} more${names}. All files stay as they are.`
         : bytes === null ? "Enter a size."
         : bytes === r.now ? "This is the size it has now."
         : bytes > r.most ? `There is only room for ${sizeText(r.most)}.`
         : r.least < r.now ? `It has ${sizeText(r.now)} now and needs at least ${sizeText(r.least)}.`
-        : `It has ${sizeText(r.now)} now and can only get larger, because it is full.`);
+        : `It has ${sizeText(r.now)} now and can only get larger, because it is full.`));
       node.dispatchEvent(new Event("input", { bubbles: true }));
     };
     const snap = (wanted) => show(Math.min(r.most, Math.max(r.least, wanted >= Math.min(r.most, r.total - r.start) ? r.most : Math.round(wanted / MIB) * MIB)));
@@ -440,7 +453,7 @@ apfs.drives = (() => {
       const [value, unit] = [size.number.value, size.unit.value];
       const exact = [r.most, r.now].find((bytes) => {
         size.show(bytes);
-        return Number(value) === Number(size.number.value) && unit === size.unit.value;
+        return value.trim() && Number(value.replace(",", ".")) === Number(size.number.value.replace(",", ".")) && unit === size.unit.value;
       });
       [size.number.value, size.unit.value] = [value, unit];
       show(exact ?? wanted, true);
@@ -470,9 +483,9 @@ apfs.drives = (() => {
       const bar = el("div", "bar");
       bar.append(el("span"));
       const more = el("details");
-      const summary = el("summary", null, "Show Details");
+      const summary = el("summary", null, say("Show Details"));
       more.append(summary, el("div", "log"));
-      more.addEventListener("toggle", () => setText(summary, more.open ? "Hide Details" : "Show Details"));
+      more.addEventListener("toggle", () => setText(summary, say(more.open ? "Hide Details" : "Show Details")));
       sheet.append(sheetHead(next), bar, status, el("div", "findings"), more, el("div", "buttons"));
       dialog.replaceChildren(sheet);
       dialog._work = { id: next.id, title: sheet.querySelector("h2"), bar, status, findings: sheet.children[3], more, buttons: sheet.children[5] };

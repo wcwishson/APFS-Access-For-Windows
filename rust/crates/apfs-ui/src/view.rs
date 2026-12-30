@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use apfs_launcher::update::Release;
 
 use crate::settings::{Settings, ThemeMode};
+use crate::words;
 use crate::shell::{TrayIconKind, TrayItem};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -43,6 +44,8 @@ pub struct State {
     pub settings: Settings,
     pub starts_with_windows: bool,
     pub dark: bool,
+    /// The code of the language in use.
+    pub language: &'static str,
     pub busy: Option<String>,
     /// A newer release that is downloaded and checked.
     pub update: Option<Release>,
@@ -361,6 +364,7 @@ pub fn page(state: &State) -> Value {
         (minimized["disabled"], minimized["reason"]) = (true.into(), "This only counts when APFS Access starts with Windows.".into());
     }
     let themes: Vec<Value> = THEMES.iter().map(|(mode, id, label)| check(id, label, state.settings.theme == *mode)).collect();
+    let languages: Vec<Value> = words::choices().map(|(code, name)| check(&format!("language-{code}"), name, state.settings.language == code)).collect();
     let is_starting = state.status.state == RuntimeState::Starting;
     let error = state.status.last_error.as_deref().map(short);
     let busy_text = state.busy.as_deref().unwrap_or(if is_starting { "Looking for APFS drives…" } else { "" });
@@ -372,6 +376,7 @@ pub fn page(state: &State) -> Value {
         "busyText": busy_text,
         "rescanEnabled": state.busy.is_none() && !is_starting,
         "tips": state.settings.show_tips,
+        "language": state.language,
         "update": state.update.as_ref().map(|release| json!({ "label": RELAUNCH, "enabled": state.busy.is_none(), "hint": format!("APFS Access {} is ready. Your drives are ejected safely, the new version is installed and starts by itself.", version(&release.version)) })),
         "diskImages": [tipped(item("open-image".into(), "Open encrypted image…", state.busy.is_none()), "Choose an image file from a Mac that is locked with a password")],
         "settings": [
@@ -379,9 +384,11 @@ pub fn page(state: &State) -> Value {
             minimized,
             tipped(check("show-tips", "Show tips", state.settings.show_tips), "Short explanations like this one"),
             { "id": "theme", "label": "Theme", "items": themes },
+            { "id": "language", "label": "Language", "items": languages },
             separator(),
             tipped(item("report".into(), "Copy problem report…", true), "Shows the text first. It has no names or files in it, and nothing is sent."),
             tipped(item("open-github".into(), "Open GitHub page", true), "Opens your browser: news, help and problem reports"),
+            tipped(item("star-github".into(), "Star APFS Access on GitHub", true), "Do you like the app? Opens your browser, where a click on Star helps others find it."),
             tipped(item(update_id.into(), &update_label, state.busy.is_none()), "Only looks for a newer version. You decide when it is installed."),
             separator(),
             tipped(item("quit".into(), "Quit APFS Access", true), "Ejects all APFS volumes safely first"),
@@ -592,7 +599,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let settings = Settings::default();
-        State { status, settings, starts_with_windows: false, dark: true, busy: None, update: None, toast: (0, String::new()), dialog: None, is_open: false, drives: Vec::new(), sheet: None }
+        State { status, settings, starts_with_windows: false, dark: true, language: "en", busy: None, update: None, toast: (0, String::new()), dialog: None, is_open: false, drives: Vec::new(), sheet: None }
     }
 
     fn card(state: &State, index: usize) -> Value {

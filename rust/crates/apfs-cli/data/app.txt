@@ -9,6 +9,7 @@ front; APFS Access is started in the background when it is not running.
   settings
   settings set start-with-windows|start-minimized|show-tips on|off
   settings set theme system|light|dark
+  settings set language system|en|ar|zh|fr|ru|es
   update [--install [--force]]
   report
   window page
@@ -23,6 +24,7 @@ images    finds and opens encrypted images and volumes. --number chooses one fro
           allows changes to the files of an image. The password comes over standard input, as for unlock.
           remove takes a locked image off the list; its file stays.
 update    looks for a newer version and downloads it. --install starts it.
+settings  language is for the window, the tray menu and the messages; answers to commands stay English.
 report    prints a problem report without names, ids, places or anything else about you or your files.
           Nothing is sent anywhere.
 window    works with the window as it is: page prints everything it shows and the buttons that can be pressed

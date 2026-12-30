@@ -20,7 +20,7 @@ The app runs as administrator because raw drives can only be opened that way. Wh
 - `apfs-json`, `apfs-ipc`: the JSON format and the pipe messages. Their form is fixed; recorded examples are in the tests.
 - `apfs-win`: the Windows calls, in one place.
 - `apfs-backend`: starts the C++ programs and understands their answers.
-- `apfs-service`: the background service. `apfs-ui`: window and tray. `apfs-cli`: command line. `apfs-launcher`: launcher and updater.
+- `apfs-service`: the background service. `apfs-ui`: window and tray, with its texts in six languages in `assets/words` (each file says the same on the same line). `apfs-cli`: command line. `apfs-launcher`: launcher and updater.
 
 ## C++ (`src-native`)
 
@@ -39,7 +39,7 @@ When something does not add up, the volume becomes read-only and says why. Nothi
 
 ## Drive tools
 
-Erase, resize, adding and deleting volumes and snapshots, rename and size limit follow the same steps: look at the drive, return a preview with a token, and change something only if the token still fits the drive. Every one of them ends in a single step, like saving: when it is interrupted, the drive is as it was before, and the same command can be given again. The disk Windows or APFS Access runs from is always refused.
+Erase, resize, adding and deleting volumes and snapshots, rename and quota size follow the same steps: look at the drive, return a preview with a token, and change something only if the token still fits the drive. Every one of them ends in a single step, like saving: when it is interrupted, the drive is as it was before, and the same command can be given again. The disk Windows or APFS Access runs from is always refused.
 
 ## Building
 

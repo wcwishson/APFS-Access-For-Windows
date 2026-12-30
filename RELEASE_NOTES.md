@@ -2,7 +2,7 @@
 
 ## APFS Access 2.0.1
 
-APFS Access 2.0.1 is a small update with bug fixes and improvements that make the app easier to use.
+APFS Access 2.0.1 speaks six languages and is easier to use, with bug fixes and improvements throughout the app.
 
 ### Download
 
@@ -20,6 +20,10 @@ Advanced users can also download:
 ---
 
 ### What's New in 2.0.1
+
+- **Six languages:** the window, the tray menu and the messages are now available in English, Arabic, Chinese, French, Russian and Spanish. APFS Access follows the language of Windows. To choose another one, click the gear button, then **`Language`**. In Arabic, the whole window reads from right to left.
+
+  ![The same window in Arabic, Chinese, French and Russian, in light and dark](https://raw.githubusercontent.com/wcwishson/APFS-Access-For-Windows/v2.0.1/docs/images/languages.png)
 
 - **Easier to use:** short tips explain the buttons, menus open the way you expect, and `Fix` is now called **`Restore Full Access`** and only appears when a volume needs it.
 - **Bug fixes and small improvements** throughout the app, especially for drives with several volumes.
