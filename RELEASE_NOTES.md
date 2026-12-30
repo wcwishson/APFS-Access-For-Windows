@@ -2,7 +2,7 @@
 
 ## APFS Access 2.0.1
 
-APFS Access 2.0.1 is a small update that makes the window easier to understand. Buttons only work where they belong, tips explain what everything does, and menus behave like other menus in Windows.
+APFS Access 2.0.1 is a small update with bug fixes and improvements that make the app easier to use.
 
 ### Download
 
@@ -21,30 +21,9 @@ Advanced users can also download:
 
 ### What's New in 2.0.1
 
-1. **`Fix` Is Now `Restore Full Access`:**
-   - It only appears when a volume got stuck or became read-only by itself, so it no longer looks like something you should click on a healthy drive.
-   - It works as carefully as before: it checks the drive first, and if writing is not safe, the volume stays read-only and the card says why.
-
-2. **Buttons Work Where They Belong:**
-   - The buttons at the top only work for what you selected: the drive, the container or the volume. Point at a gray one to see what to select instead.
-   - The names say what is ejected: **`Eject drive`** or **`Eject container`**. The eject symbol in the list is now there for containers and encrypted volumes too.
-   - **`Mount all`** leaves volumes alone that are already mounted.
-
-3. **Clear Words After Ejecting:** APFS Access tells you whether the drive can be unplugged now, or what is still mounted on it.
-
-4. **Tips in Plain Words:** Rest the mouse on a button to read what it does, and see a short line below input boxes. Turn them off with **`Show tips`** in the settings menu.
-
-5. **The Window Opens When You Start the App:** **`Start minimized to the tray`** now only counts when APFS Access starts together with Windows.
-
-6. **Better Menus:** The first row is no longer always highlighted, and **`Theme`** opens beside the menu when you point at it.
-
-7. **Problem Reports Without Private Data:** **`Copy problem report…`** shows you the text before it is copied. Names of drives, volumes and files are left out, and nothing is ever sent by itself.
-
-8. **Quieter in the Background:** Messages no longer pull the window in front of what you are doing; its button in the taskbar blinks instead.
-
-9. **Commands for Everything:** The command line can now do everything the window can. Commands that disconnect a volume refuse while programs have files open there; add `--force` to go on anyway. Scripts that eject drives may need this.
-
-10. **Free Space on a Volume's Card** now follows the size limit you set and the files you copy.
+- **Easier to use:** short tips explain the buttons, menus open the way you expect, and `Fix` is now called **`Restore Full Access`** and only appears when a volume needs it.
+- **Bug fixes and small improvements** throughout the app, especially for drives with several volumes.
+- **For scripts:** commands that disconnect a volume now stop while files are open there. Add `--force` to go on anyway.
 
 ---
 

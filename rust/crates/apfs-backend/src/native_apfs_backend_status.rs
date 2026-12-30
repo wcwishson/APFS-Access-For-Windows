@@ -135,7 +135,7 @@ impl NativeApfsBackend {
             _ => status.unknown_reason.clone(),
         };
         let next = MountedVolumeState {
-            volume_name: row.and_then(|row| row.name.clone()).or(current.volume_name.clone()),
+            volume_name: row.and_then(|row| row.name.as_deref()).map(|name| self.name_after_report(&current.volume_id, name)).or(current.volume_name.clone()),
             mount_ready: ready,
             host_process_id: if known { status.owner_pid } else { current.host_process_id },
             host_process_creation_time_file_time_utc: if exact_owner { birth.unwrap_or(0) } else { 0 },

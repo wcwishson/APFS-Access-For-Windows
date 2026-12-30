@@ -157,6 +157,8 @@ pub struct NativeApfsBackend {
     pub(crate) known_inventory: ConcurrentMap<DiscoveredDevice>,
     /// Drives another program is changing right now.
     pub(crate) reserved: ConcurrentMap<()>,
+    /// Volumes that were just renamed here. The mount program may still report an older name.
+    pub(crate) new_names: ConcurrentMap<(String, std::time::Instant)>,
     pub(crate) mount_targets_by_volume_id: ConcurrentMap<VolumeMountTarget>,
     /// Container hex32 lower -> device id; verified by re-probe on every use.
     pub(crate) container_device_index: ConcurrentMap<String>,
@@ -222,6 +224,7 @@ impl NativeApfsBackend {
             device_discovery_cache: ConcurrentMap::new(),
             known_inventory: ConcurrentMap::new(),
             reserved: ConcurrentMap::new(),
+            new_names: ConcurrentMap::new(),
             mount_targets_by_volume_id: ConcurrentMap::new(),
             container_device_index: ConcurrentMap::new(),
             discovery_diagnostics: ConcurrentMap::new(),

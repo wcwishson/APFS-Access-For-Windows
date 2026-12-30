@@ -223,6 +223,19 @@ pub(crate) fn same_owner(a: &MountedVolumeState, b: &MountedVolumeState) -> bool
         && a.host_process_creation_time_file_time_utc == b.host_process_creation_time_file_time_utc
 }
 
+/// A mounted volume of the same container on the same drive.
+fn is_mate(mount: &MountedVolumeState, volume: &VolumeInfo) -> bool {
+    admission::same_uuid(mount.catalog_container_uuid.as_deref(), volume.catalog_container_uuid.as_deref())
+        && mount.device_id.as_deref().is_some_and(|device| eq_ignore_case(device, &volume.device_id))
+}
+
+/// The drive letters that a new mount cannot have.
+fn letters_in_use(mounted: &[MountedVolumeState]) -> HashSet<char> {
+    let mut used = occupied_letters();
+    used.extend(mounted.iter().filter_map(|m| m.mount_point.chars().next()).map(|c| c.to_ascii_uppercase()));
+    used
+}
+
 /// Read-write, no recovery, nothing waiting, and the mount program says so itself.
 pub(crate) fn is_healthy_writable(mount: &MountedVolumeState) -> bool {
     mount.access_mode == MountAccessMode::ReadWrite
@@ -470,8 +483,7 @@ impl Engine {
     /// each volume in the same order; a failure is the text to show.
     pub(crate) fn mount_picks(&self, picks: &[Pick], cancel: &CancelToken) -> Result<Vec<std::result::Result<MountResult, String>>> {
         let mounted = self.mounts(cancel)?;
-        let mut used: HashSet<char> = occupied_letters();
-        used.extend(mounted.iter().filter_map(|m| m.mount_point.chars().next()).map(|c| c.to_ascii_uppercase()));
+        let mut used = letters_in_use(&mounted);
 
         struct Plan {
             index: usize,
@@ -563,12 +575,25 @@ impl Engine {
         Ok(outcomes)
     }
 
+    /// Whether the mount program of the container can take this volume while the others stay mounted.
+    fn can_join(&self, volume: &VolumeInfo, mode: MountAccessMode, mounts: &[MountedVolumeState]) -> bool {
+        // A copy of the drive, which has the same container, is refused where it is mounted.
+        if !mounts.iter().any(|m| is_mate(m, volume)) {
+            return true;
+        }
+        let write = mode == MountAccessMode::ReadWrite && self.write_gate(volume).allow_write;
+        let letter = self.policy.select_drive_letter(volume, &letters_in_use(mounts));
+        letter.map_or(true, |letter| self.backend.can_join(volume, letter, write))
+    }
+
     /// Replaces the mounts of every volume that shares a mount program with `changing`, giving
-    /// that volume a new access mode and the others the mode they had.
+    /// that volume a new access mode and the others the mode they had. When it is not mounted yet,
+    /// it joins the mounted volumes of its container.
     fn remount(&self, mounted: &[MountedVolumeState], changing: &VolumeInfo, mode: MountAccessMode, devices: &[DeviceInventory], cancel: &CancelToken) -> Outcome<()> {
-        let Some(current) = mounted.iter().find(|m| eq_ignore_case(&m.volume_id, &changing.volume_id)) else { return Ok(()) };
-        let group: Vec<MountedVolumeState> = mounted.iter().filter(|m| same_owner(m, current)).cloned().collect();
-        let picks: Vec<Pick> = group
+        let current = mounted.iter().find(|m| eq_ignore_case(&m.volume_id, &changing.volume_id));
+        let Some(mate) = current.or_else(|| mounted.iter().find(|m| is_mate(m, changing))) else { return Ok(()) };
+        let group: Vec<MountedVolumeState> = mounted.iter().filter(|m| same_owner(m, mate)).cloned().collect();
+        let mut picks: Vec<Pick> = group
             .iter()
             .filter_map(|m| {
                 let volume = devices.iter().flat_map(|d| &d.volumes).find(|v| eq_ignore_case(&v.volume_id, &m.volume_id))?;
@@ -579,8 +604,20 @@ impl Engine {
         if picks.len() != group.len() {
             return refuse(codes::AMBIGUOUS_TARGET, "Selected identity or topology changed; mutation was not attempted.");
         }
+        if current.is_none() {
+            // Nobody asked for the others to be unmounted, so files that are open there come first.
+            for mount in &group {
+                let users = self.programs_staying(mount).map_err(|message| Refusal { code: codes::OPERATION_FAILED, message })?;
+                if !users.is_empty() {
+                    let (name, users) = (&changing.volume_name, users.join(", "));
+                    let text = format!("{} is in use by {users}. It has to be unmounted for a moment before '{name}' can be mounted. Close the files, then try again.", label(mount));
+                    return refuse(codes::OPERATION_CONFLICT, text);
+                }
+            }
+            picks.push(Pick { volume: changing.clone(), mode: Some(mode) });
+        }
         self.marks().incomplete.extend(group.iter().map(|m| key(&m.volume_id)));
-        let retired = self.retire(group);
+        let retired = self.retire(group.clone());
         if !retired.all_safe() {
             let error = retired.first_error().unwrap_or(UNPROVEN_UNMOUNT).to_string();
             return refuse(codes::UNSAFE_OWNERSHIP, error);
@@ -588,12 +625,47 @@ impl Engine {
         // From here on the volumes are unmounted, so the new mounts are not cancelled halfway.
         cancel.check().ok();
         let outcomes = self.mount_picks(&picks, &CancelToken::none())?;
-        match outcomes.into_iter().zip(&picks).find_map(|(outcome, pick)| outcome.err().map(|e| (e, pick))) {
-            Some((error, pick)) => {
-                refuse(codes::OPERATION_FAILED, format!("Mount failed for '{}': {error}", pick.volume.volume_name))
+        let failed: Vec<(String, &Pick)> = outcomes.into_iter().zip(&picks).filter_map(|(outcome, pick)| Some((outcome.err()?, pick))).collect();
+        let Some((error, pick)) = failed.first() else { return Ok(()) };
+        // What was mounted before is mounted again the way it was.
+        let before = failed.iter().filter_map(|(_, pick)| {
+            let mount = group.iter().find(|m| eq_ignore_case(&m.volume_id, &pick.volume.volume_id))?;
+            Some(Pick { volume: pick.volume.clone(), mode: Some(mount.access_mode) })
+        });
+        self.mount_picks(&before.collect::<Vec<_>>(), &CancelToken::none())?;
+        refuse(codes::OPERATION_FAILED, format!("Mount failed for '{}': {error}", pick.volume.volume_name))
+    }
+
+    /// The programs that have files open for longer; many only glance at one.
+    pub(crate) fn programs_staying(&self, mount: &MountedVolumeState) -> std::result::Result<Vec<String>, String> {
+        let clock = Instant::now();
+        loop {
+            let users = self.programs_using(mount)?;
+            if users.is_empty() || clock.elapsed() > Duration::from_secs(1) {
+                return Ok(users);
             }
-            None => Ok(()),
+            std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// The programs that have files open on a mounted volume. The mount program knows them.
+    fn programs_using(&self, mount: &MountedVolumeState) -> std::result::Result<Vec<String>, String> {
+        let answer = if let Some(answer) = self.images.open_programs(&mount.mount_point) {
+            answer.lines().nth(1).unwrap_or_default().into()
+        } else {
+            let (Some(container), Some(object)) = (mount.catalog_container_uuid.as_deref(), mount.catalog_volume_object_id) else {
+                return Ok(Vec::new());
+            };
+            let answer = self.backend.open_programs(container, object, &CancelToken::none()).map_err(|e| e.to_string())?;
+            if !answer.success {
+                // A mount that is already going away has nothing open.
+                return if answer.code == "ControlOwnerRefused" { Ok(Vec::new()) } else { Err(crate::drives::words::explain(&answer.code)) };
+            }
+            answer.answer
+        };
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
+        let ids = |name: &str| -> Vec<u32> { answer[name].as_array().into_iter().flatten().filter_map(|id| id.as_u64()?.try_into().ok()).collect() };
+        Ok(apfs_win::volumes::program_names(&ids("processIds"), &ids("writerIds")))
     }
 
     /// Mounts one volume in the given mode, or changes the mode of its existing mount. Other
@@ -622,6 +694,7 @@ impl Engine {
                 let mut picks = vec![Pick { volume: volume.clone(), mode: Some(mode) }];
                 let container = volume.catalog_container_uuid.as_deref();
                 let active = mounts.iter().any(|m| admission::same_uuid(m.catalog_container_uuid.as_deref(), container));
+                let joins = !active || self.can_join(volume, mode, &mounts);
                 if !active && self.options.auto_mount_enabled {
                     let siblings = devices.iter().flat_map(|d| &d.volumes).filter(|v| {
                         v.volume_id != volume.volume_id
@@ -631,8 +704,12 @@ impl Engine {
                     });
                     picks.extend(siblings.map(|v| Pick { volume: v.clone(), mode: None }));
                 }
-                let mut outcomes = self.mount_picks(&picks, cancel)?;
-                outcomes.remove(0).map(|_| ()).map_err(|message| Refusal { code: codes::OPERATION_FAILED, message })
+                if joins {
+                    let mut outcomes = self.mount_picks(&picks, cancel)?;
+                    outcomes.remove(0).map(|_| ()).map_err(|message| Refusal { code: codes::OPERATION_FAILED, message })
+                } else {
+                    self.remount(&mounts, volume, mode, &devices, cancel)
+                }
             }
         };
         if result.is_err() && !previous {

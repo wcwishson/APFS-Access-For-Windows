@@ -76,6 +76,11 @@ pub struct App {
     pub(crate) snapshot: Mutex<Option<OpenSnapshot>>,
 }
 
+/// Whether this copy runs from the folder of the ZIP package, where no single file can be replaced.
+fn is_unpacked() -> bool {
+    std::env::current_exe().is_ok_and(|own| own == launcher())
+}
+
 /// Where releases are published. A test build may ask a server on this PC instead.
 fn releases() -> String {
     std::env::var("APFSACCESS_TEST_RELEASES").ok().filter(|_| cfg!(feature = "test-window")).unwrap_or_else(|| update::RELEASES.into())
@@ -170,6 +175,9 @@ impl App {
         const FIRST: Duration = Duration::from_secs(15);
         const LATER: Duration = Duration::from_secs(6 * 60 * 60);
         std::thread::sleep(FIRST);
+        if is_unpacked() {
+            return;
+        }
         if !update::is_running() {
             update::clean(&launcher());
         }
@@ -196,15 +204,17 @@ impl App {
 
     /// Downloads a newer release if there is one, and offers it in the window and the menus.
     fn fetch_update(&self) -> Finished {
-        // Whatever the downloaded file is called; only the unpacked folder has no single file to replace.
         let launcher = launcher();
-        if std::env::current_exe().is_ok_and(|own| own == launcher) {
-            return Err("This copy comes from the ZIP package. Download the new ZIP from the GitHub page to update.".into());
-        }
         let text = |error: std::io::Error| error.to_string();
-        let Some(release) = update::find(&releases(), env!("CARGO_PKG_VERSION"), &launcher).map_err(text)? else {
+        let found = update::find(&releases(), env!("CARGO_PKG_VERSION"), &launcher).map_err(text)?;
+        let is_same = |release: &update::Release| view::version(&release.version) == view::version(env!("CARGO_PKG_VERSION"));
+        let Some(release) = found.filter(|release| !(is_unpacked() && is_same(release))) else {
             return Ok("APFS Access is up to date.".into());
         };
+        if is_unpacked() {
+            let version = view::version(&release.version);
+            return Err(format!("APFS Access {version} is out. This copy comes from the ZIP package: download the new ZIP from the GitHub page."));
+        }
         // Only the person's own request is shown; another operation keeps its text.
         let is_shown = lock(&self.state).busy.as_deref() == Some(LOOKING);
         let mut shown = 0;
@@ -334,10 +344,17 @@ impl App {
         }
     }
 
-    /// Nobody keeps the list of drives up to date while the window is closed.
+    /// Nobody keeps the list of drives up to date while the window is closed, and a command must not
+    /// see what was there before the one that has just ended.
     fn look_at_drives(&self) {
         let drives = self.service.list_drives();
-        self.change(|state| state.drives = drives);
+        let newest = self.service.engine.status.wait_after(0, Duration::ZERO);
+        self.change(|state| {
+            state.drives = drives;
+            if let Update::Status(_, status) = newest {
+                state.status = *status;
+            }
+        });
     }
 
     /// Only what could be clicked now can be pressed.
@@ -347,7 +364,9 @@ impl App {
             let state = lock(&self.state);
             (view::page(&state), view::tray_ids(&view::tray_menu(&state)))
         };
-        if !view::ids(&page).iter().chain(&tray).any(|known| known == id) {
+        // For one volume, the window shows no button for all of them; a command may still mean all.
+        let is_for_all = id == "eject-everything" || id.split(view::PART).next() == Some("mount-all");
+        if !is_for_all && !view::ids(&page).iter().chain(&tray).any(|known| known == id) {
             return AppAnswer::of(Err("There is no such button now, or it is gray. \"window page\" lists what can be pressed.".into()));
         }
         let dialog = page["dialog"]["id"].as_str().filter(|_| page["dialog"]["progress"].is_null());
@@ -442,7 +461,9 @@ impl App {
         }
         if caller::is_command() {
             self.draw();
-            return self.refuse(&format!("{} Nothing was done. Close the files first, or go on with --force and lose changes that are not saved.", used.join(" ")));
+            let text = format!("{} {}", used.join(" "), apfs_ipc::app::FORCE);
+            caller::answer(|| AppAnswer { in_use: true, ..AppAnswer::of(Err(text)) });
+            return;
         }
         let verb = match parts_now[0] {
             "quit" => "Quit",
@@ -687,6 +708,9 @@ impl App {
             let found = view::devices(&state.status).iter().filter(|d| d.device.device_id == device).flat_map(|d| d.volumes.iter().map(move |v| (d.clone(), v.clone())));
             found.filter(|(_, v)| uuid.is_none() || same_uuid(uuid, v.catalog_container_uuid.as_deref())).partition(|(_, v)| view::mount_of(&state.status, &v.volume_id).is_none())
         };
+        if free.is_empty() && used.is_empty() {
+            return self.refuse("This drive or container is no longer connected, or has no volumes.");
+        }
         self.work("Mounting all volumes…", "Not every volume could be mounted", move |app| {
             let mut failed = Vec::new();
             let mut done: Vec<Option<String>> = Vec::new();
@@ -716,6 +740,10 @@ impl App {
             let is_used = |d: &&DeviceInventory| d.volumes.iter().any(|v| view::mount_of(&state.status, &v.volume_id).is_some());
             view::devices(&state.status).iter().filter(is_used).map(|d| d.device.device_id.clone()).collect()
         };
+        if devices.is_empty() {
+            caller::answer(|| AppAnswer::of(Ok("No APFS volume is mounted.".into())));
+            return;
+        }
         self.work("Ejecting APFS drives…", "Not every drive could be ejected", move |app| {
             let eject = |id: &String| app.run(commands::DEVICE_EJECT, &ApfsControlTarget::new(id.clone(), ""), None).err();
             let failed: Vec<String> = devices.iter().filter_map(eject).collect();

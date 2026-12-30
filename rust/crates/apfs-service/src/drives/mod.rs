@@ -3,7 +3,7 @@
 //! programs do the work; while one runs on a drive, nothing else touches that drive.
 
 mod work;
-mod words;
+pub(crate) mod words;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

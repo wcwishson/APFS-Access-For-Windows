@@ -19,9 +19,12 @@ pub fn connect(limit: Duration) -> Result<Service, Stop> {
 }
 
 pub fn reconnect(deadline: Deadline) -> apfs_model::error::Result<Service> {
-    // Development builds can be pointed at a private instance.
-    let private = std::env::var("APFSACCESS_CLI_PIPE").ok().filter(|_| cfg!(debug_assertions));
-    Service::connect(private.as_deref().unwrap_or(PIPE_NAME), CONNECT, deadline)
+    Service::connect(&app_pipe(), CONNECT, deadline)
+}
+
+/// Where the app answers. Development builds can be pointed at a private instance.
+pub fn app_pipe() -> String {
+    std::env::var("APFSACCESS_CLI_PIPE").ok().filter(|_| cfg!(debug_assertions)).unwrap_or_else(|| PIPE_NAME.into())
 }
 
 /// The one connected device with this id.

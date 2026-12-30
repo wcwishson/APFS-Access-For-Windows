@@ -523,6 +523,20 @@ impl NativeApfsBackend {
         self.contain_container_group_after_control_failure(group, reason)
     }
 
+    /// Whether the mount program that serves the container of this volume can take it in this way as it
+    /// runs now. If not, the mounted volumes of the container have to be mounted anew together with it.
+    pub fn can_join(&self, volume: &VolumeInfo, letter: char, write: bool) -> bool {
+        let container = normalize_container_uuid(volume.catalog_container_uuid.as_deref()).ok();
+        let (Some(group), Some(object_id)) = (container.and_then(|uuid| self.container_groups.get(&uuid)), volume.catalog_volume_object_id) else {
+            return true;
+        };
+        if let Some(member) = lock(&group.members).values().find(|m| m.object_id == object_id) {
+            return member.requested_write == write && equals_ignore_case(&member.mount_point, &normalize_mount_point(&letter.to_string()));
+        }
+        let dormant = lock(&group.dormant_members);
+        dormant.get(&object_id).is_some_and(|row| !write || (group.write_capable && row.requested_write))
+    }
+
     /// Attaches a volume to the FsHost that already serves its container.
     fn attach_to_owner(self: &Arc<Self>, group: &Arc<ContainerGroupState>, planned: &PlannedVolume, cancel: &CancelToken) -> Result<MountResult> {
         let volume = &planned.volume;

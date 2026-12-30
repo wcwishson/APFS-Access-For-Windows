@@ -476,6 +476,28 @@ fn two_volumes_act_as_one_container() {
     }
     succeeded(&client.operate(commands::CONTAINER_UNMOUNT, Some(&container), None));
 
+    // A volume joins one that is only read, and gets write access after it was only read itself. The other one
+    // is mounted anew for that, but not while a program has a file open there.
+    let mount = |client: &Client, index: usize, mode: &str| client.operate(commands::MOUNT, Some(&client.targets()[index]), Some(mode));
+    let can_write = |root: &str| std::fs::write(Path::new(root).join("joined.txt"), "x").is_ok();
+    succeeded(&mount(&client, 0, modes::READ_WRITE));
+    assert!(can_write("R:\\"));
+    succeeded(&mount(&client, 0, modes::READ_ONLY));
+    let open = std::process::Command::new("cmd").args(["/d", "/c", "set /p x="]).current_dir("R:\\").stdin(std::process::Stdio::piped()).spawn();
+    let mut open = open.unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let refused = mount(&client, 1, modes::READ_WRITE);
+    assert!(!refused.success && refused.diagnostic.as_deref().is_some_and(|d| d.contains("in use by cmd")), "{refused:#?}");
+    open.kill().unwrap();
+    open.wait().unwrap();
+    succeeded(&mount(&client, 1, modes::READ_WRITE));
+    assert!(!can_write("R:\\") && can_write("S:\\"));
+    succeeded(&mount(&client, 1, modes::READ_ONLY));
+    succeeded(&client.operate(commands::EJECT, Some(&client.targets()[1]), None));
+    succeeded(&mount(&client, 1, modes::READ_WRITE));
+    assert!(!can_write("R:\\") && can_write("S:\\"));
+    succeeded(&client.operate(commands::CONTAINER_UNMOUNT, Some(&container), None));
+
     // A limit on one of the volumes.
     let limited = client.targets().into_iter().find(|t| t.volume_id == targets[0].volume_id).unwrap();
     let change = |request: DrivesRequest| {

@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 /// Separates the parts of a button's id: what it does and what it is about.
 pub const PART: char = '\u{1f}';
 
+/// Follows the names of the programs that have files open.
+pub const FORCE: &str = "Nothing was done. Close the files first, or go on with --force and lose changes that are not saved.";
+
 /// The command that does the same as each button of the window. A test of the window fails when a
 /// button is missing here, and one of the command line when a command is not in its help.
 pub const COMMANDS: &[(&str, &str)] = &[
@@ -81,6 +84,9 @@ pub enum AppRequest {
 pub struct AppAnswer {
     pub success: bool,
     pub message: String,
+    /// Nothing was done, because programs have files open there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_use: bool,
     /// The page, a question the window asks now, or the settings, as JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<String>,

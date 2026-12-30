@@ -140,7 +140,7 @@ impl Service {
         let mut mounted = engine.mounts(&cancel).map_err(|e| e.to_string())?;
         mounted.retain(|m| m.device_id.as_deref().is_some_and(|id| eq_ignore_case(id, &device)));
         for mount in &mounted {
-            let users = self.programs_staying(mount)?;
+            let users = self.engine.programs_staying(mount)?;
             if !users.is_empty() {
                 return Err(format!("{} is in use by {}. Close it, then try again.", label(mount), users.join(", ")));
             }
@@ -175,42 +175,10 @@ impl Service {
         let mounted = self.engine.mounts(&CancelToken::none()).unwrap_or_default();
         let in_use = |m: &MountedVolumeState| {
             // Nobody has to wait or answer because this is not known.
-            let users = self.programs_staying(m).unwrap_or_default();
+            let users = self.engine.programs_staying(m).unwrap_or_default();
             (!users.is_empty()).then(|| format!("{} is in use by {}.", label(m), users.join(", ")))
         };
         mounted.iter().filter(|m| is_meant(m)).filter_map(in_use).collect()
-    }
-
-    /// The programs that have files open for longer; many only glance at one.
-    fn programs_staying(&self, mount: &MountedVolumeState) -> Said<Vec<String>> {
-        let clock = std::time::Instant::now();
-        loop {
-            let users = self.programs_using(mount)?;
-            if users.is_empty() || clock.elapsed() > std::time::Duration::from_secs(1) {
-                return Ok(users);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-
-    /// The programs that have files open on a mounted volume. The mount program knows them.
-    fn programs_using(&self, mount: &MountedVolumeState) -> Said<Vec<String>> {
-        let answer = if let Some(answer) = self.engine.images.open_programs(&mount.mount_point) {
-            answer.lines().nth(1).unwrap_or_default().into()
-        } else {
-            let (Some(container), Some(object)) = (mount.catalog_container_uuid.as_deref(), mount.catalog_volume_object_id) else {
-                return Ok(Vec::new());
-            };
-            let answer = self.engine.backend.open_programs(container, object, &CancelToken::none()).map_err(|e| e.to_string())?;
-            if !answer.success {
-                // A mount that is already going away has nothing open.
-                return if answer.code == "ControlOwnerRefused" { Ok(Vec::new()) } else { Err(explain(&answer.code)) };
-            }
-            answer.answer
-        };
-        let answer: Value = serde_json::from_str(&answer).unwrap_or_default();
-        let ids = |name: &str| -> Vec<u32> { answer[name].as_array().into_iter().flatten().filter_map(|id| id.as_u64()?.try_into().ok()).collect() };
-        Ok(volumes::program_names(&ids("processIds"), &ids("writerIds")))
     }
 
     fn mount_again(&self, device: &str, before: &[MountedVolumeState]) -> String {

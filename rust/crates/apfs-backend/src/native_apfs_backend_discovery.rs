@@ -116,6 +116,11 @@ impl NativeApfsBackend {
         cancel.check()?;
         if volumes.is_empty() && topology.is_none() {
             self.device_discovery_cache.remove(device_id);
+            // A volume was mounted while the drive was read, and its mount program keeps others out.
+            if let Some(in_use) = self.inventory_in_use(device_id) {
+                self.discovery_diagnostics.remove(device_id);
+                return Ok(Some(in_use));
+            }
             self.remove_cached_volumes_for_device(device_id);
             return Ok(None);
         }
@@ -165,10 +170,25 @@ impl NativeApfsBackend {
     /// Shows the new name at once; the mount program reports it a moment later.
     pub fn renamed(&self, device_id: &str, volume_id: &str, name: &str) {
         let _gate = self.gate.acquire(&CancelToken::none());
+        self.new_names.insert(volume_id, (name.into(), std::time::Instant::now()));
         self.note_volume_name(device_id, volume_id, name);
         for mount in self.mounts.values().into_iter().filter(|mount| mount.volume_id == volume_id) {
             self.mounts.insert(&mount.mount_point.clone(), MountedVolumeState { volume_name: Some(name.into()), ..mount });
             self.mount_state_version.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The name of a volume when its mount program reports this one, unless that report is older than
+    /// the name the volume was given here.
+    pub(crate) fn name_after_report(&self, volume_id: &str, reported: &str) -> String {
+        const REPORTED_BY_THEN: std::time::Duration = std::time::Duration::from_secs(5);
+        match self.new_names.get(volume_id) {
+            Some((name, since)) if name != reported && since.elapsed() < REPORTED_BY_THEN => name,
+            Some(_) => {
+                self.new_names.remove(volume_id);
+                reported.into()
+            }
+            None => reported.into(),
         }
     }
 

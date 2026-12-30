@@ -418,8 +418,9 @@ fn connect(options: &Options, deadline: Deadline) -> Reply<Service> {
 }
 
 fn open(options: &Options, deadline: Deadline, mut may_start: bool) -> Reply<Service> {
+    let pipe = if options.pipe == PIPE_NAME { crate::devices::app_pipe() } else { options.pipe.clone() };
     while !deadline.remaining().is_zero() {
-        match Service::connect(&options.pipe, Duration::from_secs(1), deadline) {
+        match Service::connect(&pipe, Duration::from_secs(1), deadline) {
             Ok(service) => return Ok(service),
             Err(error @ Error::UnauthorizedAccess(_)) => {
                 let mut message = format!("Access to APFS service pipe '{}' was denied. {error}", options.pipe);

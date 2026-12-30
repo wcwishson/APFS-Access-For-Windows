@@ -77,6 +77,7 @@ fn manage(action: &str, args: &[String]) -> std::result::Result<DrivesAnswer, Re
     let broken = |error: Error| match error {
         Error::OperationCanceled if interrupted() => (exit::CANCELLED, "Stopped waiting. What was started goes on in APFS Access.".to_string()),
         Error::OperationCanceled => (exit::TIMEOUT, "APFS Access did not answer in time.".into()),
+        error @ Error::UnauthorizedAccess(_) => crate::app::broken(error),
         _ => (exit::SERVICE_UNAVAILABLE, "APFS Access is not running. Start it, then retry.".into()),
     };
     let listed = ask(&DrivesRequest::List).map_err(broken)?;

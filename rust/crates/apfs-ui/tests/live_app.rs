@@ -86,7 +86,7 @@ fn the_program_runs_in_the_background_until_it_is_told_to_quit() {
 
     let second = start().wait_with_output().unwrap();
     assert_eq!(second.status.code(), Some(17));
-    assert_eq!(String::from_utf8_lossy(&second.stderr).trim(), "APFS Access service is already running.");
+    assert!(String::from_utf8_lossy(&second.stderr).starts_with("APFS Access is already running"));
 
     let quit = Guid::new_v4().to_d();
     let request = ControlOperationRequestPayload::new(&quit, commands::QUIT, None, None, Some(DateTime::utc_now().add_minutes(2)));

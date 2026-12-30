@@ -4,7 +4,7 @@
 use crate::devices::reconnect;
 use crate::output::{envelope, exit, new_operation_id, node, Outcome};
 use crate::service::{interrupted, Deadline, Service};
-use apfs_ipc::app::{AppAnswer, AppRequest, PART};
+use apfs_ipc::app::{AppAnswer, AppRequest, FORCE, PART};
 use apfs_ipc::constants::{codes, message_types, schema};
 use apfs_ipc::{codec, node::JsonNode};
 use apfs_model::error::{Error, Result};
@@ -47,7 +47,7 @@ pub fn run(args: &[String]) -> Outcome {
 pub fn finish(command: &str, done: std::result::Result<AppAnswer, Refusal>, is_human: bool) -> Outcome {
     let (code, answer) = match done {
         Ok(answer) if answer.success => (exit::OK, answer),
-        Ok(answer) => (exit::FAILED, answer),
+        Ok(answer) => (if answer.in_use { exit::CONFLICT } else { exit::FAILED }, answer),
         Err((code, message)) => (code, AppAnswer { message, ..AppAnswer::default() }),
     };
     let names: Vec<&str> = answer.encrypted.iter().map(|found| found.name.as_str()).collect();
@@ -162,7 +162,7 @@ pub fn in_use(service: &Service, device: Option<&str>, container: Option<&str>, 
     let own = |text: Option<&str>| text.map(str::to_string);
     let request = AppRequest::InUse { device: own(device), container: own(container), volume: own(volume) };
     let used = ask_over(service, &request).ok().map(|answer| answer.message).filter(|used| !used.is_empty())?;
-    Some(format!("{used} Nothing was done. Close the files first, or go on with --force and lose changes that are not saved."))
+    Some(format!("{used} {FORCE}"))
 }
 
 #[cfg(test)]
