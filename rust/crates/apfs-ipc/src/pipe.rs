@@ -65,11 +65,11 @@ pub(crate) fn control_pipe_sddl() -> Result<String> {
     ))
 }
 
-/// `PipeOptions.CurrentUserOnly` on a server: owner and the only allow ACE are the current
-/// token's default owner (`WindowsIdentity.Owner`), as .NET builds it.
+/// Only the person who runs this program. Named as the person, not as the token's default owner:
+/// for an administrator that is the group, which a terminal without those rights is not in.
 pub(crate) fn current_user_only_sddl() -> Result<String> {
-    let owner = win::current_owner_sid()?;
-    Ok(format!("O:{owner}D:(A;;{PIPE_FULL_CONTROL};;;{owner})"))
+    let user = win::current_user_sid()?;
+    Ok(format!("O:{user}D:P(A;;{PIPE_FULL_CONTROL};;;{user})"))
 }
 
 /// `CreateNamedPipeW` for one duplex, byte-mode, overlapped server instance. As .NET does,
@@ -340,6 +340,13 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::thread::JoinHandle;
+
+    #[test]
+    fn the_password_channel_is_for_the_person_and_not_for_a_group() {
+        let user = win::current_user_sid().unwrap();
+        assert!(user.starts_with("S-1-5-21-") || user.starts_with("S-1-12-"), "{user}");
+        assert_eq!(current_user_only_sddl().unwrap(), format!("O:{user}D:P(A;;{PIPE_FULL_CONTROL};;;{user})"));
+    }
 
     fn unique(prefix: &str) -> String {
         format!("ApfsAccess.{prefix}.{}", Guid::new_v4().to_n())

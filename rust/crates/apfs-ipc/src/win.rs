@@ -298,7 +298,6 @@ impl Drop for SecurityDescriptor {
 pub(crate) const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const TOKEN_QUERY: u32 = 0x0008;
 pub(crate) const TOKEN_USER: TOKEN_INFORMATION_CLASS = 1;
-pub(crate) const TOKEN_OWNER: TOKEN_INFORMATION_CLASS = 4;
 pub(crate) const TOKEN_SESSION_ID: TOKEN_INFORMATION_CLASS = 12;
 pub(crate) const TOKEN_INTEGRITY_LEVEL: TOKEN_INFORMATION_CLASS = 25;
 
@@ -354,8 +353,8 @@ pub(crate) fn token_information(token: &OwnedHandle, class: TOKEN_INFORMATION_CL
     Ok(buffer)
 }
 
-/// The SID string of a `SID_AND_ATTRIBUTES`-led (TokenUser) or `TOKEN_OWNER` buffer: both
-/// start with the SID pointer.
+/// The SID string of a `SID_AND_ATTRIBUTES`-led (TokenUser) buffer, which starts with
+/// the SID pointer.
 pub(crate) fn sid_at_start(buffer: &[u64], missing: &str) -> Result<String> {
     let sid = buffer[0] as usize as PSID;
     if sid.is_null() {
@@ -449,10 +448,4 @@ pub(crate) fn process_start_time_utc_ticks(pid: i32) -> Result<i64> {
 pub(crate) fn current_user_sid() -> Result<String> {
     let token = current_process_token().map_err(|code| Error::Io(system_message(code)))?;
     sid_at_start(&token_information(&token, TOKEN_USER)?, "The current token has no user SID.")
-}
-
-/// The current process token's default owner SID string (`WindowsIdentity.Owner`).
-pub(crate) fn current_owner_sid() -> Result<String> {
-    let token = current_process_token().map_err(|code| Error::Io(system_message(code)))?;
-    sid_at_start(&token_information(&token, TOKEN_OWNER)?, "The current token has no owner SID.")
 }
