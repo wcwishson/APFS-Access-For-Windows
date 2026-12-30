@@ -17,11 +17,12 @@ mod unfinished;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use apfs_backend::sync::ReentrantLock;
 use apfs_backend::{CancelToken, Error, Result};
+use apfs_ipc::app::{AppAnswer, AppRequest, FoundEncrypted};
 use apfs_ipc::constants::{codes, commands as names};
 use apfs_ipc::messages::{ControlOperationRequestPayload, DriveLetterPreferenceRequestPayload, OperationResultPayload, StatusChangedPayload};
 use apfs_ipc::pipe::NamedPipeMessageServer;
@@ -54,8 +55,12 @@ pub struct Setup {
     pub pretended_drives: Option<PathBuf>,
 }
 
+/// Answers what only the window knows.
+type Window = Box<dyn Fn(AppRequest) -> AppAnswer + Send + Sync>;
+
 pub struct Service {
     pub engine: Engine,
+    window: OnceLock<Window>,
     operations: Arc<operations::Operations>,
     drives: drives::Drives,
     quit_marker: String,
@@ -97,6 +102,7 @@ impl Service {
         let _ = std::fs::remove_file(&marker);
         let service = Arc::new(Service {
             engine: Engine::new(options, permissions, policy)?,
+            window: OnceLock::new(),
             operations: Arc::new(operations::Operations::open(setup.root.join("agent-operations"))?),
             drives: drives::Drives::new(setup.pretended_drives),
             quit_marker: marker.to_string_lossy().into_owned(),
@@ -181,6 +187,38 @@ impl Service {
     /// The encrypted volumes of an image file or a whole drive, to be registered and unlocked.
     pub fn encrypted_volumes(&self, path: &str, cancel: &CancelToken) -> Result<Vec<EncryptedVolume>> {
         encrypted::find_volumes(path, cancel)
+    }
+
+    /// Lets the command line reach the window.
+    pub fn set_window(&self, window: Window) {
+        let _ = self.window.set(window);
+    }
+
+    /// Answers a question of the command line that is no operation on a drive.
+    pub fn answer_app(&self, request: AppRequest) -> AppAnswer {
+        match request {
+            AppRequest::InUse { device, container, volume } => {
+                let is = |wanted: &Option<String>, found: Option<&str>| wanted.as_deref().is_none_or(|w| found.is_some_and(|f| eq_ignore_case(w, f)));
+                let same = |found: Option<&str>| container.is_none() || admission::same_uuid(container.as_deref(), found);
+                let used = self.volumes_in_use(|m| is(&device, m.device_id.as_deref()) && is(&volume, Some(&m.volume_id)) && same(m.catalog_container_uuid.as_deref()));
+                AppAnswer::of(Ok(used.join(" ")))
+            }
+            AppRequest::FindEncrypted { path, changes } => {
+                let found = self.encrypted_volumes(&path, &CancelToken::with_timeout(Duration::from_secs(60)));
+                let found = found.and_then(|all| if changes { all.into_iter().map(EncryptedVolume::writable).collect() } else { Ok(all) });
+                match found {
+                    Ok(found) => {
+                        let encrypted = found.into_iter().map(|v| FoundEncrypted { name: v.name, profile: v.profile }).collect();
+                        AppAnswer { success: true, encrypted, ..AppAnswer::default() }
+                    }
+                    Err(error) => AppAnswer::of(Err(error.to_string())),
+                }
+            }
+            request => match self.window.get() {
+                Some(window) => window(request),
+                None => AppAnswer::of(Err("APFS Access is still starting. Try again in a moment.".into())),
+            },
+        }
     }
 
     /// Takes a locked encrypted image off the list. Its file stays as it is.

@@ -187,6 +187,18 @@ impl Client {
                 };
                 self.send(message_types::DRIVES, &answer, id, schema::SCHEMA1, ANSWER_SEND)
             }
+            message_types::APP_REQUESTED => {
+                let Some(request) = codec::try_get_payload(&envelope) else {
+                    return malformed("The request to the app is malformed.");
+                };
+                // It can take as long as an operation, so this client can still ask other things.
+                let (client, id) = (self.clone(), id.map(str::to_string));
+                std::thread::Builder::new().name("apfs-pipe-app".into()).spawn(move || {
+                    let answer = client.service.answer_app(request);
+                    let _ = client.send(message_types::APP, &answer, id.as_deref(), schema::SCHEMA1, STATUS_SEND);
+                })?;
+                Ok(())
+            }
             message_types::PING => {
                 self.send(message_types::PONG, &PongPayload { timestamp_utc: DateTime::utc_now() }, id, schema::SCHEMA1, ANSWER_SEND)
             }

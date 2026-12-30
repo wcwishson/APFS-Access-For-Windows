@@ -21,6 +21,7 @@ use apfs_win::launch::CREATE_NO_WINDOW;
 use serde_json::{json, Value};
 
 use crate::app::{lock, request, App, Finished, Question, Subject};
+use crate::caller;
 use crate::desktop;
 use crate::view::action;
 
@@ -46,7 +47,7 @@ pub fn unlock_dialog(name: &str) -> Value {
     json!({
         "title": format!("Unlock {name}"),
         "text": "The password is only used to open it. It is not saved.",
-        "fields": [{ "key": "password", "label": "Password", "value": "", "secret": true }],
+        "fields": [{ "key": "password", "label": "Password", "value": "", "secret": true, "hint": "The one that was set on the Mac" }],
         "confirm": "Unlock", "danger": false,
     })
 }
@@ -64,6 +65,9 @@ fn choose_dialog(name: &str, volumes: &[EncryptedVolume]) -> Value {
 
 impl App {
     pub(crate) fn choose_image(self: &Arc<Self>) {
+        if caller::is_command() {
+            return self.refuse("This asks for a file on the screen. Use \"images open\" with --image.");
+        }
         self.work("Looking into the image…", "This image cannot be opened", |app| {
             let Some(path) = desktop::choose_file("Open encrypted image", "Disk images\0*.dmg;*.img;*.raw;*.image\0All files\0*.*\0") else {
                 return Ok(String::new());
@@ -74,7 +78,7 @@ impl App {
             }
             let name = Path::new(&path).file_name().unwrap_or_default().to_string_lossy().into_owned();
             let mut dialog = choose_dialog(&name, &volumes);
-            dialog["fields"].as_array_mut().expect("a list").push(json!({ "key": "changes", "label": "Also allow changes to the files", "check": true, "value": "" }));
+            dialog["fields"].as_array_mut().expect("a list").push(json!({ "key": "changes", "label": "Also allow changes to the files", "check": true, "value": "", "hint": "Without it, files can only be opened and copied" }));
             let volumes = volumes.into_iter().map(|v| (v.name, v.profile)).collect();
             app.ask(dialog, Some(Question::OpenImage(volumes)));
             Ok(String::new())
@@ -160,6 +164,9 @@ impl App {
 
     /// `device` is an image file or a whole drive, `\\.\PhysicalDrive2`.
     pub(crate) fn open_snapshot(self: &Arc<Self>, device: &str, container: &str, object: &str, xid: &str) {
+        if caller::is_command() {
+            return self.refuse("This opens File Explorer. Use \"snapshots browse\".");
+        }
         let (kind, source) = device.strip_prefix(r"\\.\PhysicalDrive").map_or(("--image", device), |number| ("--drive", number));
         let arguments = [kind, source, container, object, xid].map(str::to_string);
         self.work("Opening the snapshot…", "The snapshot could not be opened", move |app| {

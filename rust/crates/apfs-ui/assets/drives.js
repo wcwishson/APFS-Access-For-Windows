@@ -2,14 +2,14 @@
 // and the sheets that slide over it. It draws what the host sends and keeps only what is selected and folded.
 //
 //   Node     { key, drive, heading? ("External"), icon, name, isGrey, isMounted?, openId?, ejectId?, subtitle, note|null,
-//              capacity, holds, tools: [{icon, label, id} | {icon, label, reason}], bar: [[color, name, size, fraction]],
+//              capacity, holds, tools: [{icon, label, id, tip} | {icon, label, reason}], bar: [[color, name, size, fraction]],
 //              cards: [Card], actions: [Action], facts: [[label, value]], job: {text, palette, id}|null, children: [Node] }
 //   progress { running, palette, text, percent|null, log: [text], findings: [[palette, place, text]], more|null, buttons: [Action] }
 //   resize   { total, start, now, least, most, first, others: [[start, size]], name, volumes } - bytes; `first` is the size to begin with
 "use strict";
 
 apfs.drives = (() => {
-  const { action, el, row, setText, setAttr, setButton, onClickAction, createVolume, updateVolume, sync, syncRows } = apfs;
+  const { action, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows } = apfs;
   const $ = (id) => document.getElementById(id);
 
   // ----- icons -----
@@ -125,7 +125,8 @@ apfs.drives = (() => {
     setAttr(line, "aria-expanded", node.children.length ? (folded.has(node.key) ? "false" : "true") : null);
     setAttr(line, "tabindex", isSelected ? "0" : "-1");
     setAttr(line, "data-grey", !!node.isGrey || (node.icon === "volume" && !node.isMounted));
-    setAttr(line, "title", node.note || node.name);
+    setTip(line, null, node.note);
+    setAttr(name, "data-full", node.name);
     line.style.setProperty("--level", level - 1);
     setAttr(triangle, "data-empty", !node.children.length);
     setIcon(place, node.icon);
@@ -133,7 +134,7 @@ apfs.drives = (() => {
     eject.hidden = !node.ejectId;
     eject.dataset.action = node.ejectId || "";
     setAttr(eject, "aria-label", `Eject ${node.name}`);
-    setAttr(eject, "title", `Eject ${node.name}`);
+    setTip(eject, `Ejects ${node.name}`);
   }
 
   tree.addEventListener("keydown", (e) => {
@@ -188,7 +189,7 @@ apfs.drives = (() => {
       button.dataset.action = id || "";
       // Not `disabled`: that would hide the reason from the keyboard and from screen readers.
       setAttr(button, "aria-disabled", id ? null : "true");
-      setAttr(button, "title", tool.reason || (isBusy ? "Wait until the present work is done." : null));
+      setTip(button, tool.tip, tool.reason || (isBusy && "Wait until the present work is done."));
     });
   }
 
@@ -235,7 +236,7 @@ apfs.drives = (() => {
     usage.hidden = !node.bar.length;
     syncRows(usage, node.bar, () => el("span"), (part, [color, name, size, fraction]) => {
       setAttr(part, "data-color", color);
-      setAttr(part, "title", `${name}: ${size}`);
+      setTip(part, `${name}: ${size}`);
       part.style.flexGrow = fraction;
     });
     syncRows(legend, node.bar, () => row("entry", ["span", "key"], ["span", "name"], ["span", "amount"]), (entry, [color, name, size]) => {
@@ -246,7 +247,7 @@ apfs.drives = (() => {
     syncRows(facts, node.facts, () => row("fact", ["dt"], ["dd"]), (line, [label, value]) => {
       setText(line.children[0], label);
       setText(line.children[1], value);
-      setAttr(line.children[1], "title", value);
+      setAttr(line.children[1], "data-full", value);
     });
   }
 
@@ -329,7 +330,7 @@ apfs.drives = (() => {
         pair.append(remove);
       }
       label.append(pair);
-      node.insertBefore(label, more);
+      node.insertBefore(label, node.querySelector(".hint") || more);
       node.dispatchEvent(new Event("input", { bubbles: true }));
       return input;
     };

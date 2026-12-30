@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use apfs_json::NetDateTime as DateTime;
-use apfs_win::registry::{user_text, RUN_KEY, RUN_VALUE};
+use apfs_win::registry::{user_text, RUN_KEY, RUN_VALUE, WITH_WINDOWS};
 use apfs_win::wide::to_wide_nul as wide;
 use serde_json::{Map, Value};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -23,7 +23,7 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         ["System", "Light", "Dark"][self as usize]
     }
 
@@ -35,11 +35,20 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    /// Only for a start together with Windows.
     pub start_minimized: bool,
+    pub show_tips: bool,
     pub theme: ThemeMode,
 }
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { start_minimized: false, show_tips: true, theme: ThemeMode::System }
+    }
+}
+
 
 /// Where the settings are kept.
 pub struct Store {
@@ -54,6 +63,12 @@ struct Startup {
     program: PathBuf,
     /// Written by releases that could not use the registry.
     shortcut: PathBuf,
+}
+
+impl Startup {
+    fn line(&self) -> String {
+        format!("\"{}\" {WITH_WINDOWS}", self.program.display())
+    }
 }
 
 fn members(file: &Path) -> Map<String, Value> {
@@ -90,6 +105,7 @@ impl Store {
         let theme = members.get("ThemeMode").and_then(Value::as_str).unwrap_or_default();
         Settings {
             start_minimized: members.get("StartMinimized").and_then(Value::as_bool).unwrap_or(false),
+            show_tips: members.get("ShowTips").and_then(Value::as_bool).unwrap_or(true),
             theme: [ThemeMode::Light, ThemeMode::Dark].into_iter().find(|t| t.name().eq_ignore_ascii_case(theme)).unwrap_or_default(),
         }
     }
@@ -98,6 +114,7 @@ impl Store {
     pub fn save(&self, settings: &Settings) -> std::io::Result<()> {
         self.write(|members| {
             members.insert("StartMinimized".into(), settings.start_minimized.into());
+            members.insert("ShowTips".into(), settings.show_tips.into());
             members.insert("ThemeMode".into(), settings.theme.name().into());
             members.entry(LAST_CHECK).or_insert(Value::Null);
         })
@@ -133,7 +150,7 @@ impl Store {
     /// Starting with Windows starts this copy, also when it was set by one that was moved or replaced.
     pub fn follow_program(&self) {
         let Some(startup) = &self.startup else { return };
-        let line = format!("\"{}\"", startup.program.display());
+        let line = startup.line();
         if self.starts_with_windows() && user_text(&startup.key, RUN_VALUE).is_none_or(|set| !set.eq_ignore_ascii_case(&line)) {
             let _ = self.set_starts_with_windows(true);
         }
@@ -145,7 +162,7 @@ impl Store {
         // SAFETY: all strings are NUL-terminated and outlive the calls.
         let code = unsafe {
             if wanted {
-                let line = wide(&format!("\"{}\"", startup.program.display()));
+                let line = wide(&startup.line());
                 RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, line.as_ptr().cast(), 2 * line.len() as u32)
             } else {
                 match RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) {
@@ -200,8 +217,8 @@ mod tests {
         assert_eq!(store.load(), Settings::default());
         std::fs::write(&store.file, r#"{"StartMinimized":true,"ThemeMode":"dark","LastAutoUpdateCheckUtc":"2026-12-21T07:16:55+00:00"}"#).unwrap();
         let mut settings = store.load();
-        assert_eq!(settings, Settings { start_minimized: true, theme: ThemeMode::Dark });
-        settings.theme = ThemeMode::Light;
+        assert_eq!(settings, Settings { start_minimized: true, show_tips: true, theme: ThemeMode::Dark });
+        (settings.theme, settings.show_tips) = (ThemeMode::Light, false);
         store.save(&settings).unwrap();
         assert_eq!(store.load(), settings);
         assert_eq!(members(&store.file)["LastAutoUpdateCheckUtc"], "2026-12-21T07:16:55+00:00");
@@ -237,9 +254,9 @@ mod tests {
         store.set_starts_with_windows(true).unwrap();
         let moved = Startup { key: key.clone(), program: r"D:\New\APFS.Access.exe".into(), shortcut: folder.join("APFS Access.lnk") };
         Store { startup: Some(moved), ..Store::private(&folder) }.follow_program();
-        assert_eq!(user_text(&key, RUN_VALUE).as_deref(), Some(r#""D:\New\APFS.Access.exe""#));
+        assert_eq!(user_text(&key, RUN_VALUE).as_deref(), Some(r#""D:\New\APFS.Access.exe" --with-windows"#));
         store.follow_program();
-        assert_eq!(user_text(&key, RUN_VALUE).as_deref(), Some(r#""C:\Program Files\APFS Access.exe""#));
+        assert_eq!(user_text(&key, RUN_VALUE).as_deref(), Some(r#""C:\Program Files\APFS Access.exe" --with-windows"#));
         std::fs::write(folder.join("APFS Access.lnk"), "old").unwrap();
         store.set_starts_with_windows(false).unwrap();
         assert!(!store.starts_with_windows());

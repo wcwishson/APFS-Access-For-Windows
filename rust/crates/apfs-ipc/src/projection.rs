@@ -74,6 +74,7 @@ fn project(m: &MountedVolumeState) -> MountedVolumeDisplay {
         has_runtime_status: m.runtime_watermarks_known.unwrap_or(true),
         catalog_volume_uuid: m.catalog_volume_uuid.clone(),
         host_process_creation_time_file_time_utc: m.host_process_creation_time_file_time_utc,
+        read_only_by_choice: false,
     }
 }
 

@@ -95,11 +95,11 @@ impl Engine {
             for (mount, result) in retired.results.iter().filter(|(_, r)| r.mount_removed) {
                 let id = key(&mount.volume_id);
                 warnings.push(if result.pending_durability_cleared {
-                    format!("'{}' is safely ejected; unplug and reinsert it to mount again.", label(mount))
+                    format!("'{}' is safely ejected; use Mount to mount it again.", label(mount))
                 } else {
                     marks.unsafe_ejected.insert(id.clone());
                     format!(
-                        "'{}' eject was not completed safely because pending writes were not proven durable; use Fix to recover it before remounting.",
+                        "'{}' eject was not completed safely because pending writes were not proven durable; use Restore Full Access to recover it before mounting it again.",
                         label(mount)
                     )
                 });

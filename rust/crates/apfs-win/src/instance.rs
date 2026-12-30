@@ -81,6 +81,15 @@ impl ShowRequests {
         unsafe { WaitForSingleObject(self.0.as_raw_handle() as _, INFINITE) == WAIT_OBJECT_0 }
     }
 
+    /// Whether an app is running that listens.
+    pub fn is_heard(name: &str) -> bool {
+        // SAFETY: the name is NUL-terminated; the handle is checked and owned right away.
+        unsafe {
+            let handle = OpenEventW(EVENT_MODIFY_STATE, 0, wide(name).as_ptr());
+            !handle.is_null() && { drop(OwnedHandle::from_raw_handle(handle as _)); true }
+        }
+    }
+
     /// Asks the running app; false when none listens.
     pub fn send(name: &str) -> bool {
         // SAFETY: the name is NUL-terminated; the handle is checked and owned right away.

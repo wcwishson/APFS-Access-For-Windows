@@ -1,5 +1,6 @@
 //! `ApfsAccess.Cli.exe`: the command-line face of the running app.
 
+mod app;
 mod browse;
 mod containers;
 mod control;
@@ -57,6 +58,8 @@ fn run(args: &[String]) -> Outcome {
         "container-verify" | "container-fix" | "volume-verify" | "snapshot-list" => drives::replaced(args),
         name if name.starts_with("volume-") => drives::replaced(args),
         "drives" => drives::run(rest),
+        "images" => encrypted::images(rest),
+        "window" | "settings" | "update" | "report" | "eject-all" | "mount-all" => app::run(args),
         "container-mount" | "container-unmount" | "container-manage" => containers::run(args),
         "device-eject" | "rescan" | "device-rescan" => devices::run(args),
         _ if is("drive-letter") => letters::run(rest),

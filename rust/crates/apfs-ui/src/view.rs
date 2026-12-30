@@ -1,6 +1,8 @@
 //! What the dashboard and the tray show for a given state. Pure: the same state always gives the
 //! same page (see the contract at the top of assets/app.js), tooltip and menu.
 
+use std::collections::BTreeMap;
+
 use apfs_ipc::drives::Drive;
 use apfs_ipc::messages::{MountedVolumeDisplay, StatusChangedPayload};
 use apfs_model::capabilities::{allows_mount, allows_ordinary_mount};
@@ -20,6 +22,8 @@ use crate::shell::{TrayIconKind, TrayItem};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The one click that installs a downloaded update.
 pub const RELAUNCH: &str = "Relaunch to update";
+pub const RESTORE: &str = "Restore Full Access";
+const RESTORE_TIP: &str = "Looks for damage on the whole drive first, then tries to open the volume with write access again";
 
 /// Shown without the last zero: 2.0.0 is "2.0" in the window.
 pub fn version(full: &str) -> &str {
@@ -27,8 +31,7 @@ pub fn version(full: &str) -> &str {
 }
 
 
-/// Separates the parts of an action id: a verb and what it applies to.
-pub const PART: char = '\u{1f}';
+pub use apfs_ipc::app::PART;
 
 pub fn action(parts: &[&str]) -> String {
     parts.join(&PART.to_string())
@@ -91,27 +94,38 @@ impl Health {
     fn text(self) -> &'static str {
         ["Healthy read/write", "Finishing writes", "Read-only", "Needs attention", "Problem"][self as usize]
     }
+}
 
-    fn needs_fix(self) -> bool {
-        self >= Health::ReadOnly
-    }
+/// Whether a volume is stuck or became read-only by itself. One the person made read-only is fine.
+fn is_impaired(m: &MountedVolumeDisplay) -> bool {
+    let health = Health::of(m);
+    health > Health::ReadOnly || health == Health::ReadOnly && !m.read_only_by_choice
 }
 
 fn is_writing(m: &MountedVolumeDisplay) -> bool {
     m.pending_durability || m.wal_accepted_sequence > m.wal_apfs_durable_sequence || m.dirty_transaction_count > 0
 }
 
-fn explained(m: &MountedVolumeDisplay, health: Health) -> String {
+fn first<'a>(texts: impl IntoIterator<Item = &'a Option<String>>) -> Option<&'a str> {
+    texts.into_iter().flatten().map(String::as_str).find(|text| !text.trim().is_empty())
+}
+
+fn explained(v: &VolumeInfo, m: &MountedVolumeDisplay, health: Health) -> String {
     match health {
         Health::Healthy => "Full read/write access is available.".into(),
         Health::Finishing if is_writing(m) => "Recent writes are still settling. Wait a moment before unplugging.".into(),
         Health::Finishing if m.shutdown_drain_active => "APFS Access is finishing pending work before shutdown or eject.".into(),
         Health::Finishing => "A file operation is still in progress.".into(),
-        Health::ReadOnly => "The drive is mounted for reading, but writes are not currently available.".into(),
-        Health::Attention => "There are warnings for this drive. Check details or try Fix.".into(),
-        Health::Problem => match m.recovery_reason.as_deref().filter(|reason| !reason.trim().is_empty()) {
-            Some(reason) => short(&format!("Writes are blocked by recovery state: {reason}.")),
-            None => "APFS Access detected a problem that needs attention.".into(),
+        Health::ReadOnly if m.read_only_by_choice => "Mounted read-only, as you chose. Files can be opened and copied, but not changed.".into(),
+        Health::ReadOnly => {
+            let reason = first([&m.recovery_reason, &v.native_write_admission_block_reason, &v.write_block_reason]);
+            let reason = reason.map(|reason| format!(" Reason: {}", short(reason))).unwrap_or_default();
+            format!("It is read-only, because changing files on it was not safe. They can still be opened and copied.{reason}")
+        }
+        Health::Attention => "Something is not right with this volume. Restore Full Access checks the drive and mounts it again.".into(),
+        Health::Problem => match first([&m.recovery_reason]) {
+            Some(reason) => format!("Files on it cannot be changed now. Reason: {}", short(reason)),
+            None => "Something went wrong with this volume. Restore Full Access checks the drive and mounts it again.".into(),
         },
     }
 }
@@ -158,6 +172,12 @@ fn short(text: &str) -> String {
 
 pub fn item(id: String, label: &str, enabled: bool) -> Value {
     json!({ "id": id, "label": label, "disabled": !enabled })
+}
+
+/// The same entry with a word on what it does.
+fn tipped(mut item: Value, tip: &str) -> Value {
+    item["tip"] = tip.into();
+    item
 }
 
 pub fn separator() -> Value {
@@ -256,7 +276,7 @@ pub fn volume_card(state: &State, v: &VolumeInfo, is_busy: bool) -> Value {
         _ if is_busy => "This drive is being worked on.".into(),
         (Some(_), _) if reconnecting => "Waiting for the drive to come back after sleep.".into(),
         (Some(_), Some(Health::ReadOnly)) if is_locked && is_drive(v) => "The volume is unlocked. Its files can be opened and copied, but not changed.".into(),
-        (Some(m), Some(health)) => explained(m, health),
+        (Some(m), Some(health)) => explained(v, m, health),
         _ if is_registered && v.encryption_state == Some(EncryptedVolumeState::Failed) => "Not unlocked. Try again.".into(),
         _ if v.is_encrypted && is_drive(v) => "This volume is locked. Its password opens it for reading.".into(),
         _ if is_registered => "This image is locked. Its password opens it.".into(),
@@ -266,34 +286,35 @@ pub fn volume_card(state: &State, v: &VolumeInfo, is_busy: bool) -> Value {
         _ if is_beside_encrypted => "Another volume of this drive is encrypted. APFS Access cannot open this one next to it yet.".into(),
         _ => "This volume uses APFS features that APFS Access does not support.".into(),
     };
-    let fix = json!({ "id": id("fix"), "label": "Fix", "tooltip": "Check this volume and mount it again safely" });
-    let primary = match health {
-        Some(health) => (health.needs_fix() && allows_ordinary_mount(v)).then(|| fix.clone()),
-        None if is_locked => Some(json!({ "id": id("unlock"), "label": "Unlock…", "accent": true })),
-        None if can_mount => Some(json!({ "id": id("mount"), "label": "Mount", "accent": true })),
-        None if can_inspect => Some(json!({ "id": id("mount-ro"), "label": "Inspect read-only" })),
+    let restores = mount.is_some_and(is_impaired) && !is_locked && allows_ordinary_mount(v);
+    let primary = match mount {
+        Some(_) => restores.then(|| json!({ "id": id("fix"), "label": RESTORE, "tooltip": RESTORE_TIP })),
+        None if is_locked => Some(json!({ "id": id("unlock"), "label": "Unlock…", "accent": true, "tooltip": "Asks for the password and opens the volume" })),
+        None if can_mount => Some(json!({ "id": id("mount"), "label": "Mount", "accent": true, "tooltip": "Makes the files available in File Explorer" })),
+        None if can_inspect => Some(json!({ "id": id("mount-ro"), "label": "Inspect read-only", "tooltip": "Opens the volume for looking at files and copying them" })),
         None => None,
     };
     let letter = mount.and_then(letter_of);
     let can_choose = v.drive_letter_preference.as_ref().is_some_and(|p| p.can_edit);
     let mut menu = Vec::new();
     match mount {
-        _ if is_registered => menu.extend((mount.is_none() && !is_drive(v)).then(|| item(id("remove"), "Remove from this list", true))),
-        Some(m) => {
-            if m.access_mode == MountAccessMode::ReadWrite {
-                menu.push(item(id("mount-ro"), "Mount again read-only", true));
-            } else if can_mount {
-                menu.push(item(id("mount"), "Mount again with write access", true));
-            }
-            if primary.is_none() && allows_ordinary_mount(v) {
-                menu.push(item(id("fix"), "Fix", true));
-            }
+        _ if is_registered => menu.extend(
+            (mount.is_none() && !is_drive(v)).then(|| tipped(item(id("remove"), "Remove from this list", true), "The image file itself is not deleted")),
+        ),
+        Some(m) if m.access_mode == MountAccessMode::ReadWrite => {
+            menu.push(tipped(item(id("mount-ro"), "Mount again read-only", true), "Protects the files from being changed until you allow it again"));
         }
-        None if can_mount => menu.push(item(id("mount-ro"), "Mount read-only", true)),
-        None => {}
+        // One that became read-only by itself has Restore Full Access, which looks for damage first.
+        Some(_) if can_mount && !restores => {
+            menu.push(tipped(item(id("mount"), "Mount again with write access", true), "Files can be changed again"));
+        }
+        None if can_mount => menu.push(tipped(item(id("mount-ro"), "Mount read-only", true), "Files can be opened and copied, but not changed")),
+        _ => {}
     }
     if !is_registered {
-        menu.push(item(id("letter"), "Change drive letter…", can_choose));
+        let mut entry = tipped(item(id("letter"), "Change drive letter…", can_choose), "The letter this volume gets in File Explorer");
+        entry["reason"] = json!("This volume has no letter of its own that could be saved.");
+        menu.push(entry);
     }
     let observed = observed(Some(v), mount);
     json!({
@@ -323,8 +344,7 @@ pub fn summary(status: &StatusChangedPayload) -> String {
         Health::Healthy => "Full read/write access is available.",
         Health::Finishing => "Finishing recent writes.",
         Health::ReadOnly => "At least one is read-only.",
-        Health::Attention => "Attention may be needed.",
-        Health::Problem => "A problem needs attention.",
+        Health::Attention | Health::Problem => "At least one needs attention.",
     };
     format!("{} mounted. {tail}", count(mounts.len() as u64, "APFS volume"))
 }
@@ -335,6 +355,11 @@ const THEMES: [(ThemeMode, &str, &str); 3] =
 /// The whole page.
 pub fn page(state: &State) -> Value {
     let check = |id: &str, label: &str, checked: bool| json!({ "id": id, "label": label, "checked": checked });
+    let mut minimized = check("start-minimized", "Start minimized to the tray", state.settings.start_minimized);
+    minimized["tip"] = "When it starts together with Windows, only the icon beside the clock appears".into();
+    if !state.starts_with_windows {
+        (minimized["disabled"], minimized["reason"]) = (true.into(), "This only counts when APFS Access starts with Windows.".into());
+    }
     let themes: Vec<Value> = THEMES.iter().map(|(mode, id, label)| check(id, label, state.settings.theme == *mode)).collect();
     let is_starting = state.status.state == RuntimeState::Starting;
     let error = state.status.last_error.as_deref().map(short);
@@ -346,19 +371,20 @@ pub fn page(state: &State) -> Value {
         "busy": state.busy.is_some(),
         "busyText": busy_text,
         "rescanEnabled": state.busy.is_none() && !is_starting,
+        "tips": state.settings.show_tips,
         "update": state.update.as_ref().map(|release| json!({ "label": RELAUNCH, "enabled": state.busy.is_none(), "hint": format!("APFS Access {} is ready. Your drives are ejected safely, the new version is installed and starts by itself.", version(&release.version)) })),
-        "diskImages": [item("open-image".into(), "Open encrypted image…", state.busy.is_none())],
+        "diskImages": [tipped(item("open-image".into(), "Open encrypted image…", state.busy.is_none()), "Choose an image file from a Mac that is locked with a password")],
         "settings": [
-            check("start-with-windows", "Start with Windows", state.starts_with_windows),
-            check("start-minimized", "Start minimized to the tray", state.settings.start_minimized),
+            tipped(check("start-with-windows", "Start with Windows", state.starts_with_windows), "Your drives are ready as soon as you sign in"),
+            minimized,
+            tipped(check("show-tips", "Show tips", state.settings.show_tips), "Short explanations like this one"),
             { "id": "theme", "label": "Theme", "items": themes },
             separator(),
-            item("copy-report".into(), "Copy GitHub report", true),
-            item("copy-status".into(), "Copy technical details (JSON)", true),
-            item("open-github".into(), "Open GitHub page", true),
-            item(update_id.into(), &update_label, state.busy.is_none()),
+            tipped(item("report".into(), "Copy problem report…", true), "Shows the text first. It has no names or files in it, and nothing is sent."),
+            tipped(item("open-github".into(), "Open GitHub page", true), "Opens your browser: news, help and problem reports"),
+            tipped(item(update_id.into(), &update_label, state.busy.is_none()), "Only looks for a newer version. You decide when it is installed."),
             separator(),
-            item("quit".into(), "Quit APFS Access", true),
+            tipped(item("quit".into(), "Quit APFS Access", true), "Ejects all APFS volumes safely first"),
         ],
         "drives": crate::drives::tree(state),
         "isLooking": is_starting || !state.is_open,
@@ -368,6 +394,73 @@ pub fn page(state: &State) -> Value {
     })
 }
 
+/// The buttons of a page that can be pressed now.
+pub fn ids(page: &Value) -> Vec<String> {
+    fn add(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Array(all) => all.iter().for_each(|one| add(one, found)),
+            Value::Object(members) if members.get("disabled") != Some(&Value::Bool(true)) => {
+                let is_dialog = members.contains_key("close") || members.contains_key("progress");
+                for (name, value) in members {
+                    match value.as_str().filter(|text| !text.is_empty()) {
+                        // The id of a dialog is no button, and an entry with more entries only opens them.
+                        Some(id) if matches!(name.as_str(), "openId" | "ejectId" | "letterId") || name == "id" && !is_dialog && !members.contains_key("items") => {
+                            found.push(id.into());
+                        }
+                        Some(_) => {}
+                        None => add(value, found),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    add(page, &mut found);
+    found.extend((page["rescanEnabled"] == true).then(|| "rescan".into()));
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The same of the menu of the tray icon.
+pub fn tray_ids(menu: &[TrayItem]) -> Vec<String> {
+    let of = |item: &TrayItem| match item {
+        TrayItem::Item { id, enabled: true, .. } | TrayItem::Check { id, .. } => vec![id.clone()],
+        TrayItem::Group { items, .. } => tray_ids(items),
+        _ => Vec::new(),
+    };
+    menu.iter().flat_map(of).collect()
+}
+
+/// The answer to a dialog as the window would give it: what is not said keeps the value it shows.
+pub fn filled_in(dialog: &Value, given: Option<BTreeMap<String, String>>) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(mut given) = given else { return Ok(None) };
+    if dialog["confirm"].is_null() {
+        return Err("This dialog can only be closed.".into());
+    }
+    let mut values = Vec::new();
+    for field in dialog["fields"].as_array().into_iter().flatten() {
+        let text = |name: &str| field[name].as_str().unwrap_or_default().to_string();
+        if field["secret"] == true {
+            return Err("A password is only accepted over standard input. Use \"images open\", \"unlock\" or \"change-password\".".into());
+        }
+        let value = given.remove(&text("key")).unwrap_or_else(|| text("value"));
+        let options: Vec<&str> = field["options"].as_array().into_iter().flatten().filter_map(|option| option[0].as_str()).collect();
+        if !options.is_empty() && !options.contains(&value.as_str()) {
+            return Err(format!("\"{}\" can only be one of: {}.", text("key"), options.join(", ")));
+        }
+        if value.trim().is_empty() && field["options"].is_null() && field["check"].is_null() && field["units"].is_null() {
+            return Err(format!("\"{}\" is missing: {}.", text("key"), text("label")));
+        }
+        values.push((text("key"), value));
+    }
+    match given.keys().next() {
+        Some(unknown) => Err(format!("The dialog has no \"{unknown}\".")),
+        None => Ok(Some(values)),
+    }
+}
+
 fn update_entry(state: &State) -> (&'static str, String) {
     match &state.update {
         Some(release) => ("install-update", format!("{RELAUNCH} to {}", version(&release.version))),
@@ -375,35 +468,29 @@ fn update_entry(state: &State) -> (&'static str, String) {
     }
 }
 
-/// The tray icon and its tooltip.
+/// The tray icon and its tooltip, which Windows cuts off after 63 characters.
 pub fn tray(status: &StatusChangedPayload) -> (TrayIconKind, String) {
-    let mounted = mounts(status).len();
+    let mounted = mounts(status);
     let (icon, text) = if status.state == RuntimeState::Error {
-        return (TrayIconKind::Error, "APFS Access: error".into());
-    } else if status.state == RuntimeState::MountedRw {
-        (TrayIconKind::MountedReadWrite, format!("mounted read/write ({mounted})"))
-    } else if status.state == RuntimeState::MountedRo {
-        (TrayIconKind::MountedReadOnly, format!("mounted read-only ({mounted})"))
+        (TrayIconKind::Error, "a problem needs attention".to_string())
+    } else if status.state == RuntimeState::MountedRw || status.state == RuntimeState::MountedRo {
+        let icon = if status.state == RuntimeState::MountedRw { TrayIconKind::MountedReadWrite } else { TrayIconKind::MountedReadOnly };
+        let more = if mounted.iter().any(is_impaired) {
+            ", one needs attention"
+        } else if mounted.iter().any(is_writing) {
+            ", still saving"
+        } else {
+            ""
+        };
+        (icon, format!("{} mounted{more}", count(mounted.len() as u64, "volume")))
     } else if status.state == RuntimeState::Starting {
-        (TrayIconKind::Idle, "starting".into())
+        (TrayIconKind::Idle, "looking for drives".into())
     } else if status.state == RuntimeState::Stopping {
-        (TrayIconKind::Idle, "stopping".into())
+        (TrayIconKind::Idle, "closing".into())
     } else {
-        (TrayIconKind::Idle, "idle".into())
+        (TrayIconKind::Idle, "no volumes mounted".into())
     };
-    let mut tooltip = format!("APFS Access: {text}");
-    let warnings = status.warnings.len() + status.compatibility_warnings.len();
-    if warnings > 0 {
-        tooltip += &format!(" [warn:{warnings}]");
-    }
-    if status.recovery_active {
-        tooltip += " [recovery]";
-    }
-    if status.dirty_transaction_count > 0 {
-        tooltip += &format!(" [dirty:{}]", status.dirty_transaction_count);
-    }
-    // The longest text Windows shows for a tray icon.
-    (icon, tooltip.chars().take(63).collect())
+    (icon, format!("APFS Access: {text}"))
 }
 
 pub fn tray_menu(state: &State) -> Vec<TrayItem> {
@@ -443,54 +530,6 @@ pub fn tray_menu(state: &State) -> Vec<TrayItem> {
         TrayItem::Separator,
         item("quit".into(), "Quit".into(), true),
     ]
-}
-
-/// Facts for a bug report, as GitHub text.
-pub fn report(status: &StatusChangedPayload) -> String {
-    let mut out = format!(
-        "### Environment\n- **APFS Access Version**: {}\n- **Elevated**: {}\n- **Service State**: {}\n- **Report Generated (UTC)**: {}\n\n### Connected Devices & APFS Volumes\n",
-        VERSION,
-        apfs_win::admin::is_administrator(),
-        status.state,
-        apfs_json::NetDateTime::utc_now().to_stj_string(),
-    );
-    let mut line = |text: String| {
-        out.push_str(&text);
-        out.push('\n');
-    };
-    for d in devices(status) {
-        line(format!("- **Device `{}`** ({}):", d.device.device_id, d.device.display_name));
-        for v in &d.volumes {
-            let place = mount_of(status, &v.volume_id).map_or("Not mounted".into(), |m| format!("`{}`", m.mount_point));
-            let mode = if v.supports_read_write { "Read-Write capable" } else { "Read-Only" };
-            line(format!("  - Volume **{}** ({place}): {mode}, encrypted: {}, ID `{}`", v.volume_name, v.is_encrypted, v.volume_id));
-            for (name, values) in [("Unsupported features", &v.write_unsupported_features), ("Incompatibilities", &v.write_incompatibilities)] {
-                if let Some(values) = values.as_ref().filter(|values| !values.is_empty()) {
-                    line(format!("    - {name}: {}", values.join(", ")));
-                }
-            }
-            line(format!("    - Admission block: `{}`", v.native_write_admission_block_reason.as_deref().unwrap_or("none")));
-        }
-        for c in d.topology.iter().flat_map(|t| &t.snapshot.containers) {
-            line(format!("  - Container `{}` (checkpoint {})", c.uuid, c.checkpoint_xid));
-        }
-    }
-    line("\n### Active Mounts".into());
-    for m in mounts(status) {
-        line(format!(
-            "- `{}` ({}): {}, write enabled: {}, {} / {}, readiness {}, safety {}, recovery {} ({}), unsaved {}",
-            m.mount_point, m.volume_name, m.access_mode, m.write_enabled, m.write_backend, m.commit_model, m.native_write_readiness,
-            m.native_write_safety_state, m.recovery_active, m.recovery_reason.as_deref().unwrap_or("none"), m.dirty_transaction_count
-        ));
-    }
-    line("\n### Warnings".into());
-    for warning in status.warnings.iter().chain(&status.compatibility_warnings) {
-        line(format!("- {warning}"));
-    }
-    line(format!("\n### Last Error\n- `{}`", status.last_error.as_deref().unwrap_or("none")));
-    let raw = serde_json::to_string_pretty(status).unwrap_or_default();
-    line(format!("\n<details>\n<summary>Full Raw Status JSON</summary>\n\n```json\n{raw}\n```\n</details>"));
-    out
 }
 
 #[cfg(test)]
@@ -533,6 +572,17 @@ pub(crate) mod tests {
         m
     }
 
+    /// The page with a volume in every condition.
+    pub fn busy_page() -> Value {
+        let mut locked = volume("Secret");
+        locked.registered_image = Some(serde_json::from_value(json!({ "ContainerUuid": "c1" })).unwrap());
+        let mut stuck = mount("Stuck", "S");
+        stuck.recovery_active = true;
+        let mut read_only = mount("Read", "R");
+        (read_only.access_mode, read_only.write_enabled, read_only.read_only_by_choice) = (MountAccessMode::ReadOnly.into(), false, true);
+        page(&state(vec![volume("Work"), volume("Stuck"), volume("Read"), volume("Free"), locked], vec![mount("Work", "W"), stuck, read_only]))
+    }
+
     fn state(volumes: Vec<VolumeInfo>, mounts: Vec<MountedVolumeDisplay>) -> State {
         let device = DeviceInfo { device_id: IMAGE.into(), display_name: "Disk".into(), is_connected: true };
         let status = StatusChangedPayload {
@@ -561,7 +611,7 @@ pub(crate) mod tests {
         assert_eq!((&work["letter"], &work["palette"], &work["stateText"]), (&json!("W"), &json!("Green"), &json!("Healthy read/write")));
         assert_eq!(work["ejectId"], action(&["eject", IMAGE, r"C:\disk.img|Work"]));
         assert!(work["primary"].is_null());
-        assert_eq!((entry(&work["menu"], "fix"), entry(&work["menu"], "letter")), (Some(true), Some(false)));
+        assert_eq!((entry(&work["menu"], "fix"), entry(&work["menu"], "letter")), (None, Some(false)));
         let busy = volume_card(&state, &devices(&state.status)[0].volumes[0], true);
         assert!(busy["ejectId"].is_null() && busy["openId"].is_null() && busy["menu"] == json!([]));
         assert_eq!((&spare["primary"]["label"], &spare["stateText"]), (&json!("Mount"), &json!("Not mounted")));
@@ -572,6 +622,52 @@ pub(crate) mod tests {
         assert!(!state.needs_drives());
         let sheet = crate::drives::Sheet { drive: String::new(), kind: apfs_ipc::drives::JobKind::Check, name: String::new(), is_started: false, refusal: None };
         assert!(State { sheet: Some(sheet), ..state }.needs_drives());
+    }
+
+    #[test]
+    fn full_access_is_restored_only_where_it_was_lost() {
+        let offers = |change: fn(&mut VolumeInfo, &mut MountedVolumeDisplay)| {
+            let (mut v, mut m) = (volume("Work"), mount("Work", "W"));
+            change(&mut v, &mut m);
+            let card = card(&state(vec![v], vec![m]), 0);
+            (card["primary"]["label"].as_str().unwrap_or_default().to_string(), entry(&card["menu"], "mount").is_some(), card["summary"].as_str().unwrap().to_string())
+        };
+        assert_eq!(offers(|_, _| {}).0, "");
+        let chosen = offers(|_, m| {
+            (m.access_mode, m.write_enabled, m.read_only_by_choice) = (MountAccessMode::ReadOnly.into(), false, true);
+        });
+        assert!(chosen.0.is_empty() && chosen.1 && chosen.2.contains("as you chose"), "{chosen:?}");
+        let fallen = offers(|v, m| {
+            (m.access_mode, m.write_enabled) = (MountAccessMode::ReadOnly.into(), false);
+            v.write_block_reason = Some("The drive is write-protected.".into());
+        });
+        assert!(fallen.0 == RESTORE && !fallen.1 && fallen.2.ends_with("Reason: The drive is write-protected."), "{fallen:?}");
+        assert_eq!(offers(|_, m| m.recovery_active = true).0, RESTORE);
+        let system = offers(|v, m| {
+            (m.access_mode, m.write_enabled) = (MountAccessMode::ReadOnly.into(), false);
+            v.catalog_auto_mount_allowed = Some(false);
+        });
+        assert!(system.0.is_empty() && !system.1, "macOS keeps such a volume for itself: {system:?}");
+    }
+
+    #[test]
+    fn a_command_can_press_only_what_a_person_could() {
+        let mut state = state(vec![volume("Work")], vec![mount("Work", "W")]);
+        state.dialog = Some(json!({
+            "id": "7", "close": "Cancel", "confirm": "Add", "rows": [{ "actions": [{ "id": "open-snapshot" }] }],
+            "fields": [{ "key": "name", "label": "Name", "value": "Untitled" }, { "key": "case", "value": "", "options": [["", "APFS"], ["on", "Other"]] },
+                       { "key": "limit", "value": "", "units": ["GB"] }],
+        }));
+        let page = page(&state);
+        let ids = ids(&page);
+        for (id, wanted) in [("rescan", true), ("quit", true), ("show-tips", true), ("start-minimized", false), ("theme", false), ("theme-dark", true), ("open-snapshot", true), ("7", false)] {
+            assert_eq!(ids.iter().any(|known| known == id), wanted, "{id}");
+        }
+        let answer = |given: &[(&str, &str)]| filled_in(&page["dialog"], Some(given.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
+        let values = answer(&[("case", "on")]).unwrap().unwrap();
+        assert_eq!(values, [("name", "Untitled"), ("case", "on"), ("limit", "")].map(|(k, v)| (k.to_string(), v.to_string())));
+        assert!(answer(&[("name", " ")]).is_err() && answer(&[("case", "x")]).is_err() && answer(&[("colour", "red")]).is_err());
+        assert_eq!(filled_in(&page["dialog"], None), Ok(None));
     }
 
     #[test]
@@ -626,7 +722,11 @@ pub(crate) mod tests {
         state.status.recovery_active = true;
         let (icon, tooltip) = tray(&state.status);
         assert_eq!(icon, TrayIconKind::MountedReadWrite);
-        assert!(tooltip.starts_with("APFS Access: mounted read/write (2) [warn:12] [recovery]") && tooltip.chars().count() <= 63);
+        assert_eq!(tooltip, "APFS Access: 2 volumes mounted");
+        state.status.mounted_volumes.as_mut().unwrap()[0].recovery_active = true;
+        let tooltip = tray(&state.status).1;
+        assert_eq!(tooltip, "APFS Access: 2 volumes mounted, one needs attention");
+        assert!(tooltip.chars().count() <= 63);
         let menu = tray_menu(&state);
         let TrayItem::Group { label, items } = &menu[2] else { panic!("{menu:?}") };
         assert_eq!((label.as_str(), items.len()), ("Eject APFS drives (2)", 4));
@@ -638,6 +738,5 @@ pub(crate) mod tests {
         assert_eq!([size(512), size(1 << 20), size(1500 << 30)], ["512 bytes", "1.0 MB", "1.46 TB"]);
         assert!(explain("The exact volume is still present after eject.").starts_with("The drive could not be ejected because files"));
         assert_eq!(explain("Something new."), "Something new.");
-        assert!(report(&state(vec![volume("Work")], vec![mount("Work", "W")]).status).contains("### Active Mounts\n- `W:\\` (Work)"));
     }
 }

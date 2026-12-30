@@ -29,6 +29,9 @@ pub mod message_types {
     /// A `DrivesRequest`, answered by one `DrivesAnswer`.
     pub const DRIVES_REQUESTED: &str = "DrivesRequested";
     pub const DRIVES: &str = "Drives";
+    /// An `AppRequest`, answered by one `AppAnswer`.
+    pub const APP_REQUESTED: &str = "AppRequested";
+    pub const APP: &str = "App";
     pub const PING: &str = "Ping";
     pub const PONG: &str = "Pong";
 }

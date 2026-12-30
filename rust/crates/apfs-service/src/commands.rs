@@ -245,9 +245,9 @@ impl Service {
         };
         let after = self.engine.exact_mount(target)?;
         let success = is_safe(&result) && after.is_none();
-        let label = crate::engine::label(&before);
+        let name = before.volume_name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&before.mount_point);
         let message = if success {
-            format!("APFS drive {label} was safely ejected.")
+            join(&[&format!("{name} is ejected."), &self.after_eject(&target.device_id)])
         } else {
             let still = if after.is_some() { "The exact volume is still present after eject." } else { "" };
             join(&[result.error.as_deref().unwrap_or(UNPROVEN_UNMOUNT), still])
@@ -358,6 +358,7 @@ impl Service {
         let retired = self.engine.eject_group(&target.device_id, target.container_uuid.as_deref(), cancel)?;
         Ok(self.group_report(
             &retired,
+            &target.device_id,
             "container-unmounted",
             "No member of the exact APFS container is currently mounted.",
             "All members of the exact APFS container were safely ejected.",
@@ -377,13 +378,35 @@ impl Service {
         let retired = self.engine.eject_group(&target.device_id, None, cancel)?;
         Ok(self.group_report(
             &retired,
+            &target.device_id,
             "device-ejected",
             "No volume on the exact device is currently mounted.",
             "All volumes on the exact device were safely ejected.",
         ))
     }
 
-    fn group_report(&self, retired: &Retired, final_status: &str, nothing: &str, done: &str) -> Report {
+    /// Whether the drive can be unplugged now, for the person who ejected something on it.
+    pub fn after_eject(&self, device: &str) -> String {
+        let mounts = self.engine.mounts(&CancelToken::none()).unwrap_or_default();
+        let is_here = |m: &&MountedVolumeState| m.device_id.as_deref().is_some_and(|d| eq_ignore_case(d, device));
+        let names: Vec<&str> = mounts.iter().filter(is_here).map(|m| m.volume_name.as_deref().unwrap_or(&m.mount_point)).collect();
+        let is_drive = normalize_device(Some(device)).is_some();
+        let (are, last) = (if names.len() == 1 { "is" } else { "are" }, if is_drive { ", so do not unplug the drive yet" } else { "" });
+        if !names.is_empty() {
+            return format!("{} {are} still mounted{last}.", names.join(" and "));
+        }
+        let drive = self.list_drives().into_iter().find(|d| eq_ignore_case(&d.device, device)).filter(|d| d.is_external);
+        match drive {
+            // Its name starts with the letter Windows gave it.
+            Some(drive) if drive.partitions.iter().any(|p| p.kind == "Windows" && p.name.as_bytes().get(1) == Some(&b':')) => {
+                "Windows uses another part of this drive. Eject that in File Explorer before you unplug the drive.".into()
+            }
+            Some(_) => "You can unplug the drive now.".into(),
+            None => String::new(),
+        }
+    }
+
+    fn group_report(&self, retired: &Retired, device: &str, final_status: &str, nothing: &str, done: &str) -> Report {
         if retired.results.is_empty() {
             return proven(report(true, codes::ALREADY_ACHIEVED, final_status, nothing), "absent", "not-proven", "not-proven");
         }
@@ -399,7 +422,7 @@ impl Service {
             .all(|(mount, _)| retired.results.iter().any(|(m, r)| same_owner(m, mount) && r.host_ownership_released));
         let success = retired.all_safe() && ended;
         if success {
-            let done = report(true, codes::OPERATION_SUCCEEDED, final_status, join(&[&tokens, done]));
+            let done = report(true, codes::OPERATION_SUCCEEDED, final_status, join(&[&tokens, done, &self.after_eject(device)]));
             return proven(done, "absent", "proven", "proven");
         }
         let detail = retired.first_error().unwrap_or("The shared mount program did not end; ownership stays unproven.");

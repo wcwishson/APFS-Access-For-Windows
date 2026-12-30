@@ -1,4 +1,4 @@
-//! Fix: a check of the drive, then a fresh mount with write access, on which the mount program
+//! Restore Full Access: a check of the drive, then a fresh mount with write access, on which the mount program
 //! finishes what was interrupted. It never repairs a damaged drive.
 
 use std::sync::Arc;

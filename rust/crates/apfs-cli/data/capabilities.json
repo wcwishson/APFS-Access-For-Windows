@@ -24,7 +24,14 @@
     "container-manage",
     "device-eject",
     "rescan",
-    "verify"
+    "verify",
+    "eject-all",
+    "mount-all",
+    "images",
+    "settings",
+    "update",
+    "report",
+    "window"
   ],
   "supportedSchemaVersions": [
     1,
@@ -46,8 +53,8 @@
   "elevationResultSchemaVersion": 2,
   "dryRunBehavior": "service-backed-inspection-only",
   "automaticServiceStartup": "packaged-exe-only",
-  "containerControlUsage": "container-mount --device-id ID --container-id UUID --mode read-write|read-only [--operation-id ID] [--dry-run] [--no-start-service] | container-unmount --device-id ID --container-id UUID [--operation-id ID] [--dry-run] [--no-start-service]",
-  "deviceControlUsage": "device-eject --device-id ID [--operation-id ID] [--dry-run] | rescan [--device-id ID] [--operation-id ID] [--dry-run]",
+  "containerControlUsage": "container-mount --device-id ID --container-id UUID --mode read-write|read-only [--operation-id ID] [--dry-run] [--force] [--no-start-service] | container-unmount --device-id ID --container-id UUID [--operation-id ID] [--dry-run] [--force] [--no-start-service]",
+  "deviceControlUsage": "device-eject --device-id ID [--operation-id ID] [--dry-run] [--force] | rescan [--device-id ID] [--operation-id ID] [--dry-run]",
   "containerManageAvailability": "unavailable: Whole containers cannot be changed this way. Use the drives command. Nothing was changed.",
   "verificationScope": "Looks for damage in the whole image, like drives check, and repairs nothing. See: verify --help",
   "verificationUsage": "verify --image FILE [--files] [--human]",

@@ -97,9 +97,15 @@ impl Older {
 /// that was started last, or the one that starts with Windows.
 pub fn older_launcher(launcher: &Path, root: &Path, running: Option<&Older>, own: &str) -> Option<PathBuf> {
     let last = install::origin(&root.join("payload-")).map(|(launcher, _)| launcher);
-    let starting = user_text(RUN_KEY, RUN_VALUE).map(|line| line.trim_matches('"').into());
+    let starting = user_text(RUN_KEY, RUN_VALUE).and_then(|line| program_of(&line));
     let beside = running.map(|older| beside(&older.program)).unwrap_or_default();
     choose(beside.into_iter().chain(last).chain(starting), launcher, own)
+}
+
+/// The program of a command line whose first part is in quotes, or which is only a path.
+fn program_of(line: &str) -> Option<PathBuf> {
+    let program = line.strip_prefix('"').map_or(Some(line), |rest| rest.split('"').next())?;
+    Some(program.into())
 }
 
 fn choose(candidates: impl Iterator<Item = PathBuf>, launcher: &Path, own: &str) -> Option<PathBuf> {
@@ -123,6 +129,13 @@ fn beside(program: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_program_that_starts_with_windows_is_read() {
+        for line in [r#""D:\My Apps\APFS Access.exe""#, r#""D:\My Apps\APFS Access.exe" --with-windows"#, r"D:\My Apps\APFS Access.exe"] {
+            assert_eq!(program_of(line), Some(r"D:\My Apps\APFS Access.exe".into()), "{line}");
+        }
+    }
 
     #[test]
     fn only_an_older_launcher_is_replaced() {

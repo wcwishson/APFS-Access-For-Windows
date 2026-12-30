@@ -9,7 +9,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::windows::WindowExtWindows;
-use tao::window::{Theme, Window, WindowBuilder};
+use tao::window::{Theme, UserAttentionType, Window, WindowBuilder};
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
@@ -36,8 +36,10 @@ pub enum HostCommand {
     Render { json: String, dark: bool },
     /// The person asked for the dashboard: opens it, or brings it to the front.
     Show,
-    /// Shows the dashboard for something in it. A copy started with `--behind` stays behind.
-    ShowQuietly,
+    /// Opens the dashboard behind all other windows. One that is open stays where it is.
+    ShowBehind,
+    /// The same, and the button in the taskbar blinks until somebody looks.
+    CallAttention,
     SetTray { icon: TrayIconKind, tooltip: String },
     SetTrayMenu(Vec<TrayItem>),
     Quit,
@@ -63,8 +65,10 @@ pub enum TrayIconKind {
 /// Events the app receives on the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
-    /// An action id of the dashboard or the tray menu.
+    /// An action id of the dashboard.
     Action(String),
+    /// An action id of the tray menu.
+    TrayAction(String),
     /// The answer to a dialog: its fields, or `None` when it was closed.
     Dialog { id: String, values: Option<Vec<(String, String)>> },
     /// Left click on the tray icon.
@@ -101,8 +105,6 @@ pub struct HostConfig {
     pub tray_tooltip: String,
     /// Where WebView2 keeps its files.
     pub web_data: PathBuf,
-    /// The first window opens behind all others and takes no focus.
-    pub starts_behind: bool,
 }
 
 #[derive(Debug)]
@@ -219,6 +221,9 @@ struct Dashboard {
     webview: WebView,
     window: Window,
     is_ready: bool,
+    /// Once it is ready: whether it comes to the front, and whether it blinks instead.
+    comes_forward: bool,
+    calls: bool,
 }
 
 impl Dashboard {
@@ -229,7 +234,7 @@ impl Dashboard {
         context: &mut WebContext,
         dark: bool,
         place: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
-        is_behind: bool,
+        comes_forward: bool,
     ) -> Result<Self, String> {
         let window = WindowBuilder::new()
             .with_title(&config.title)
@@ -237,7 +242,7 @@ impl Dashboard {
             .with_inner_size(LogicalSize::new(820.0, 680.0))
             .with_min_inner_size(LogicalSize::new(560.0, 420.0))
             .with_visible(false)
-            .with_focused(!is_behind)
+            .with_focused(comes_forward)
             .build(target)
             .map_err(|e| e.to_string())?;
         match place {
@@ -274,12 +279,12 @@ impl Dashboard {
             // Only the embedded page; nothing on it can lead elsewhere.
             .with_navigation_handler(|url| url.starts_with(START_ORIGIN))
             .with_devtools(false)
-            .with_focused(!is_behind)
+            .with_focused(comes_forward)
             .with_browser_accelerator_keys(false)
             .with_url(START_URL)
             .build(&window)
             .map_err(|e| e.to_string())?;
-        let dashboard = Dashboard { webview, window, is_ready: false };
+        let dashboard = Dashboard { webview, window, is_ready: false, comes_forward, calls: false };
         dashboard.set_dark(dark);
         Ok(dashboard)
     }
@@ -287,6 +292,13 @@ impl Dashboard {
     fn set_dark(&self, dark: bool) {
         self.window.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
         let _ = self.webview.set_background_color(if dark { DARK_BACKGROUND } else { LIGHT_BACKGROUND });
+    }
+
+    /// Blinks in the taskbar, unless it is the window somebody works in.
+    fn call(&self) {
+        if !self.window.is_focused() {
+            self.window.request_user_attention(Some(UserAttentionType::Informational));
+        }
     }
 
     fn render(&self, json: &str) {
@@ -329,7 +341,6 @@ pub fn run(
     let mut context = WebContext::new(Some(config.web_data.clone()));
     let mut dashboard: Option<Dashboard> = None;
     let mut place = None;
-    let mut stays_behind = config.starts_behind;
     let mut latest = (String::from("null"), false);
     let mut is_quitting = false;
     start(handle.clone());
@@ -349,10 +360,13 @@ pub fn run(
                     open.is_ready = true;
                     // Shown only with its first real frame, so no blank window ever appears.
                     open.render(&latest.0);
-                    if stays_behind {
-                        show_behind(&open.window);
-                    } else {
+                    if open.comes_forward {
                         show(&open.window);
+                    } else {
+                        show_behind(&open.window);
+                    }
+                    if open.calls {
+                        open.call();
                     }
                     on_event(HostEvent::Shown(true), &handle);
                 }
@@ -364,7 +378,7 @@ pub fn run(
                 button_state: MouseButtonState::Up,
                 ..
             })) => on_event(HostEvent::TrayClicked, &handle),
-            Event::UserEvent(UserEvent::Menu(event)) => on_event(HostEvent::Action(event.id.0), &handle),
+            Event::UserEvent(UserEvent::Menu(event)) => on_event(HostEvent::TrayAction(event.id.0), &handle),
             Event::UserEvent(UserEvent::Command(command)) => match command {
                 HostCommand::Render { json, dark } => {
                     if let Some(open) = &dashboard {
@@ -375,15 +389,22 @@ pub fn run(
                     }
                     latest = (json, dark);
                 }
-                HostCommand::Show | HostCommand::ShowQuietly => {
-                    stays_behind &= matches!(command, HostCommand::ShowQuietly);
-                    match &dashboard {
-                        Some(open) if open.is_ready && !stays_behind => show(&open.window),
-                        Some(_) => {}
-                        None => match Dashboard::open(target, handle.proxy.clone(), &config, &mut context, latest.1, place, stays_behind) {
+                HostCommand::Show | HostCommand::ShowBehind | HostCommand::CallAttention => {
+                    let (forward, calls) = (matches!(command, HostCommand::Show), matches!(command, HostCommand::CallAttention));
+                    if dashboard.is_none() {
+                        match Dashboard::open(target, handle.proxy.clone(), &config, &mut context, latest.1, place, forward) {
                             Ok(open) => dashboard = Some(open),
                             Err(error) => on_event(HostEvent::WindowFailed(error), &handle),
-                        },
+                        }
+                    }
+                    match &mut dashboard {
+                        Some(open) if open.is_ready && forward => show(&open.window),
+                        Some(open) if open.is_ready && calls => open.call(),
+                        Some(open) if !open.is_ready => {
+                            open.comes_forward |= forward;
+                            open.calls |= calls;
+                        }
+                        _ => {}
                     }
                 }
                 HostCommand::SetTray { icon, tooltip } => {

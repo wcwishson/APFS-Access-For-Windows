@@ -14,9 +14,9 @@
       <div class="summary" id="summary"></div>
     </div>
     <div class="tools">
-      <button id="rescan" title="Look for connected APFS drives again">Rescan</button>
-      <button id="disk-images" aria-haspopup="menu" hidden>Disk images &#x25BE;</button>
-      <button id="settings" class="icon" aria-haspopup="menu" title="Settings" aria-label="Settings">&#xE713;</button>
+      <button id="rescan" data-tip="Looks for connected APFS drives again">Rescan</button>
+      <button id="disk-images" aria-haspopup="menu" data-tip="For image files that hold an APFS drive" hidden>Disk images &#x25BE;</button>
+      <button id="settings" class="icon" aria-haspopup="menu" aria-label="Settings" data-tip="Settings, updates and help">&#xE713;</button>
     </div>
   </header>
   <div class="busy" id="busy" role="progressbar" aria-label="Working"></div>
@@ -33,7 +33,7 @@
     <span id="footer"></span>
   </footer>
 </div>
-<div class="menu" id="menu" role="menu" hidden></div>
+<div class="tip" id="tip" role="tooltip" popover="manual"></div>
 <dialog id="dialog"></dialog>
 <div class="toast" id="toast" role="status"></div>
 <script src="app.js"></script>

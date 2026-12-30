@@ -391,6 +391,9 @@ pub struct MountedVolumeDisplay {
     /// `[JsonIgnore(Condition = WhenWritingDefault)]`.
     #[serde(skip_serializing_if = "is_zero")]
     pub host_process_creation_time_file_time_utc: i64,
+    /// Read-only because the person wanted it so, not because writing was not safe.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_by_choice: bool,
 }
 
 impl Default for MountedVolumeDisplay {
@@ -440,6 +443,7 @@ impl Default for MountedVolumeDisplay {
             has_runtime_status: false,
             catalog_volume_uuid: None,
             host_process_creation_time_file_time_utc: 0,
+            read_only_by_choice: false,
         }
     }
 }

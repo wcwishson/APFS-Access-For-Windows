@@ -24,7 +24,14 @@
     "container-manage",
     "device-eject",
     "rescan",
-    "verify"
+    "verify",
+    "eject-all",
+    "mount-all",
+    "images",
+    "settings",
+    "update",
+    "report",
+    "window"
   ],
   "defaultOutput": "json",
   "supportsDryRun": true,

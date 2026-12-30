@@ -1,6 +1,7 @@
 //! APFS Access: the background service, the tray icon and the dashboard in one program.
 //!
 //! `--background` starts it without opening the dashboard, as the command line program does.
+//! `--with-windows` is a start by Windows, which can be set to show only the tray icon.
 //! `--behind` opens the dashboard behind all other windows and leaves the keyboard where it is, for
 //! tests and rebuilds while somebody works on this PC.
 //! `--set NAME=value` hands over the few settings of the environment that a start as administrator
@@ -10,9 +11,11 @@
 #![recursion_limit = "256"]
 
 mod app;
+mod caller;
 mod desktop;
 mod drives;
 mod images;
+mod report;
 mod settings;
 mod shell;
 mod view;
@@ -23,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use apfs_win::admin::{self, handed_over};
 use apfs_win::dialog;
 use apfs_win::instance::{InstanceLock, ShowRequests, INSTANCE_NAME, REPLACE_NAME, SHOW_NAME};
+use apfs_win::registry::WITH_WINDOWS;
 use apfs_launcher::install;
 use apfs_launcher::takeover::Older;
 use apfs_launcher::update::{self, Plan};
@@ -37,6 +41,7 @@ const ALREADY_RUNNING: i32 = 17;
 struct Arguments {
     background: bool,
     behind: bool,
+    with_windows: bool,
     private: Option<String>,
     set: Vec<(String, String)>,
 }
@@ -48,6 +53,7 @@ fn parse(arguments: impl Iterator<Item = String>) -> Result<Arguments, String> {
         match argument.as_str() {
             "--background" => parsed.background = true,
             "--behind" => parsed.behind = true,
+            WITH_WINDOWS => parsed.with_windows = true,
             "--private-instance" => {
                 let id = rest.next().filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
                 parsed.private = Some(id.ok_or("--private-instance needs 32 hex digits.")?);
@@ -93,7 +99,8 @@ fn main() {
     };
     // A second start only brings the first one to the front; that needs no rights.
     let older = if quiet { None } else { Older::find(env!("CARGO_PKG_VERSION")) };
-    if !arguments.background && !arguments.behind && older.is_none() && ShowRequests::send(&shows) {
+    let is_there = || if arguments.with_windows { ShowRequests::is_heard(&shows) } else { ShowRequests::send(&shows) };
+    if !arguments.background && !arguments.behind && older.is_none() && is_there() {
         return;
     }
     let is_administrator = admin::is_administrator();
@@ -101,7 +108,7 @@ fn main() {
         end(true, 2, "--private-instance is not for administrators.");
     }
     if arguments.private.is_none() && !is_administrator {
-        start_as_administrator(arguments.background, arguments.behind);
+        start_as_administrator(&arguments);
     }
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
     if let Some((launcher, data)) = install::origin(&program) {
@@ -142,10 +149,10 @@ fn main() {
         tray_icons: TrayIcons { idle: icon(2), mounted_read_write: icon(3), mounted_read_only: icon(4), error: icon(5) },
         tray_tooltip: "APFS Access: starting".into(),
         web_data,
-        starts_behind: arguments.behind,
     };
-    // After an update the window shows that it worked.
-    let is_hidden = arguments.background || (settings.start_minimized && !arguments.behind && !update::is_running());
+    // Whoever starts it by hand wants to see it, and after an update the window shows that it worked.
+    let is_hidden = arguments.background || (arguments.with_windows && settings.start_minimized && !update::is_running());
+    let first = if arguments.behind { HostCommand::ShowBehind } else { HostCommand::Show };
     let app: Arc<OnceLock<Arc<app::App>>> = Arc::default();
     let started = app.clone();
     let start = move |handle: shell::HostHandle| {
@@ -153,7 +160,7 @@ fn main() {
         let _ = started.set(app_of_window.clone());
         let _ = update::report("ready", env!("CARGO_PKG_VERSION"));
         if !is_hidden {
-            handle.send(HostCommand::ShowQuietly);
+            handle.send(first);
         }
         // A private copy keeps its place.
         if let Some(requests) = (shows == SHOW_NAME).then(|| ShowRequests::listen(REPLACE_NAME)).flatten() {
@@ -176,12 +183,14 @@ fn main() {
 
 /// Hands over to a copy with administrator rights. The command line program never causes a
 /// question on the screen: it has to be started as administrator itself.
-fn start_as_administrator(background: bool, behind: bool) -> ! {
+fn start_as_administrator(arguments: &Arguments) -> ! {
     const NEEDED: &str = "Administrator permission is required so APFS Access can read APFS USB drives and mount them in This PC.";
-    if background {
+    if arguments.background {
         end(true, NEEDS_ADMINISTRATOR, NEEDED);
     }
-    match std::env::current_exe().and_then(|program| admin::start_as_administrator(&program, if behind { &["--behind"] } else { &[] })) {
+    let kept = [(arguments.behind, "--behind"), (arguments.with_windows, WITH_WINDOWS)];
+    let kept: Vec<&str> = kept.iter().filter(|(is_given, _)| *is_given).map(|(_, name)| *name).collect();
+    match std::env::current_exe().and_then(|program| admin::start_as_administrator(&program, &kept)) {
         Ok(Some(_)) => std::process::exit(0),
         Ok(None) => end(false, NEEDS_ADMINISTRATOR, NEEDED),
         Err(error) => end(false, FAILED, &format!("{NEEDED}\n\n{error}")),

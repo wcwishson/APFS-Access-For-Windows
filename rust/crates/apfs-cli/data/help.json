@@ -1,8 +1,8 @@
 {
   "usage": "ApfsAccess.Cli.exe <command> [options]",
   "snapshotUsage": "snapshots list --image ABSOLUTE_FILE --container-id APFS_CONTAINER_ID --volume-oid OID [--json] | snapshots browse (--image ABSOLUTE_FILE | --drive NUMBER) --container-id APFS_CONTAINER_ID --volume-oid OID (--snapshot-xid XID | --snapshot-name NAME) [--copy-out NEW_DIRECTORY] [--session-dir NEW_DIRECTORY] [--close-on-stdin] [--json]",
-  "containerControlUsage": "container-mount --device-id ID --container-id UUID --mode read-write|read-only [--operation-id ID] [--dry-run] [--no-start-service] | container-unmount --device-id ID --container-id UUID [--operation-id ID] [--dry-run] [--no-start-service]",
-  "deviceControlUsage": "device-eject --device-id ID [--operation-id ID] [--dry-run] | rescan [--device-id ID] [--operation-id ID] [--dry-run]",
+  "containerControlUsage": "container-mount --device-id ID --container-id UUID --mode read-write|read-only [--operation-id ID] [--dry-run] [--force] [--no-start-service] | container-unmount --device-id ID --container-id UUID [--operation-id ID] [--dry-run] [--force] [--no-start-service]",
+  "deviceControlUsage": "device-eject --device-id ID [--operation-id ID] [--dry-run] [--force] | rescan [--device-id ID] [--operation-id ID] [--dry-run]",
   "containerManageAvailability": "unavailable: Whole containers cannot be changed this way. Use the drives command. Nothing was changed.",
   "verificationUsage": "verify --image FILE [--files] [--human]",
   "verificationScope": "Looks for damage in the whole image, like drives check, and repairs nothing. See: verify --help",
@@ -30,7 +30,14 @@
     "container-manage",
     "device-eject",
     "rescan",
-    "verify"
+    "verify",
+    "eject-all",
+    "mount-all",
+    "images",
+    "settings",
+    "update",
+    "report",
+    "window"
   ],
   "options": [
     "--device-id ID",
@@ -41,6 +48,7 @@
     "--timeout-ms N",
     "--pipe-name NAME",
     "--dry-run",
+    "--force",
     "--no-start-service",
     "--require-admin",
     "--elevate",
@@ -49,6 +57,7 @@
   "notes": [
     "JSON is the default output format.",
     "Mount, fix, and eject require both exact device and volume IDs.",
+    "Mount, fix, eject, quit, device-eject and container commands refuse with exit code 11 while programs have files open there; --force goes on anyway.",
     "Query and cancel require an existing operation ID.",
     "Dry-run performs bounded service status and inventory inspection without issuing a mutation or claiming feasibility.",
     "--elevate explicitly relaunches only the exact packaged CLI; --require-admin never elevates implicitly.",

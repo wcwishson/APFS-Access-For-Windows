@@ -15,6 +15,7 @@
 //! Product cuts: Fusion (FusionControlEndpoint, Fusion messages and `RegisteredFusion` targets)
 //! and the System+Data group browse are not ported; the non-Fusion wire shape is kept exactly.
 
+pub mod app;
 pub mod cancel;
 pub mod codec;
 pub mod constants;

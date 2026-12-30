@@ -1,6 +1,7 @@
 //! container-mount, container-unmount and container-manage.
 
-use crate::devices::{connect, dry_run, find_device, finished, request, scan};
+use crate::app::in_use;
+use crate::devices::{conflict, connect, dry_run, find_device, finished, request, scan};
 use crate::object;
 use crate::output::{envelope, exit, interrupted, invalid, node, refuse, usage, Outcome, Stop};
 use apfs_ipc::constants::{codes, commands, modes};
@@ -24,7 +25,7 @@ pub fn run(args: &[String]) -> Outcome {
 fn container(args: &[String], usage: &str, id: &mut Option<String>) -> std::result::Result<Outcome, Stop> {
     let command = args[0].as_str();
     let names = ["--device-id", "--container-id", "--mode", "--operation-id"];
-    let (options, operation_id) = scan(args, &names, &["--no-start-service", "--dry-run"], "container control", usage)?;
+    let (options, operation_id) = scan(args, &names, &["--no-start-service", "--dry-run", "--force"], "container control", usage)?;
     let Some(device_id) = options.text("--device-id") else {
         return refuse(format!("Container control requires --device-id. {usage}"));
     };
@@ -74,6 +75,10 @@ fn container(args: &[String], usage: &str, id: &mut Option<String>) -> std::resu
         });
         reply.insert("members", apfs_ipc::node::JsonNode::Array(facts.collect()));
         return Ok(Outcome::json(&reply, 0));
+    }
+    // A container that is partly mounted is mounted from anew.
+    if let Some(used) = (!options.has("--force")).then(|| in_use(&service, Some(device_id), Some(&container), None)).flatten() {
+        return Ok(conflict(command, &operation_id, &used));
     }
     let mut target = ApfsControlTarget::new(device_id, "");
     target.container_uuid = Some(container);

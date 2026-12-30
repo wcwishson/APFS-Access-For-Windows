@@ -1,5 +1,6 @@
 //! `APFS Access.exe`: the one file people download. `--cli ...` passes everything after it to the
-//! command line program; without options it starts the app.
+//! command line program; without options it starts the app. `--with-windows` says that Windows
+//! starts it, not somebody who wants to see it.
 #![windows_subsystem = "windows"]
 
 use std::io::{Error, Result};
@@ -11,6 +12,7 @@ use apfs_launcher::takeover::{self, Older, APP, COMMAND_LINE};
 use apfs_launcher::{install, update, winfsp};
 use apfs_win::admin::{handed_over, is_administrator, start_as_administrator};
 use apfs_win::instance::{ShowRequests, SHOW_NAME};
+use apfs_win::registry::WITH_WINDOWS;
 use apfs_win::{dialog, process};
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -38,12 +40,13 @@ fn main() {
         }
         Some(UNPACK) => unpack().map(drop),
         _ => {
+            let with_windows = arguments.next_if_eq(WITH_WINDOWS).is_some();
             while let (Some("--set"), Some(setting)) = (arguments.next().as_deref(), arguments.next()) {
                 if let Some((name, value)) = handed_over(&setting) {
                     std::env::set_var(name, value);
                 }
             }
-            start()
+            start(with_windows)
         }
     };
     if let Err(error) = result {
@@ -75,16 +78,18 @@ fn unpack() -> Result<PathBuf> {
     Ok(program)
 }
 
-fn start() -> Result<()> {
+fn start(with_windows: bool) -> Result<()> {
+    let given: &[&str] = if with_windows { &[WITH_WINDOWS] } else { &[] };
     let is_update = update::is_running();
     let older = if is_update { None } else { Older::find(VERSION) };
     // A second start only brings the running app to the front; that needs no rights.
-    if !is_update && older.is_none() && ShowRequests::send(SHOW_NAME) {
+    let is_there = || if with_windows { ShowRequests::is_heard(SHOW_NAME) } else { ShowRequests::send(SHOW_NAME) };
+    if !is_update && older.is_none() && is_there() {
         return Ok(());
     }
     let launcher = std::env::current_exe()?;
     if !is_administrator() && !cfg!(debug_assertions) {
-        return start_as_administrator(&launcher, &[])?.map(drop).ok_or_else(declined);
+        return start_as_administrator(&launcher, given)?.map(drop).ok_or_else(declined);
     }
     prepare_winfsp()?;
     if !is_update {
@@ -102,6 +107,7 @@ fn start() -> Result<()> {
     }
     let program = unpack()?;
     Command::new(program.join(APP))
+        .args(given)
         .current_dir(&program)
         .env("APFSACCESS_LAUNCHER_PATH", &launcher)
         .env("APFSACCESS_PORTABLE_ROOT", install::data_folder(&launcher)?)

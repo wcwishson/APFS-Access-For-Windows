@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "apfs-backend"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-ipc",
  "apfs-json",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-backend",
  "apfs-ipc",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-ipc"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-ipc",
  "apfs-json",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-json"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-launcher"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-model",
  "apfs-win",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-model"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-json",
  "apfs-win",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-service"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-backend",
  "apfs-ipc",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-backend",
  "apfs-ipc",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "apfs-win"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "apfs-win",
  "serde",

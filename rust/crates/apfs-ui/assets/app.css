@@ -368,11 +368,53 @@ details > summary:focus-visible { outline: 2px solid var(--focus); border-radius
   border-radius: 5px;
   min-height: 28px;
 }
-.menu .item:hover, .menu .item:focus { background: var(--button-hover); outline: none; }
+.menu:focus { outline: none; }
+/* The marked row is the focused one, whether the mouse or the keys went there. */
+.menu .item, .menu .item:hover, .menu .item:active { background: transparent; }
+.menu .item:focus, .menu .item[aria-expanded="true"] { background: var(--button-hover); outline: none; }
+.menu .item[aria-disabled] { color: color-mix(in srgb, var(--text) 40%, transparent); }
 .menu .item .check { font-family: var(--icons); width: 14px; font-size: 12px; }
 .menu .item .label { flex: 1; }
 .menu .item .sub { font-family: var(--icons); font-size: 10px; color: var(--text-2); }
 .menu .sep { height: 1px; margin: 4px 6px; background: var(--card-border); }
+
+/* Tips */
+.tip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-width: 280px;
+  padding: 5px 9px;
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+  background: var(--inset);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.35;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .22);
+  pointer-events: none;
+}
+.tip:popover-open { animation: appear .12s ease-out; }
+@keyframes appear { from { opacity: 0; } }
+.hint { display: block; margin-top: 4px; font-size: 11.5px; line-height: 1.35; color: color-mix(in srgb, var(--text-2) 80%, transparent); }
+[data-no-tips] .hint { display: none; }
+label.check:has(.hint) { flex-wrap: wrap; }
+label.check .hint { flex-basis: 100%; margin: -4px 0 0 24px; }
+.list .hint { margin: 6px 0 0; }
+.report {
+  display: block;
+  width: 100%;
+  height: min(260px, 40vh);
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  resize: none;
+  font: 12px/1.45 "Cascadia Mono", Consolas, monospace;
+  color: var(--text);
+  background: var(--inset);
+  border: 1px solid var(--card-border);
+  border-radius: 6px;
+}
+.report:focus-visible { outline: 2px solid var(--focus); }
 
 /* Footer */
 .footer {

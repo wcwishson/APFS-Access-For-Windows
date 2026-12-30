@@ -38,6 +38,7 @@ struct Options {
     dry_run: bool,
     require_admin: bool,
     elevate: bool,
+    force: bool,
 }
 
 /// Why a command failed: what to print and the exit code.
@@ -149,6 +150,7 @@ fn parse(args: &[String]) -> Reply<Options> {
         dry_run: false,
         require_admin: false,
         elevate: false,
+        force: false,
     };
     if args.iter().any(|a| a.to_ascii_lowercase().starts_with(INTERNAL_MARKER)) {
         return Err(Failure::arguments("Internal elevation markers cannot be supplied as public arguments."));
@@ -189,6 +191,7 @@ fn parse(args: &[String]) -> Reply<Options> {
             "--no-start-service" => options.no_start = true,
             "--require-admin" => options.require_admin = true,
             "--elevate" => options.elevate = true,
+            "--force" => options.force = true,
             "--device-id" => options.device_id = Some(value()?),
             "--volume-id" => options.volume_id = Some(value()?),
             "--recovery-identity" => options.recovery_identity = Some(value()?),
@@ -263,6 +266,9 @@ fn validate(options: &mut Options) -> Reply<()> {
     let given = |value: &Option<String>| value.as_ref().is_some_and(|v| !v.trim().is_empty());
     let (device, volume) = (given(&options.device_id), given(&options.volume_id));
     let (recovery, mode) = (options.recovery_identity.is_some(), options.mode.is_some());
+    if options.force && !["mount", "fix", "eject", "quit"].contains(&command) {
+        return refuse("--force is only valid for mount, fix, eject, and quit.".into());
+    }
     let is_letter = |value: &Option<String>| value.as_deref().is_some_and(verify_scope::is_drive_letter_identity);
     match command {
         "mount" | "fix" | "eject" => {
@@ -536,6 +542,11 @@ fn target_of(options: &Options) -> Option<ApfsControlTarget> {
 /// Issues the operation once. If the connection is lost, one more connection asks how it ended.
 fn change(options: &Options, deadline: Deadline) -> Reply<Outcome> {
     let service = connect(options, deadline)?;
+    // Mounting again disconnects the volume for a moment, so the files open there count too.
+    let used = if options.force { None } else { crate::app::in_use(&service, options.device_id.as_deref(), None, options.volume_id.as_deref()) };
+    if let Some(used) = used {
+        return Err(Failure::new(exit::CONFLICT, codes::OPERATION_CONFLICT, used));
+    }
     let connected = service.status().connected_inventory.as_deref().unwrap_or(&[]);
     let is_target = |v: &&apfs_model::models::VolumeInfo| {
         equals_ignore_case(&v.device_id, options.device_id.as_deref().unwrap_or(""))

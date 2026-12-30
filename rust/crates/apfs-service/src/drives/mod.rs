@@ -365,6 +365,19 @@ impl Service {
         }
     }
 
+    /// Waits for the work that runs on a drive and says how it ended.
+    pub fn wait_for_work(&self, drive: &str) -> Said {
+        let mut seen = 0;
+        loop {
+            let job = self.drives.board().jobs.get(drive).map(|(job, _)| job.clone());
+            match job {
+                Some(job) if job.is_running => seen = self.wait_for_drives(seen, Duration::from_millis(500)),
+                Some(job) if !job.success => return Err(job.message),
+                job => return Ok(job.map(|job| job.message).unwrap_or_default()),
+            }
+        }
+    }
+
     /// Checks the drive with this device like the Drives page does, and waits for the end.
     pub(crate) fn check_now(self: &Arc<Self>, device: &str, cancel: &CancelToken) -> Said<Job> {
         let found = self.find_drives().into_iter().find(|f| eq_ignore_case(&f.content, device));

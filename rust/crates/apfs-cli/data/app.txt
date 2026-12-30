@@ -1,0 +1,33 @@
+What the window of APFS Access can do besides the drives, as commands. The window never comes to the
+front; APFS Access is started in the background when it is not running.
+
+  eject-all [--force]
+  mount-all --device-id ID [--container-id UUID]
+  images find   --image FILE | --device-id ID
+  images open   --image FILE | --device-id ID [--volume-id ID] [--number N] [--changes] --credential-stdin
+  images remove --device-id ID --volume-id ID
+  settings
+  settings set start-with-windows|start-minimized|show-tips on|off
+  settings set theme system|light|dark
+  update [--install [--force]]
+  report
+  window page
+  window press BUTTON [PART...] [--force]
+  window answer [NAME=VALUE...]
+  window close
+  window show
+
+eject-all ejects every APFS volume and says whether the drives can be unplugged.
+mount-all mounts what is not mounted yet and leaves the rest as it is.
+images    finds and opens encrypted images and volumes. --number chooses one from images find, --changes also
+          allows changes to the files of an image. The password comes over standard input, as for unlock.
+          remove takes a locked image off the list; its file stays.
+update    looks for a newer version and downloads it. --install starts it.
+report    prints a problem report without names, ids, places or anything else about you or your files.
+          Nothing is sent anywhere.
+window    works with the window as it is: page prints everything it shows and the buttons that can be pressed
+          now, press presses one of them, answer confirms the question it shows, close closes it. show opens
+          the window behind the others.
+--force   goes on although programs have files open. Changes that are not saved there are lost.
+Answers are JSON; add --human for plain text. Exit codes: 0 done, 2 wrong command line, 3 APFS Access is not
+running, 5 refused or failed, 11 files are in use.

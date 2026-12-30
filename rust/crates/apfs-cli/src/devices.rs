@@ -2,9 +2,9 @@
 
 use crate::object;
 use crate::options::{Options, Refused};
-use crate::output::{interrupted, invalid, node, refuse, usage, wire_node, Outcome, Stop};
+use crate::output::{envelope, exit, interrupted, invalid, node, refuse, usage, wire_node, Outcome, Stop};
 use crate::service::{Deadline, Service};
-use apfs_ipc::constants::{commands, schema, PIPE_NAME};
+use apfs_ipc::constants::{codes, commands, schema, PIPE_NAME};
 use apfs_ipc::messages::{ApfsControlTarget, ControlOperationRequestPayload, OperationResultPayload};
 use apfs_ipc::node::{JsonNode, JsonObject};
 use apfs_json::NetDateTime as DateTime;
@@ -60,9 +60,14 @@ pub fn dry_run(command: &str, operation_id: &str) -> JsonObject {
     }
 }
 
+/// The answer when programs have files open there.
+pub fn conflict(command: &str, operation_id: &str, used: &str) -> Outcome {
+    Outcome::json(&envelope(command, operation_id, exit::CONFLICT, codes::OPERATION_CONFLICT, Some(used)), exit::CONFLICT)
+}
+
 pub fn finished(result: &OperationResultPayload) -> Outcome {
-    let exit = if result.success { 0 } else { 5 };
-    Outcome::text(wire_node(result).to_json_string(), exit)
+    let code = if result.success { exit::OK } else { exit::FAILED };
+    Outcome::text(wire_node(result).to_json_string(), code)
 }
 
 pub fn run(args: &[String]) -> Outcome {
@@ -77,13 +82,16 @@ pub fn run(args: &[String]) -> Outcome {
 
 fn device(args: &[String], usage: &str, id: &mut Option<String>) -> Result<Outcome, Stop> {
     let command = args[0].as_str();
-    let (options, operation_id) = scan(args, &["--device-id", "--operation-id"], &["--dry-run"], "device control", usage)?;
+    let (options, operation_id) = scan(args, &["--device-id", "--operation-id"], &["--dry-run", "--force"], "device control", usage)?;
     let eject = command == commands::DEVICE_EJECT;
     if eject && options.text("--device-id").is_none() {
         return refuse(format!("Device eject requires exactly --device-id. {usage}"));
     }
     *id = Some(operation_id.clone());
     let device_id = options.get("--device-id");
+    if !eject && options.has("--force") {
+        return refuse(format!("--force is only valid for device-eject. {usage}"));
+    }
     if !eject {
         return rescan(command, &operation_id, device_id, options.has("--dry-run"));
     }
@@ -109,6 +117,9 @@ fn device(args: &[String], usage: &str, id: &mut Option<String>) -> Result<Outco
         let mut reply = dry_run(command, &operation_id);
         reply.insert("containers", JsonNode::Array(containers));
         return Ok(Outcome::json(&reply, 0));
+    }
+    if let Some(used) = (!options.has("--force")).then(|| crate::app::in_use(&service, device_id, None, None)).flatten() {
+        return Ok(conflict(command, &operation_id, &used));
     }
     let request = request(&operation_id, commands::DEVICE_EJECT, ApfsControlTarget::new(&device.device.device_id, ""), 170);
     Ok(finished(&service.operate(&request)?))

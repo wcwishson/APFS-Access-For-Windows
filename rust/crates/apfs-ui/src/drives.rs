@@ -4,14 +4,17 @@
 
 use std::sync::Arc;
 
+use apfs_ipc::app::AppAnswer;
 use apfs_ipc::drives::{Container, Drive, DrivesRequest, JobKind, NewVolume, Volume};
 use apfs_ipc::messages::StatusChangedPayload;
+use apfs_model::capabilities::allows_mount;
 use apfs_model::models::{DeviceInventory, VolumeInfo};
 use apfs_model::net::eq_ignore_case;
 use apfs_service::drives::{count, read_size, size};
 use serde_json::{json, Value};
 
 use crate::app::{lock, App, Finished, Question};
+use crate::caller;
 use crate::view::{self, action, State};
 
 /// Gaps up to this size only align partitions.
@@ -60,11 +63,14 @@ fn encrypted<'a>(state: &'a State, drive: &'a Drive) -> impl Iterator<Item = &'a
 }
 
 fn encrypted_node(state: &State, drive: &Drive, v: &VolumeInfo) -> Value {
-    let mount = view::mount_of(&state.status, &v.volume_id);
+    let mount = view::mount_of(&state.status, &v.volume_id).filter(|_| !is_working(drive));
+    let id = |verb: &str| mount.map(|_| action(&[verb, &drive.device, &v.volume_id]));
+    let own = ["delete", "rename", "limit", "snapshot"].map(|icon| (icon, Err(ONLY_READ)));
+    let info = ("info", Ok(action(&["drive-info", &drive.id, &v.volume_id])));
     json!({
         "key": v.volume_id, "drive": drive.id, "icon": "volume", "name": v.volume_name, "isGrey": false, "isMounted": mount.is_some(),
-        "openId": mount.map(|_| action(&["open", &drive.device, &v.volume_id])), "subtitle": "Encrypted APFS Volume", "note": null,
-        "capacity": size(drive.size), "holds": "ENCRYPTED", "bar": [], "job": null, "tools": TOOLS.map(|(icon, label)| tool(icon, label, Err(ONLY_READ))),
+        "openId": id("open"), "ejectId": id("eject"), "subtitle": "Encrypted APFS Volume", "note": null,
+        "capacity": size(drive.size), "holds": "ENCRYPTED", "bar": [], "job": null, "tools": toolbar(Page::Volume, own.into_iter().chain([info])),
         "facts": [
             ["Mount Point", mount.map_or("Not mounted", |m| m.mount_point.trim_end_matches('\\'))], ["Type", "Encrypted APFS Volume"],
             ["Connection", drive.connection], ["Device", device_name(drive)],
@@ -73,42 +79,93 @@ fn encrypted_node(state: &State, drive: &Drive, v: &VolumeInfo) -> Value {
     })
 }
 
-/// What can be done with several volumes at once.
-fn together(state: &State, drive: &Drive, container: Option<&Container>) -> Vec<Value> {
-    let volumes = || drive.containers.iter().filter(|c| container.is_none_or(|one| one.uuid == c.uuid)).flat_map(|c| &c.volumes);
-    let mounted = volumes().filter(|v| view::mount_of(&state.status, &v.id).is_some()).count();
-    let mut actions = Vec::new();
-    if is_working(drive) {
-        return actions;
-    }
-    let button = |id, label: &str, tooltip: &str| json!({ "id": id, "label": label, "tooltip": tooltip });
-    let only = container.or(drive.containers.first().filter(|_| drive.containers.len() == 1));
-    if let Some(one) = only.filter(|_| volumes().count() > mounted + 1) {
-        actions.push(button(action(&["mount-all", &drive.device, &one.uuid]), "Mount all", "Mount every volume in this container"));
-    }
-    match container {
-        // With one volume its own button does the same.
-        _ if mounted < 2 => {}
-        None => actions.push(button(action(&["eject-device", &drive.device]), "Eject drive", "Finish saving and disconnect every volume so you can unplug the drive")),
-        Some(one) => actions.push(button(action(&["eject-all", &drive.device, &one.uuid]), "Eject all", "Finish saving and disconnect every volume in this container")),
-    }
-    actions
+/// Ejecting everything on a drive or in a container; `None` when nothing is mounted there.
+fn eject_id(state: &State, drive: &Drive, container: Option<&Container>) -> Option<String> {
+    let is_mounted = known(state, drive).any(|v| is_in(v, container) && view::mount_of(&state.status, &v.volume_id).is_some());
+    (is_mounted && !is_working(drive)).then(|| match container {
+        None => action(&["eject-device", &drive.device]),
+        Some(one) => action(&["eject-all", &drive.device, &one.uuid]),
+    })
 }
 
-const TOOLS: [(&str, &str); 9] = [
-    ("add", "Add Volume"), ("delete", "Delete Volume"), ("erase", "Erase"), ("resize", "Resize"), ("rename", "Rename"),
-    ("limit", "Size Limit"), ("snapshot", "Snapshots"), ("check", "Check"), ("info", "Info"),
+/// Whether a volume is in this container; without one every volume of the drive is meant.
+fn is_in(v: &VolumeInfo, container: Option<&Container>) -> bool {
+    container.is_none_or(|c| c.volumes.iter().any(|one| one.id == v.volume_id))
+}
+
+/// What can be done with everything on a drive or in a container at once.
+fn together(state: &State, drive: &Drive, container: Option<&Container>) -> Vec<Value> {
+    let button = |id: Option<String>, label: &str, tooltip: &str| id.map(|id| json!({ "id": id, "label": label, "tooltip": tooltip }));
+    let can_mount = known(state, drive).any(|v| is_in(v, container) && view::mount_of(&state.status, &v.volume_id).is_none() && allows_mount(v, false));
+    let mount = (can_mount && !is_working(drive)).then(|| match container {
+        None => action(&["mount-all", &drive.device]),
+        Some(one) => action(&["mount-all", &drive.device, &one.uuid]),
+    });
+    let (eject, tooltip) = match container {
+        None if drive.is_image => ("Eject image", "Finishes saving and disconnects every volume of this image"),
+        None => ("Eject drive", "Finishes saving and disconnects every volume, so that you can unplug the drive"),
+        Some(_) => ("Eject container", "Finishes saving and disconnects every volume in this container"),
+    };
+    let mount = button(mount, "Mount all", "Mounts every volume here that is not mounted yet");
+    mount.into_iter().chain(button(eject_id(state, drive, container), eject, tooltip)).collect()
+}
+
+const TOOLS: [(&str, &str, &str); 9] = [
+    ("add", "Add Volume", "Makes another volume, which shares the space of this container"),
+    ("delete", "Delete Volume", "Deletes this volume and everything on it. It asks first."),
+    ("erase", "Erase", "Deletes everything on this drive and sets it up again. It asks first."),
+    ("resize", "Resize", "Makes this container larger or smaller. All files stay."),
+    ("rename", "Rename", "Gives this volume another name"),
+    ("limit", "Size Limit", "Sets how much space this volume may use at most"),
+    ("snapshot", "Snapshots", "Keeps all files as they are now, to look at them later"),
+    ("check", "Check", "Looks for damage on this drive. It changes and repairs nothing."),
+    ("info", "Info", "Shows everything that is known about it"),
 ];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Drive,
+    Container,
+    Volume,
+}
+
+/// Where a button works that does not belong to this page.
+fn elsewhere(page: Page, icon: &str) -> &'static str {
+    match (icon, page) {
+        ("erase", _) => "Only a whole drive can be erased. Select the drive first.",
+        ("check", _) => "Check looks at the whole drive. Select the drive first.",
+        ("resize", Page::Volume) => "Volumes share the space of their container. Select the container, or set a size limit.",
+        ("add" | "resize", _) => "Select a container first.",
+        ("rename", Page::Container) => "A container has no name. Select a volume to rename it.",
+        ("limit", Page::Container) => "Resize changes the size of the container. A size limit is for one volume, so select that first.",
+        _ => "Select a volume first.",
+    }
+}
+
+/// The buttons of a page: its `own` ones, and the others with a word on where they work.
+fn toolbar<'a>(page: Page, own: impl IntoIterator<Item = (&'a str, Result<String, &'a str>)>) -> Vec<Value> {
+    let mut own: Vec<_> = own.into_iter().collect();
+    let made = TOOLS.map(|(icon, label, tip)| {
+        let wanted = own.iter().position(|(name, _)| *name == icon).map(|at| own.swap_remove(at).1);
+        match wanted.unwrap_or_else(|| Err(elsewhere(page, icon))) {
+            Ok(id) => json!({ "icon": icon, "label": label, "id": id, "tip": tip }),
+            Err(reason) => json!({ "icon": icon, "label": label, "reason": reason }),
+        }
+    });
+    made.into()
+}
 
 /// An encrypted image that is opened with a password. It is no drive to the rest of the page.
 fn locked_image_node(state: &State, device: &DeviceInventory) -> Value {
     const WHY: &str = "An encrypted image can only be unlocked and locked here.";
     let id = &device.device.device_id;
     let bytes = std::fs::metadata(id).map_or(0, |m| m.len());
+    let tools = TOOLS.map(|(icon, ..)| (icon, if icon == "info" { Ok(action(&["drive-info", id, ""])) } else { Err(WHY) }));
+    let mounted = device.volumes.iter().find(|v| view::mount_of(&state.status, &v.volume_id).is_some());
     json!({
         "key": id, "drive": id, "heading": "Disk images", "icon": "image", "name": device.device.display_name, "isGrey": false,
         "subtitle": "Encrypted Disk Image", "note": null, "capacity": size(bytes), "holds": "ENCRYPTED", "bar": [], "job": null,
-        "tools": TOOLS.map(|(icon, label)| tool(icon, label, Err(WHY))),
+        "tools": toolbar(Page::Drive, tools), "ejectId": mounted.map(|v| action(&["eject", id, &v.volume_id])),
         "cards": device.volumes.iter().map(|v| view::volume_card(state, v, false)).collect::<Vec<_>>(), "actions": [],
         "facts": [["Type", "Encrypted Disk Image"], ["File", id]], "children": [],
     })
@@ -117,14 +174,6 @@ fn locked_image_node(state: &State, device: &DeviceInventory) -> Value {
 /// `(color, name, bytes)` from left to right.
 type Parts = Vec<(String, String, u64)>;
 
-/// A button of the toolbar: what it does, or why it cannot.
-fn tool(icon: &str, label: &str, wanted: Result<String, &str>) -> Value {
-    match wanted {
-        Ok(id) => json!({ "icon": icon, "label": label, "id": id }),
-        Err(reason) => json!({ "icon": icon, "label": label, "reason": reason }),
-    }
-}
-
 fn unless(reason: Option<&str>, id: String) -> Result<String, &str> {
     reason.map_or(Ok(id), Err)
 }
@@ -132,9 +181,6 @@ fn unless(reason: Option<&str>, id: String) -> Result<String, &str> {
 const WAIT: &str = "Wait until the work on this drive is finished.";
 const NO_APFS: &str = "There is no APFS on this drive.";
 const ONLY_READ: &str = "An encrypted volume can only be opened for reading.";
-const ONLY_VOLUMES: &str = "Select a volume first.";
-const ONE_CONTAINER: &str = "Select a container first.";
-const ONLY_DRIVES: &str = "Only a whole drive can be erased. Select the drive first.";
 
 /// Whether anything may be changed on the drive now.
 fn obstacle(drive: &Drive) -> Option<&str> {
@@ -199,16 +245,15 @@ fn drive_node(state: &State, drive: &Drive) -> Value {
         0 => "NO APFS".to_string(),
         many => format!("{} WITH {}", if drive.containers.len() == 1 { "1 CONTAINER".into() } else { format!("{} CONTAINERS", drive.containers.len()) }, count(many as u64, "VOLUME").to_uppercase()),
     };
-    let (add, resize) = match (blocked, drive.containers.as_slice()) {
-        (Some(reason), _) => (Err(reason), Err(reason)),
-        (_, []) => (Err(nothing), Err(nothing)),
-        (_, [only]) => (Ok(adding(drive, only)), resizing(drive, only)),
-        _ => (Err(ONE_CONTAINER), Err(ONE_CONTAINER)),
-    };
     let erase = if drive.is_image { Err("An image file cannot be erased. Delete the file instead.") } else { unless(blocked, action(&["drive-erase", &drive.id])) };
     let check = if volumes.is_empty() { Err(nothing) } else { unless(blocked, action(&["drive-check", &drive.id])) };
-    let only = sole_volume(drive);
-    let of_volume = |verb: &str| only.map_or(Err(ONLY_VOLUMES), |volume| volume_tool(drive, volume, verb));
+    let mut tools = vec![("erase", erase), ("check", check), ("info", Ok(action(&["drive-info", &drive.id, ""])))];
+    // Without a container there is nothing else to select.
+    if drive.containers.is_empty() && !is_encrypted {
+        tools.extend(["add", "delete", "resize", "rename", "limit", "snapshot"].map(|icon| (icon, Err(NO_APFS))));
+    } else if drive.containers.is_empty() {
+        tools.extend(["add", "resize"].map(|icon| (icon, Err(ONLY_READ))));
+    }
     let used: u64 = drive.containers.iter().map(|c| c.size.saturating_sub(c.free)).sum();
     let not_used: u64 = parts.iter().filter(|(color, ..)| color == "unused").map(|(_, _, bytes)| bytes).sum();
     let children = drive.containers.iter().enumerate().map(|(index, _)| container_node(state, drive, index));
@@ -225,15 +270,10 @@ fn drive_node(state: &State, drive: &Drive) -> Value {
         "key": drive.id, "drive": drive.id, "heading": heading, "icon": icon, "name": drive.name, "isGrey": drive.protection.is_some(),
         "subtitle": if drive.is_image { kind.clone() } else { format!("{kind} · {map}") },
         "note": drive.protection, "capacity": size(drive.size), "holds": holds,
-        "tools": [
-            tool("add", "Add Volume", add), tool("delete", "Delete Volume", Err(ONLY_VOLUMES)),
-            tool("erase", "Erase", erase), tool("resize", "Resize", resize), tool("rename", "Rename", of_volume("rename")),
-            tool("limit", "Size Limit", of_volume("limit")), tool("snapshot", "Snapshots", of_volume("snapshots")), tool("check", "Check", check),
-            tool("info", "Info", Ok(action(&["drive-info", &drive.id, ""]))),
-        ],
+        "tools": toolbar(Page::Drive, tools),
         "facts": facts,
         "cards": cards(state, drive, |_| true), "actions": together(state, drive, None),
-        "ejectId": (!is_working(drive) && volumes.iter().any(|v| view::mount_of(&state.status, &v.id).is_some())).then(|| action(&["eject-device", &drive.device])),
+        "ejectId": eject_id(state, drive, None),
         "children": children.collect::<Vec<_>>(),
     });
     finish(&mut node, drive, parts);
@@ -283,26 +323,18 @@ fn container_node(state: &State, drive: &Drive, index: usize) -> Value {
         Some(reason) => Err(reason),
         None => resizing(drive, container),
     };
-    let of_volume = |verb: &str| match container.volumes.as_slice() {
-        [only] => volume_tool(drive, only, verb),
-        _ => Err(ONLY_VOLUMES),
-    };
+    let tools = [("add", unless(blocked, adding(drive, container))), ("resize", resize), ("info", Ok(action(&["drive-info", &drive.id, &container.uuid])))];
     let mut node = json!({
         "key": container.uuid, "drive": drive.id, "icon": "container", "name": container_name(drive, index), "isGrey": drive.protection.is_some(),
         "subtitle": format!("APFS Container on {}", drive.name), "note": drive.protection,
         "capacity": size(container.size), "holds": shared_by(container),
-        "tools": [
-            tool("add", "Add Volume", unless(blocked, adding(drive, container))), tool("delete", "Delete Volume", Err(ONLY_VOLUMES)),
-            tool("erase", "Erase", Err(ONLY_DRIVES)), tool("resize", "Resize", resize), tool("rename", "Rename", of_volume("rename")),
-            tool("limit", "Size Limit", of_volume("limit")), tool("snapshot", "Snapshots", of_volume("snapshots")),
-            tool("check", "Check", unless(blocked, action(&["drive-check", &drive.id]))), tool("info", "Info", Ok(action(&["drive-info", &drive.id, &container.uuid]))),
-        ],
+        "tools": toolbar(Page::Container, tools), "ejectId": eject_id(state, drive, Some(container)),
         "facts": [
             ["Type", "APFS Container"], ["Capacity", size(container.size)], ["Volumes", container.volumes.len().to_string()],
             ["Available", size(container.free)], ["Connection", drive.connection], ["Used", size(container.size.saturating_sub(container.free))],
             ["Device", device_name(drive)], ["Can grow to", if container.most > container.size { size(container.most) } else { "No more space".into() }],
         ],
-        "cards": cards(state, drive, |v| container.volumes.iter().any(|one| one.id == v.volume_id)), "actions": together(state, drive, Some(container)),
+        "cards": cards(state, drive, |v| is_in(v, Some(container))), "actions": together(state, drive, Some(container)),
         "children": container.volumes.iter().enumerate().map(|(i, _)| volume_node(state, drive, container, i)).collect::<Vec<_>>(),
     });
     finish(&mut node, drive, parts);
@@ -320,12 +352,6 @@ fn format_of(volume: &Volume) -> &'static str {
         (false, true) => "APFS (Encrypted)",
         (true, true) => "APFS (Case-sensitive, Encrypted)",
     }
-}
-
-/// The volume that is meant when only one is there.
-fn sole_volume(drive: &Drive) -> Option<&Volume> {
-    let mut all = drive.containers.iter().flat_map(|c| &c.volumes);
-    all.next().filter(|_| all.next().is_none())
 }
 
 /// Why a volume is not changed at all.
@@ -361,19 +387,17 @@ fn volume_node(state: &State, drive: &Drive, container: &Container, index: usize
     let available = if volume.limit > 0 { container.free.min(volume.limit.saturating_sub(volume.used)) } else { container.free };
     let letter = mount.map(|m| m.mount_point.trim_end_matches('\\'));
     let is_open = |id: &str| is_busy.is_none().then(|| id.to_string());
+    let tools = [
+        ("delete", unless(delete, action(&["drive-delete", &drive.id, &volume.id]))), ("rename", volume_tool(drive, volume, "rename")),
+        ("limit", volume_tool(drive, volume, "limit")), ("snapshot", volume_tool(drive, volume, "snapshots")),
+        ("info", Ok(action(&["drive-info", &drive.id, &volume.id]))),
+    ];
     let mut node = json!({
         "key": volume.id, "drive": drive.id, "icon": "volume", "name": volume.name, "isGrey": drive.protection.is_some(),
         "isMounted": mount.is_some(), "ejectId": mount.and_then(|_| is_open(&id("eject"))), "openId": mount.and_then(|_| is_open(&id("open"))),
         "subtitle": format!("APFS Volume · {}", format_of(volume)), "note": drive.protection.as_deref().or(kept),
         "capacity": size(container.size), "holds": shared_by(container),
-        "tools": [
-            tool("add", "Add Volume", unless(obstacle(drive), adding(drive, container))),
-            tool("delete", "Delete Volume", unless(delete, action(&["drive-delete", &drive.id, &volume.id]))), tool("erase", "Erase", Err(ONLY_DRIVES)),
-            tool("resize", "Resize", Err("Volumes share the space of their container. Select the container, or set a size limit.")),
-            tool("rename", "Rename", volume_tool(drive, volume, "rename")), tool("limit", "Size Limit", volume_tool(drive, volume, "limit")),
-            tool("snapshot", "Snapshots", volume_tool(drive, volume, "snapshots")), tool("check", "Check", unless(obstacle(drive), action(&["drive-check", &drive.id]))),
-            tool("info", "Info", Ok(action(&["drive-info", &drive.id, &volume.id]))),
-        ],
+        "tools": toolbar(Page::Volume, tools),
         "facts": [
             ["Mount Point", letter.unwrap_or("Not mounted")], ["Type", format_of(volume)], ["Capacity", size(container.size)],
             ["Available", size(available)], ["Used", size(volume.used)], ["Size Limit", if volume.limit > 0 { size(volume.limit) } else { "None".into() }],
@@ -467,8 +491,14 @@ fn dialog(icon: &str, title: String, text: String, fields: Value, confirm: &str)
 }
 
 fn format_field() -> Value {
-    json!({ "key": "case", "label": "Format", "value": "", "options": [["", "APFS"], ["on", "APFS (Case-sensitive)"]] })
+    json!({
+        "key": "case", "label": "Format", "value": "", "options": [["", "APFS"], ["on", "APFS (Case-sensitive)"]],
+        "hint": "APFS is right for almost everybody. With Case-sensitive, “Photo” and “photo” can be two different files.",
+    })
 }
+
+const NAME_HINT: &str = "Shown in File Explorer and on a Mac. You can change it later.";
+const LIMIT_HINT: &str = "Leave empty for no limit. The volume can then use all the free space in the container, which it shares with the other volumes.";
 
 fn add_dialog(drive: &Drive, container: &Container) -> Value {
     dialog(
@@ -476,8 +506,8 @@ fn add_dialog(drive: &Drive, container: &Container) -> Value {
         format!("Add a volume to “{}”?", drive.name),
         format!("The new volume shares the {} of free space with the others. The volumes are unmounted for a few seconds, so close files on them first.", size(container.free)),
         json!([
-            { "key": "name", "label": "Name", "value": "Untitled" }, format_field(),
-            { "key": "limit", "label": "Quota Size (optional)", "value": "", "units": ["MB", "GB", "TB"] },
+            { "key": "name", "label": "Name", "value": "Untitled", "hint": NAME_HINT }, format_field(),
+            { "key": "limit", "label": "Quota Size (optional)", "value": "", "units": ["MB", "GB", "TB"], "hint": LIMIT_HINT },
         ]),
         "Add",
     )
@@ -516,7 +546,7 @@ fn erase_dialog(state: &State, drive: &Drive) -> Value {
             size(drive.size),
         ),
         json!([
-            { "key": "names", "label": "Name", "value": first, "list": "Add another volume" },
+            { "key": "names", "label": "Name", "value": first, "list": "Add another volume", "hint": NAME_HINT },
             format_field(),
             { "key": "name", "label": format!("To confirm, type the name of the drive: {}", drive.name), "value": "", "must": drive.name },
         ]),
@@ -547,15 +577,25 @@ fn resize_dialog(drive: &Drive, index: usize) -> Value {
 }
 
 const CHECK: &str = "APFS Access looks for damage on the whole drive. It only looks and repairs nothing. The volumes are unmounted for the check and come back afterwards, so close files on them first.";
-const LIMIT: &str = "The volumes of a drive share its space. A limit keeps this one from using more than its part. Leave it empty for no limit.";
+const LIMIT: &str = "The volumes of a container share its space. A limit keeps this one from using more than its part.";
 
 fn check_fields() -> Value {
-    json!([{ "key": "files", "label": "Also read every file (takes much longer)", "check": true, "value": "" }])
+    let hint = "Finds files whose contents were damaged. It reads everything on the drive, which can take hours.";
+    json!([{ "key": "files", "label": "Also read every file (takes much longer)", "check": true, "value": "", "hint": hint }])
 }
 
 fn limit_fields(seen: u64) -> Value {
     let value = if seen > 0 { size(seen) } else { String::new() };
-    json!([{ "key": "limit", "label": "Quota Size", "value": value, "units": ["MB", "GB", "TB"] }])
+    json!([{ "key": "limit", "label": "Quota Size", "value": value, "units": ["MB", "GB", "TB"], "hint": LIMIT_HINT }])
+}
+
+/// What is known about an encrypted image file, which is no drive to the rest of the page.
+fn image_info(status: &StatusChangedPayload, device: &DeviceInventory) -> Value {
+    let id = &device.device.device_id;
+    let bytes = std::fs::metadata(id).map_or(0, |m| m.len());
+    let mut facts = vec![json!(["Type", "Encrypted Disk Image"]), json!(["File", id]), json!(["Size", format!("{} ({bytes} bytes)", size(bytes))])];
+    facts.extend(device.volumes.iter().flat_map(|v| view::details(Some(v), view::mount_of(status, &v.volume_id))));
+    json!({ "icon": "info", "title": device.device.display_name, "text": "", "facts": facts, "fields": [], "confirm": null, "close": "Done" })
 }
 
 /// Everything known about the selected drive, container (by its id) or volume.
@@ -577,6 +617,8 @@ fn info_dialog(status: &StatusChangedPayload, drive: &Drive, key: &str) -> Value
     facts.extend([("Partition map", map.to_string()), ("Serial number", drive.serial.clone()), ("Device", drive.id.clone())]);
     let facts: Vec<Value> = facts.into_iter().filter(|(_, value)| !value.is_empty()).map(|(label, value)| json!([label, value])).collect();
     let known = view::devices(status).iter().flat_map(|d| &d.volumes).find(|v| v.volume_id == key);
+    // An encrypted volume is in no container that can be read.
+    let name = known.filter(|_| container.is_none()).map_or(name, |v| &v.volume_name);
     let facts: Vec<Value> = facts.into_iter().chain(known.map(|v| view::details(Some(v), view::mount_of(status, key))).unwrap_or_default()).collect();
     json!({ "icon": "info", "title": name, "text": "", "facts": facts, "fields": [], "confirm": null, "close": "Done" })
 }
@@ -630,7 +672,16 @@ impl App {
             _ => {}
         }
         let drive = lock(&self.state).drives.iter().find(|d| d.id == id).cloned();
-        let Some(drive) = drive else { return self.note("This drive is no longer connected.") };
+        if verb == "drive-info" && drive.is_none() {
+            let info = {
+                let status = &lock(&self.state).status;
+                view::devices(status).iter().find(|d| d.device.device_id == id).map(|device| image_info(status, device))
+            };
+            if let Some(info) = info {
+                return self.ask(info, None);
+            }
+        }
+        let Some(drive) = drive else { return self.refuse("This drive is no longer connected.") };
         let (id, title, stamp) = (drive.id.clone(), drive.name.clone(), drive.stamp.clone());
         let ask = |dialog, question| self.ask(dialog, Some(Question::Drive(question)));
         match verb {
@@ -679,11 +730,23 @@ impl App {
     /// A request that is answered at once.
     fn carry_out(self: &Arc<Self>, request: DrivesRequest) {
         let app = self.clone();
-        std::thread::spawn(move || app.manage(request));
+        caller::spawn(move || {
+            let done = app.manage(request);
+            caller::answer(|| AppAnswer::of(done));
+        });
     }
 
     /// Longer work, which the open sheet then follows.
     fn begin(self: &Arc<Self>, drive: String, name: String, kind: JobKind, request: DrivesRequest) {
+        if caller::is_command() {
+            // The page of the drive shows what is going on; a command needs no sheet.
+            self.change(|_| {});
+            let app = self.clone();
+            return caller::spawn(move || {
+                let done = app.manage(request).and_then(|_| app.service.wait_for_work(&drive));
+                caller::answer(|| AppAnswer::of(done));
+            });
+        }
         self.change(|state| {
             state.dialog = None;
             state.sheet = Some(Sheet { drive, kind, name, is_started: false, refusal: None });
@@ -703,7 +766,7 @@ impl App {
 
     /// `rows` are the snapshots there are; the field below them takes a new one.
     pub(crate) fn ask_snapshot(&self, volume: &str, name: &str, text: &str, rows: Vec<Value>, new_name: &str) {
-        let fields = json!([{ "key": "name", "label": "Name of a new snapshot", "value": new_name }]);
+        let fields = json!([{ "key": "name", "label": "Name of a new snapshot", "value": new_name, "hint": "So that you find the right one later" }]);
         let mut sheet = dialog("snapshot", format!("Snapshots of “{name}”"), text.into(), fields, "Take Snapshot");
         (sheet["rows"], sheet["close"]) = (json!(rows), json!("Done"));
         self.ask(sheet, Some(Question::Drive(DriveQuestion::AddSnapshot { volume: volume.into() })));
@@ -716,9 +779,9 @@ impl App {
     }
 
     pub(crate) fn ask_name(&self, volume: &str, name: &str) {
-        let fields = json!([{ "key": "name", "label": "Name", "value": name }]);
+        let fields = json!([{ "key": "name", "label": "Name", "value": name, "hint": "Shown in File Explorer and on a Mac" }]);
         let rename = DriveQuestion::Rename { volume: volume.into() };
-        let sheet = dialog("rename", format!("Rename “{name}”?"), "The new name also shows on a Mac.".into(), fields, "Rename");
+        let sheet = dialog("rename", format!("Rename “{name}”?"), "The files on it stay as they are.".into(), fields, "Rename");
         self.ask(sheet, Some(Question::Drive(rename)));
     }
 
@@ -867,7 +930,8 @@ mod tests {
         assert_eq!((&node["heading"], node["cards"].as_array().unwrap().len()), (&json!("Disk images"), 2));
         let locked = node["cards"].as_array().unwrap().iter().find(|c| c["stateText"] == "Locked").expect("one is locked");
         assert_eq!((&locked["menu"][0]["label"], &locked["locks"]), (&json!("Remove from this list"), &json!(true)));
-        assert!(node["tools"].as_array().unwrap().iter().all(|t| t["reason"].is_string()));
+        assert!(node["tools"].as_array().unwrap().iter().all(|t| t["reason"].is_string() != (t["label"] == "Info")));
+        assert!(node["ejectId"].is_string(), "it is mounted");
     }
 
     #[test]
@@ -882,6 +946,8 @@ mod tests {
         let volume = &node["children"][0];
         assert_eq!((&node["holds"], &volume["name"], volume["cards"].as_array().unwrap().len()), (&json!("ENCRYPTED"), &json!("Secret"), 1));
         assert!(!node["facts"].to_string().contains("Used by APFS"));
+        assert!(named(volume, "Info")["id"].is_string() && named(volume, "Check")["id"].is_null());
+        assert_eq!(info_dialog(&state.status, &state.drives[0], "s")["title"], "Secret");
         assert!(named(node, "Erase")["id"].is_string() && named(node, "Resize")["reason"] == ONLY_READ);
         assert!(erase_dialog(&state, &state.drives[0])["text"].to_string().contains("Secret: an encrypted volume"));
     }
@@ -893,13 +959,35 @@ mod tests {
     }
 
     #[test]
+    fn every_button_has_a_command() {
+        let busy = Drive { job: Some(Job { is_running: true, can_cancel: true, ..Job::default() }), ..drive() };
+        let mut pages = vec![view::tests::busy_page()];
+        for drive in [drive(), busy] {
+            let mut state = view::tests::state_with(vec![drive.clone()]);
+            let sheet = |is_started| Sheet { drive: drive.id.clone(), kind: JobKind::Check, name: "x".into(), is_started, refusal: None };
+            for sheet in [None, Some(sheet(true)), Some(sheet(false))] {
+                state.sheet = sheet;
+                pages.push(view::page(&state));
+            }
+        }
+        let mut verbs: Vec<String> = pages.iter().flat_map(view::ids).collect();
+        verbs.extend(view::tray_ids(&view::tray_menu(&view::tests::state_with(vec![drive()]))));
+        verbs.iter_mut().for_each(|id| *id = id.split(view::PART).next().unwrap().to_string());
+        verbs.sort();
+        verbs.dedup();
+        assert!(verbs.len() > 20, "{verbs:?}");
+        let missing: Vec<_> = verbs.iter().filter(|verb| !apfs_ipc::app::COMMANDS.iter().any(|(button, _)| button == verb)).collect();
+        assert!(missing.is_empty(), "no command does what these buttons do: {missing:?}");
+    }
+
+    #[test]
     fn a_button_works_or_says_why_not() {
         let node = &tree(&[drive()])[0];
         let (container, volume) = (&node["children"][0], &node["children"][0]["children"][0]);
         let works = |node: &Value, label: &str| named(node, label)["id"].is_string();
         for (label, wanted) in [
-            ("Add Volume", [true; 3]), ("Delete Volume", [false, false, true]), ("Erase", [true, false, false]), ("Resize", [true, true, false]), ("Rename", [false, false, true]),
-            ("Size Limit", [false, false, true]), ("Snapshots", [false, false, true]), ("Check", [true; 3]), ("Info", [true; 3]),
+            ("Add Volume", [false, true, false]), ("Delete Volume", [false, false, true]), ("Erase", [true, false, false]), ("Resize", [false, true, false]), ("Rename", [false, false, true]),
+            ("Size Limit", [false, false, true]), ("Snapshots", [false, false, true]), ("Check", [true, false, false]), ("Info", [true; 3]),
         ] {
             let nodes = [node, container, volume];
             assert_eq!(nodes.map(|n| works(n, label)), wanted, "{label}");
@@ -908,11 +996,16 @@ mod tests {
         // The volumes are on the page of their drive, their container and their own.
         assert_eq!([node, container, volume].map(|n| n["cards"].as_array().unwrap().len()), [2, 2, 1]);
         let labels = |n: &Value| n["actions"].as_array().unwrap().iter().map(|a| a["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert_eq!([node, container].map(labels), [Vec::<String>::new(), vec![]], "one volume has its own button");
+        assert_eq!([node, container].map(labels), [vec!["Mount all".to_string(), "Eject drive".into()], vec!["Mount all".to_string(), "Eject container".into()]]);
+        assert!([node, container, volume].iter().all(|n| n["ejectId"].is_string()), "each can be ejected in the list");
         let mut both = drive();
         both.containers[0].volumes[1].mount_point = Some("F:\\".into());
         let both = &tree(&[both])[0];
-        assert_eq!([both, &both["children"][0]].map(labels), [vec!["Eject drive".to_string()], vec!["Eject all".to_string()]]);
+        assert_eq!([both, &both["children"][0]].map(labels), [vec!["Eject drive".to_string()], vec!["Eject container".to_string()]]);
+        let mut none = drive();
+        none.containers[0].volumes[0].mount_point = None;
+        let none = &tree(&[none])[0];
+        assert!(labels(none) == ["Mount all"] && none["ejectId"].is_null() && none["children"][0]["ejectId"].is_null());
         assert!(volume["openId"].is_string() && volume["ejectId"].is_string() && container["children"][1]["openId"].is_null());
         let kept = &tree(&[Drive { protection: Some("Windows runs from this disk.".into()), ..drive() }])[0];
         assert!(!works(kept, "Erase") && !works(kept, "Resize") && !works(kept, "Check") && kept["isGrey"] == true);
@@ -922,7 +1015,7 @@ mod tests {
         let alone = &tree(&[alone])[0];
         assert!(!works(&alone["children"][0]["children"][0], "Delete Volume"), "the last volume stays");
         for label in ["Rename", "Size Limit", "Snapshots"] {
-            assert!(works(alone, label) && works(&alone["children"][0], label), "{label} is about the only volume");
+            assert!(!works(alone, label) && !works(&alone["children"][0], label), "{label} is only on the page of a volume, also when there is one");
         }
         let text = erase_dialog(&view::tests::state_with(vec![drive()]), &drive())["text"].to_string();
         assert!(text.contains("Work (E:): 40.0 GB") && text.contains("EFI: a part of 1.0 GB") && !text.contains("APFS: a part"));
@@ -1003,7 +1096,12 @@ mod tests {
                 shown["close"] = json!("Cancel");
             }
         }
-        let samples = json!({ "drives": tree(&[samsung, test, windows, image]), "dialogs": dialogs });
+        let page = view::page(&view::tests::state_with(vec![samsung.clone()]));
+        dialogs["report"] = json!({
+            "id": "report", "title": "Copy this problem report?", "text": "This is all that is copied.", "report": "APFS Access 2.0.1\nWindows 11\n\nDrive 1: USB, 128 GB", "fields": [],
+            "confirm": "Copy", "close": "Cancel", "danger": false,
+        });
+        let samples = json!({ "drives": tree(&[samsung, test, windows, image]), "dialogs": dialogs, "settings": page["settings"], "diskImages": page["diskImages"], "footer": page["footer"] });
         let text = format!("// Made by a test of src/drives.rs, for the preview only.\nwindow.apfsSamples = {};\n", serde_json::to_string_pretty(&samples).unwrap());
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/preview-drives.js"), text).unwrap();
     }

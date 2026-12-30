@@ -7,11 +7,13 @@ window.apfsSamples = {
       "danger": false,
       "fields": [
         {
+          "hint": "Shown in File Explorer and on a Mac. You can change it later.",
           "key": "name",
           "label": "Name",
           "value": "Untitled"
         },
         {
+          "hint": "APFS is right for almost everybody. With Case-sensitive, “Photo” and “photo” can be two different files.",
           "key": "case",
           "label": "Format",
           "options": [
@@ -27,6 +29,7 @@ window.apfsSamples = {
           "value": ""
         },
         {
+          "hint": "Leave empty for no limit. The volume can then use all the free space in the container, which it shares with the other volumes.",
           "key": "limit",
           "label": "Quota Size (optional)",
           "units": [
@@ -86,6 +89,7 @@ window.apfsSamples = {
       "fields": [
         {
           "check": true,
+          "hint": "Finds files whose contents were damaged. It reads everything on the drive, which can take hours.",
           "key": "files",
           "label": "Also read every file (takes much longer)",
           "value": ""
@@ -121,12 +125,14 @@ window.apfsSamples = {
       "danger": true,
       "fields": [
         {
+          "hint": "Shown in File Explorer and on a Mac. You can change it later.",
           "key": "names",
           "label": "Name",
           "list": "Add another volume",
           "value": "Work"
         },
         {
+          "hint": "APFS is right for almost everybody. With Case-sensitive, “Photo” and “photo” can be two different files.",
           "key": "case",
           "label": "Format",
           "options": [
@@ -292,6 +298,7 @@ window.apfsSamples = {
       "danger": false,
       "fields": [
         {
+          "hint": "Leave empty for no limit. The volume can then use all the free space in the container, which it shares with the other volumes.",
           "key": "limit",
           "label": "Quota Size",
           "units": [
@@ -305,8 +312,18 @@ window.apfsSamples = {
       "icon": "limit",
       "id": "limit",
       "stays": false,
-      "text": "The volumes of a drive share its space. A limit keeps this one from using more than its part. Leave it empty for no limit.",
+      "text": "The volumes of a container share its space. A limit keeps this one from using more than its part.",
       "title": "Size limit of “Photos”"
+    },
+    "report": {
+      "close": "Cancel",
+      "confirm": "Copy",
+      "danger": false,
+      "fields": [],
+      "id": "report",
+      "report": "APFS Access 2.0.1\nWindows 11\n\nDrive 1: USB, 128 GB",
+      "text": "This is all that is copied.",
+      "title": "Copy this problem report?"
     },
     "resize": {
       "close": "Cancel",
@@ -423,6 +440,7 @@ window.apfsSamples = {
       "danger": false,
       "fields": [
         {
+          "hint": "The one that was set on the Mac",
           "key": "password",
           "label": "Password",
           "secret": true,
@@ -430,17 +448,30 @@ window.apfsSamples = {
         }
       ],
       "id": "unlock",
-      "text": "The password is only used to open the image. It is not saved.",
+      "text": "The password is only used to open it. It is not saved.",
       "title": "Unlock Secret.dmg"
     }
   },
+  "diskImages": [
+    {
+      "disabled": false,
+      "id": "open-image",
+      "label": "Open encrypted image…",
+      "tip": "Choose an image file from a Mac that is locked with a password"
+    }
+  ],
   "drives": [
     {
       "actions": [
         {
+          "id": "mount-all\u001f\\\\.\\PhysicalDrive2",
+          "label": "Mount all",
+          "tooltip": "Mounts every volume here that is not mounted yet"
+        },
+        {
           "id": "eject-device\u001f\\\\.\\PhysicalDrive2",
           "label": "Eject drive",
-          "tooltip": "Finish saving and disconnect every volume so you can unplug the drive"
+          "tooltip": "Finishes saving and disconnects every volume, so that you can unplug the drive"
         }
       ],
       "bar": [
@@ -475,17 +506,14 @@ window.apfsSamples = {
             {
               "disabled": false,
               "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fWork",
-              "label": "Mount again read-only"
-            },
-            {
-              "disabled": false,
-              "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fWork",
-              "label": "Fix"
+              "label": "Mount again read-only",
+              "tip": "Protects the files from being changed until you allow it again"
             },
             {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
-              "label": "Change drive letter…"
+              "label": "Change drive letter…",
+              "tip": "The letter this volume gets in File Explorer"
             }
           ],
           "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fWork",
@@ -507,17 +535,14 @@ window.apfsSamples = {
             {
               "disabled": false,
               "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-              "label": "Mount again read-only"
-            },
-            {
-              "disabled": false,
-              "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-              "label": "Fix"
+              "label": "Mount again read-only",
+              "tip": "Protects the files from being changed until you allow it again"
             },
             {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-              "label": "Change drive letter…"
+              "label": "Change drive letter…",
+              "tip": "The letter this volume gets in File Explorer"
             }
           ],
           "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
@@ -539,12 +564,14 @@ window.apfsSamples = {
             {
               "disabled": false,
               "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-              "label": "Mount read-only"
+              "label": "Mount read-only",
+              "tip": "Files can be opened and copied, but not changed"
             },
             {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-              "label": "Change drive letter…"
+              "label": "Change drive letter…",
+              "tip": "The letter this volume gets in File Explorer"
             }
           ],
           "openId": null,
@@ -552,7 +579,8 @@ window.apfsSamples = {
           "primary": {
             "accent": true,
             "id": "mount\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-            "label": "Mount"
+            "label": "Mount",
+            "tooltip": "Makes the files available in File Explorer"
           },
           "reconnecting": false,
           "space": null,
@@ -565,9 +593,14 @@ window.apfsSamples = {
         {
           "actions": [
             {
+              "id": "mount-all\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
+              "label": "Mount all",
+              "tooltip": "Mounts every volume here that is not mounted yet"
+            },
+            {
               "id": "eject-all\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-              "label": "Eject all",
-              "tooltip": "Finish saving and disconnect every volume in this container"
+              "label": "Eject container",
+              "tooltip": "Finishes saving and disconnects every volume in this container"
             }
           ],
           "bar": [
@@ -614,17 +647,14 @@ window.apfsSamples = {
                 {
                   "disabled": false,
                   "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Mount again read-only"
-                },
-                {
-                  "disabled": false,
-                  "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Fix"
+                  "label": "Mount again read-only",
+                  "tip": "Protects the files from being changed until you allow it again"
                 },
                 {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Change drive letter…"
+                  "label": "Change drive letter…",
+                  "tip": "The letter this volume gets in File Explorer"
                 }
               ],
               "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fWork",
@@ -646,17 +676,14 @@ window.apfsSamples = {
                 {
                   "disabled": false,
                   "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Mount again read-only"
-                },
-                {
-                  "disabled": false,
-                  "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Fix"
+                  "label": "Mount again read-only",
+                  "tip": "Protects the files from being changed until you allow it again"
                 },
                 {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Change drive letter…"
+                  "label": "Change drive letter…",
+                  "tip": "The letter this volume gets in File Explorer"
                 }
               ],
               "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
@@ -678,12 +705,14 @@ window.apfsSamples = {
                 {
                   "disabled": false,
                   "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Mount read-only"
+                  "label": "Mount read-only",
+                  "tip": "Files can be opened and copied, but not changed"
                 },
                 {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Change drive letter…"
+                  "label": "Change drive letter…",
+                  "tip": "The letter this volume gets in File Explorer"
                 }
               ],
               "openId": null,
@@ -691,7 +720,8 @@ window.apfsSamples = {
               "primary": {
                 "accent": true,
                 "id": "mount\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                "label": "Mount"
+                "label": "Mount",
+                "tooltip": "Makes the files available in File Explorer"
               },
               "reconnecting": false,
               "space": null,
@@ -741,17 +771,14 @@ window.apfsSamples = {
                     {
                       "disabled": false,
                       "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                      "label": "Mount again read-only"
-                    },
-                    {
-                      "disabled": false,
-                      "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                      "label": "Fix"
+                      "label": "Mount again read-only",
+                      "tip": "Protects the files from being changed until you allow it again"
                     },
                     {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                      "label": "Change drive letter…"
+                      "label": "Change drive letter…",
+                      "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
                   "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fWork",
@@ -814,13 +841,14 @@ window.apfsSamples = {
               "tools": [
                 {
                   "icon": "add",
-                  "id": "drive-add\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-                  "label": "Add Volume"
+                  "label": "Add Volume",
+                  "reason": "Select a container first."
                 },
                 {
                   "icon": "delete",
                   "id": "drive-delete\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Delete Volume"
+                  "label": "Delete Volume",
+                  "tip": "Deletes this volume and everything on it. It asks first."
                 },
                 {
                   "icon": "erase",
@@ -835,27 +863,31 @@ window.apfsSamples = {
                 {
                   "icon": "rename",
                   "id": "rename\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Rename"
+                  "label": "Rename",
+                  "tip": "Gives this volume another name"
                 },
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Size Limit"
+                  "label": "Size Limit",
+                  "tip": "Sets how much space this volume may use at most"
                 },
                 {
                   "icon": "snapshot",
                   "id": "snapshots\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Snapshots"
+                  "label": "Snapshots",
+                  "tip": "Keeps all files as they are now, to look at them later"
                 },
                 {
                   "icon": "check",
-                  "id": "drive-check\u001f\\\\.\\PhysicalDrive2",
-                  "label": "Check"
+                  "label": "Check",
+                  "reason": "Check looks at the whole drive. Select the drive first."
                 },
                 {
                   "icon": "info",
                   "id": "drive-info\u001f\\\\.\\PhysicalDrive2\u001fWork",
-                  "label": "Info"
+                  "label": "Info",
+                  "tip": "Shows everything that is known about it"
                 }
               ]
             },
@@ -899,17 +931,14 @@ window.apfsSamples = {
                     {
                       "disabled": false,
                       "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                      "label": "Mount again read-only"
-                    },
-                    {
-                      "disabled": false,
-                      "id": "fix\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                      "label": "Fix"
+                      "label": "Mount again read-only",
+                      "tip": "Protects the files from being changed until you allow it again"
                     },
                     {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                      "label": "Change drive letter…"
+                      "label": "Change drive letter…",
+                      "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
                   "openId": "open\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
@@ -972,13 +1001,14 @@ window.apfsSamples = {
               "tools": [
                 {
                   "icon": "add",
-                  "id": "drive-add\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-                  "label": "Add Volume"
+                  "label": "Add Volume",
+                  "reason": "Select a container first."
                 },
                 {
                   "icon": "delete",
                   "id": "drive-delete\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Delete Volume"
+                  "label": "Delete Volume",
+                  "tip": "Deletes this volume and everything on it. It asks first."
                 },
                 {
                   "icon": "erase",
@@ -993,27 +1023,31 @@ window.apfsSamples = {
                 {
                   "icon": "rename",
                   "id": "rename\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Rename"
+                  "label": "Rename",
+                  "tip": "Gives this volume another name"
                 },
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Size Limit"
+                  "label": "Size Limit",
+                  "tip": "Sets how much space this volume may use at most"
                 },
                 {
                   "icon": "snapshot",
                   "id": "snapshots\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Snapshots"
+                  "label": "Snapshots",
+                  "tip": "Keeps all files as they are now, to look at them later"
                 },
                 {
                   "icon": "check",
-                  "id": "drive-check\u001f\\\\.\\PhysicalDrive2",
-                  "label": "Check"
+                  "label": "Check",
+                  "reason": "Check looks at the whole drive. Select the drive first."
                 },
                 {
                   "icon": "info",
                   "id": "drive-info\u001f\\\\.\\PhysicalDrive2\u001fPhotos",
-                  "label": "Info"
+                  "label": "Info",
+                  "tip": "Shows everything that is known about it"
                 }
               ]
             },
@@ -1057,12 +1091,14 @@ window.apfsSamples = {
                     {
                       "disabled": false,
                       "id": "mount-ro\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                      "label": "Mount read-only"
+                      "label": "Mount read-only",
+                      "tip": "Files can be opened and copied, but not changed"
                     },
                     {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                      "label": "Change drive letter…"
+                      "label": "Change drive letter…",
+                      "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
                   "openId": null,
@@ -1070,7 +1106,8 @@ window.apfsSamples = {
                   "primary": {
                     "accent": true,
                     "id": "mount\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                    "label": "Mount"
+                    "label": "Mount",
+                    "tooltip": "Makes the files available in File Explorer"
                   },
                   "reconnecting": false,
                   "space": null,
@@ -1129,13 +1166,14 @@ window.apfsSamples = {
               "tools": [
                 {
                   "icon": "add",
-                  "id": "drive-add\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-                  "label": "Add Volume"
+                  "label": "Add Volume",
+                  "reason": "Select a container first."
                 },
                 {
                   "icon": "delete",
                   "id": "drive-delete\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Delete Volume"
+                  "label": "Delete Volume",
+                  "tip": "Deletes this volume and everything on it. It asks first."
                 },
                 {
                   "icon": "erase",
@@ -1150,32 +1188,37 @@ window.apfsSamples = {
                 {
                   "icon": "rename",
                   "id": "rename\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Rename"
+                  "label": "Rename",
+                  "tip": "Gives this volume another name"
                 },
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Size Limit"
+                  "label": "Size Limit",
+                  "tip": "Sets how much space this volume may use at most"
                 },
                 {
                   "icon": "snapshot",
                   "id": "snapshots\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Snapshots"
+                  "label": "Snapshots",
+                  "tip": "Keeps all files as they are now, to look at them later"
                 },
                 {
                   "icon": "check",
-                  "id": "drive-check\u001f\\\\.\\PhysicalDrive2",
-                  "label": "Check"
+                  "label": "Check",
+                  "reason": "Check looks at the whole drive. Select the drive first."
                 },
                 {
                   "icon": "info",
                   "id": "drive-info\u001f\\\\.\\PhysicalDrive2\u001fTime Machine",
-                  "label": "Info"
+                  "label": "Info",
+                  "tip": "Shows everything that is known about it"
                 }
               ]
             }
           ],
           "drive": "\\\\.\\PhysicalDrive2",
+          "ejectId": "eject-all\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
           "facts": [
             [
               "Type",
@@ -1222,7 +1265,8 @@ window.apfsSamples = {
             {
               "icon": "add",
               "id": "drive-add\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-              "label": "Add Volume"
+              "label": "Add Volume",
+              "tip": "Makes another volume, which shares the space of this container"
             },
             {
               "icon": "delete",
@@ -1237,17 +1281,18 @@ window.apfsSamples = {
             {
               "icon": "resize",
               "id": "drive-resize\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-              "label": "Resize"
+              "label": "Resize",
+              "tip": "Makes this container larger or smaller. All files stay."
             },
             {
               "icon": "rename",
               "label": "Rename",
-              "reason": "Select a volume first."
+              "reason": "A container has no name. Select a volume to rename it."
             },
             {
               "icon": "limit",
               "label": "Size Limit",
-              "reason": "Select a volume first."
+              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -1256,13 +1301,14 @@ window.apfsSamples = {
             },
             {
               "icon": "check",
-              "id": "drive-check\u001f\\\\.\\PhysicalDrive2",
-              "label": "Check"
+              "label": "Check",
+              "reason": "Check looks at the whole drive. Select the drive first."
             },
             {
               "icon": "info",
               "id": "drive-info\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-              "label": "Info"
+              "label": "Info",
+              "tip": "Shows everything that is known about it"
             }
           ]
         }
@@ -1311,8 +1357,8 @@ window.apfsSamples = {
       "tools": [
         {
           "icon": "add",
-          "id": "drive-add\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-          "label": "Add Volume"
+          "label": "Add Volume",
+          "reason": "Select a container first."
         },
         {
           "icon": "delete",
@@ -1322,12 +1368,13 @@ window.apfsSamples = {
         {
           "icon": "erase",
           "id": "drive-erase\u001f\\\\.\\PhysicalDrive2",
-          "label": "Erase"
+          "label": "Erase",
+          "tip": "Deletes everything on this drive and sets it up again. It asks first."
         },
         {
           "icon": "resize",
-          "id": "drive-resize\u001f\\\\.\\PhysicalDrive2\u001f11111111-aaaa",
-          "label": "Resize"
+          "label": "Resize",
+          "reason": "Select a container first."
         },
         {
           "icon": "rename",
@@ -1347,12 +1394,14 @@ window.apfsSamples = {
         {
           "icon": "check",
           "id": "drive-check\u001f\\\\.\\PhysicalDrive2",
-          "label": "Check"
+          "label": "Check",
+          "tip": "Looks for damage on this drive. It changes and repairs nothing."
         },
         {
           "icon": "info",
           "id": "drive-info\u001f\\\\.\\PhysicalDrive2\u001f",
-          "label": "Info"
+          "label": "Info",
+          "tip": "Shows everything that is known about it"
         }
       ]
     },
@@ -1361,7 +1410,7 @@ window.apfsSamples = {
         {
           "id": "eject-device\u001f\\\\.\\PhysicalDrive3",
           "label": "Eject drive",
-          "tooltip": "Finish saving and disconnect every volume so you can unplug the drive"
+          "tooltip": "Finishes saving and disconnects every volume, so that you can unplug the drive"
         }
       ],
       "bar": [
@@ -1390,17 +1439,14 @@ window.apfsSamples = {
             {
               "disabled": false,
               "id": "mount-ro\u001f\\\\.\\PhysicalDrive3\u001fTest",
-              "label": "Mount again read-only"
-            },
-            {
-              "disabled": false,
-              "id": "fix\u001f\\\\.\\PhysicalDrive3\u001fTest",
-              "label": "Fix"
+              "label": "Mount again read-only",
+              "tip": "Protects the files from being changed until you allow it again"
             },
             {
               "disabled": true,
               "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
-              "label": "Change drive letter…"
+              "label": "Change drive letter…",
+              "tip": "The letter this volume gets in File Explorer"
             }
           ],
           "openId": "open\u001f\\\\.\\PhysicalDrive3\u001fTest",
@@ -1415,7 +1461,13 @@ window.apfsSamples = {
       ],
       "children": [
         {
-          "actions": [],
+          "actions": [
+            {
+              "id": "eject-all\u001f\\\\.\\PhysicalDrive3\u001f2222",
+              "label": "Eject container",
+              "tooltip": "Finishes saving and disconnects every volume in this container"
+            }
+          ],
           "bar": [
             [
               "other",
@@ -1442,17 +1494,14 @@ window.apfsSamples = {
                 {
                   "disabled": false,
                   "id": "mount-ro\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Mount again read-only"
-                },
-                {
-                  "disabled": false,
-                  "id": "fix\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Fix"
+                  "label": "Mount again read-only",
+                  "tip": "Protects the files from being changed until you allow it again"
                 },
                 {
                   "disabled": true,
                   "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Change drive letter…"
+                  "label": "Change drive letter…",
+                  "tip": "The letter this volume gets in File Explorer"
                 }
               ],
               "openId": "open\u001f\\\\.\\PhysicalDrive3\u001fTest",
@@ -1494,17 +1543,14 @@ window.apfsSamples = {
                     {
                       "disabled": false,
                       "id": "mount-ro\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                      "label": "Mount again read-only"
-                    },
-                    {
-                      "disabled": false,
-                      "id": "fix\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                      "label": "Fix"
+                      "label": "Mount again read-only",
+                      "tip": "Protects the files from being changed until you allow it again"
                     },
                     {
                       "disabled": true,
                       "id": "letter\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                      "label": "Change drive letter…"
+                      "label": "Change drive letter…",
+                      "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
                   "openId": "open\u001f\\\\.\\PhysicalDrive3\u001fTest",
@@ -1567,8 +1613,8 @@ window.apfsSamples = {
               "tools": [
                 {
                   "icon": "add",
-                  "id": "drive-add\u001f\\\\.\\PhysicalDrive3\u001f2222",
-                  "label": "Add Volume"
+                  "label": "Add Volume",
+                  "reason": "Select a container first."
                 },
                 {
                   "icon": "delete",
@@ -1588,32 +1634,37 @@ window.apfsSamples = {
                 {
                   "icon": "rename",
                   "id": "rename\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Rename"
+                  "label": "Rename",
+                  "tip": "Gives this volume another name"
                 },
                 {
                   "icon": "limit",
                   "id": "limit\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Size Limit"
+                  "label": "Size Limit",
+                  "tip": "Sets how much space this volume may use at most"
                 },
                 {
                   "icon": "snapshot",
                   "id": "snapshots\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Snapshots"
+                  "label": "Snapshots",
+                  "tip": "Keeps all files as they are now, to look at them later"
                 },
                 {
                   "icon": "check",
-                  "id": "drive-check\u001f\\\\.\\PhysicalDrive3",
-                  "label": "Check"
+                  "label": "Check",
+                  "reason": "Check looks at the whole drive. Select the drive first."
                 },
                 {
                   "icon": "info",
                   "id": "drive-info\u001f\\\\.\\PhysicalDrive3\u001fTest",
-                  "label": "Info"
+                  "label": "Info",
+                  "tip": "Shows everything that is known about it"
                 }
               ]
             }
           ],
           "drive": "\\\\.\\PhysicalDrive3",
+          "ejectId": "eject-all\u001f\\\\.\\PhysicalDrive3\u001f2222",
           "facts": [
             [
               "Type",
@@ -1660,7 +1711,8 @@ window.apfsSamples = {
             {
               "icon": "add",
               "id": "drive-add\u001f\\\\.\\PhysicalDrive3\u001f2222",
-              "label": "Add Volume"
+              "label": "Add Volume",
+              "tip": "Makes another volume, which shares the space of this container"
             },
             {
               "icon": "delete",
@@ -1675,17 +1727,18 @@ window.apfsSamples = {
             {
               "icon": "resize",
               "id": "drive-resize\u001f\\\\.\\PhysicalDrive3\u001f2222",
-              "label": "Resize"
+              "label": "Resize",
+              "tip": "Makes this container larger or smaller. All files stay."
             },
             {
               "icon": "rename",
               "label": "Rename",
-              "reason": "Select a volume first."
+              "reason": "A container has no name. Select a volume to rename it."
             },
             {
               "icon": "limit",
               "label": "Size Limit",
-              "reason": "Select a volume first."
+              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -1694,13 +1747,14 @@ window.apfsSamples = {
             },
             {
               "icon": "check",
-              "id": "drive-check\u001f\\\\.\\PhysicalDrive3",
-              "label": "Check"
+              "label": "Check",
+              "reason": "Check looks at the whole drive. Select the drive first."
             },
             {
               "icon": "info",
               "id": "drive-info\u001f\\\\.\\PhysicalDrive3\u001f2222",
-              "label": "Info"
+              "label": "Info",
+              "tip": "Shows everything that is known about it"
             }
           ]
         }
@@ -1749,8 +1803,8 @@ window.apfsSamples = {
       "tools": [
         {
           "icon": "add",
-          "id": "drive-add\u001f\\\\.\\PhysicalDrive3\u001f2222",
-          "label": "Add Volume"
+          "label": "Add Volume",
+          "reason": "Select a container first."
         },
         {
           "icon": "delete",
@@ -1760,12 +1814,13 @@ window.apfsSamples = {
         {
           "icon": "erase",
           "id": "drive-erase\u001f\\\\.\\PhysicalDrive3",
-          "label": "Erase"
+          "label": "Erase",
+          "tip": "Deletes everything on this drive and sets it up again. It asks first."
         },
         {
           "icon": "resize",
-          "id": "drive-resize\u001f\\\\.\\PhysicalDrive3\u001f2222",
-          "label": "Resize"
+          "label": "Resize",
+          "reason": "Select a container first."
         },
         {
           "icon": "rename",
@@ -1785,12 +1840,14 @@ window.apfsSamples = {
         {
           "icon": "check",
           "id": "drive-check\u001f\\\\.\\PhysicalDrive3",
-          "label": "Check"
+          "label": "Check",
+          "tip": "Looks for damage on this drive. It changes and repairs nothing."
         },
         {
           "icon": "info",
           "id": "drive-info\u001f\\\\.\\PhysicalDrive3\u001f",
-          "label": "Info"
+          "label": "Info",
+          "tip": "Shows everything that is known about it"
         }
       ]
     },
@@ -1864,12 +1921,12 @@ window.apfsSamples = {
         {
           "icon": "add",
           "label": "Add Volume",
-          "reason": "Windows runs from this disk, so it cannot be changed here."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "delete",
           "label": "Delete Volume",
-          "reason": "Select a volume first."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "erase",
@@ -1879,22 +1936,22 @@ window.apfsSamples = {
         {
           "icon": "resize",
           "label": "Resize",
-          "reason": "Windows runs from this disk, so it cannot be changed here."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "rename",
           "label": "Rename",
-          "reason": "Select a volume first."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "limit",
           "label": "Size Limit",
-          "reason": "Select a volume first."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "snapshot",
           "label": "Snapshots",
-          "reason": "Select a volume first."
+          "reason": "There is no APFS on this drive."
         },
         {
           "icon": "check",
@@ -1904,12 +1961,19 @@ window.apfsSamples = {
         {
           "icon": "info",
           "id": "drive-info\u001f\\\\.\\PhysicalDrive0\u001f",
-          "label": "Info"
+          "label": "Info",
+          "tip": "Shows everything that is known about it"
         }
       ]
     },
     {
-      "actions": [],
+      "actions": [
+        {
+          "id": "mount-all\u001fD:\\Images\\Backup.img",
+          "label": "Mount all",
+          "tooltip": "Mounts every volume here that is not mounted yet"
+        }
+      ],
       "bar": [
         [
           "v0",
@@ -1930,12 +1994,14 @@ window.apfsSamples = {
             {
               "disabled": false,
               "id": "mount-ro\u001fD:\\Images\\Backup.img\u001fBackup",
-              "label": "Mount read-only"
+              "label": "Mount read-only",
+              "tip": "Files can be opened and copied, but not changed"
             },
             {
               "disabled": true,
               "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
-              "label": "Change drive letter…"
+              "label": "Change drive letter…",
+              "tip": "The letter this volume gets in File Explorer"
             }
           ],
           "openId": null,
@@ -1943,7 +2009,8 @@ window.apfsSamples = {
           "primary": {
             "accent": true,
             "id": "mount\u001fD:\\Images\\Backup.img\u001fBackup",
-            "label": "Mount"
+            "label": "Mount",
+            "tooltip": "Makes the files available in File Explorer"
           },
           "reconnecting": false,
           "space": null,
@@ -1954,7 +2021,13 @@ window.apfsSamples = {
       ],
       "children": [
         {
-          "actions": [],
+          "actions": [
+            {
+              "id": "mount-all\u001fD:\\Images\\Backup.img\u001f3333",
+              "label": "Mount all",
+              "tooltip": "Mounts every volume here that is not mounted yet"
+            }
+          ],
           "bar": [
             [
               "v0",
@@ -1987,12 +2060,14 @@ window.apfsSamples = {
                 {
                   "disabled": false,
                   "id": "mount-ro\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Mount read-only"
+                  "label": "Mount read-only",
+                  "tip": "Files can be opened and copied, but not changed"
                 },
                 {
                   "disabled": true,
                   "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Change drive letter…"
+                  "label": "Change drive letter…",
+                  "tip": "The letter this volume gets in File Explorer"
                 }
               ],
               "openId": null,
@@ -2000,7 +2075,8 @@ window.apfsSamples = {
               "primary": {
                 "accent": true,
                 "id": "mount\u001fD:\\Images\\Backup.img\u001fBackup",
-                "label": "Mount"
+                "label": "Mount",
+                "tooltip": "Makes the files available in File Explorer"
               },
               "reconnecting": false,
               "space": null,
@@ -2044,12 +2120,14 @@ window.apfsSamples = {
                     {
                       "disabled": false,
                       "id": "mount-ro\u001fD:\\Images\\Backup.img\u001fBackup",
-                      "label": "Mount read-only"
+                      "label": "Mount read-only",
+                      "tip": "Files can be opened and copied, but not changed"
                     },
                     {
                       "disabled": true,
                       "id": "letter\u001fD:\\Images\\Backup.img\u001fBackup",
-                      "label": "Change drive letter…"
+                      "label": "Change drive letter…",
+                      "tip": "The letter this volume gets in File Explorer"
                     }
                   ],
                   "openId": null,
@@ -2057,7 +2135,8 @@ window.apfsSamples = {
                   "primary": {
                     "accent": true,
                     "id": "mount\u001fD:\\Images\\Backup.img\u001fBackup",
-                    "label": "Mount"
+                    "label": "Mount",
+                    "tooltip": "Makes the files available in File Explorer"
                   },
                   "reconnecting": false,
                   "space": null,
@@ -2116,8 +2195,8 @@ window.apfsSamples = {
               "tools": [
                 {
                   "icon": "add",
-                  "id": "drive-add\u001fD:\\Images\\Backup.img\u001f3333",
-                  "label": "Add Volume"
+                  "label": "Add Volume",
+                  "reason": "Select a container first."
                 },
                 {
                   "icon": "delete",
@@ -2137,32 +2216,37 @@ window.apfsSamples = {
                 {
                   "icon": "rename",
                   "id": "rename\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Rename"
+                  "label": "Rename",
+                  "tip": "Gives this volume another name"
                 },
                 {
                   "icon": "limit",
                   "id": "limit\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Size Limit"
+                  "label": "Size Limit",
+                  "tip": "Sets how much space this volume may use at most"
                 },
                 {
                   "icon": "snapshot",
                   "id": "snapshots\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Snapshots"
+                  "label": "Snapshots",
+                  "tip": "Keeps all files as they are now, to look at them later"
                 },
                 {
                   "icon": "check",
-                  "id": "drive-check\u001fD:\\Images\\Backup.img",
-                  "label": "Check"
+                  "label": "Check",
+                  "reason": "Check looks at the whole drive. Select the drive first."
                 },
                 {
                   "icon": "info",
                   "id": "drive-info\u001fD:\\Images\\Backup.img\u001fBackup",
-                  "label": "Info"
+                  "label": "Info",
+                  "tip": "Shows everything that is known about it"
                 }
               ]
             }
           ],
           "drive": "D:\\Images\\Backup.img",
+          "ejectId": null,
           "facts": [
             [
               "Type",
@@ -2209,7 +2293,8 @@ window.apfsSamples = {
             {
               "icon": "add",
               "id": "drive-add\u001fD:\\Images\\Backup.img\u001f3333",
-              "label": "Add Volume"
+              "label": "Add Volume",
+              "tip": "Makes another volume, which shares the space of this container"
             },
             {
               "icon": "delete",
@@ -2224,17 +2309,18 @@ window.apfsSamples = {
             {
               "icon": "resize",
               "id": "drive-resize\u001fD:\\Images\\Backup.img\u001f3333",
-              "label": "Resize"
+              "label": "Resize",
+              "tip": "Makes this container larger or smaller. All files stay."
             },
             {
               "icon": "rename",
               "label": "Rename",
-              "reason": "Select a volume first."
+              "reason": "A container has no name. Select a volume to rename it."
             },
             {
               "icon": "limit",
               "label": "Size Limit",
-              "reason": "Select a volume first."
+              "reason": "Resize changes the size of the container. A size limit is for one volume, so select that first."
             },
             {
               "icon": "snapshot",
@@ -2243,13 +2329,14 @@ window.apfsSamples = {
             },
             {
               "icon": "check",
-              "id": "drive-check\u001fD:\\Images\\Backup.img",
-              "label": "Check"
+              "label": "Check",
+              "reason": "Check looks at the whole drive. Select the drive first."
             },
             {
               "icon": "info",
               "id": "drive-info\u001fD:\\Images\\Backup.img\u001f3333",
-              "label": "Info"
+              "label": "Info",
+              "tip": "Shows everything that is known about it"
             }
           ]
         }
@@ -2298,8 +2385,8 @@ window.apfsSamples = {
       "tools": [
         {
           "icon": "add",
-          "id": "drive-add\u001fD:\\Images\\Backup.img\u001f3333",
-          "label": "Add Volume"
+          "label": "Add Volume",
+          "reason": "Select a container first."
         },
         {
           "icon": "delete",
@@ -2313,8 +2400,8 @@ window.apfsSamples = {
         },
         {
           "icon": "resize",
-          "id": "drive-resize\u001fD:\\Images\\Backup.img\u001f3333",
-          "label": "Resize"
+          "label": "Resize",
+          "reason": "Select a container first."
         },
         {
           "icon": "rename",
@@ -2334,14 +2421,90 @@ window.apfsSamples = {
         {
           "icon": "check",
           "id": "drive-check\u001fD:\\Images\\Backup.img",
-          "label": "Check"
+          "label": "Check",
+          "tip": "Looks for damage on this drive. It changes and repairs nothing."
         },
         {
           "icon": "info",
           "id": "drive-info\u001fD:\\Images\\Backup.img\u001f",
-          "label": "Info"
+          "label": "Info",
+          "tip": "Shows everything that is known about it"
         }
       ]
+    }
+  ],
+  "footer": "APFS Access 2.0.1",
+  "settings": [
+    {
+      "checked": false,
+      "id": "start-with-windows",
+      "label": "Start with Windows",
+      "tip": "Your drives are ready as soon as you sign in"
+    },
+    {
+      "checked": false,
+      "disabled": true,
+      "id": "start-minimized",
+      "label": "Start minimized to the tray",
+      "reason": "This only counts when APFS Access starts with Windows.",
+      "tip": "When it starts together with Windows, only the icon beside the clock appears"
+    },
+    {
+      "checked": true,
+      "id": "show-tips",
+      "label": "Show tips",
+      "tip": "Short explanations like this one"
+    },
+    {
+      "id": "theme",
+      "items": [
+        {
+          "checked": true,
+          "id": "theme-system",
+          "label": "Follow Windows"
+        },
+        {
+          "checked": false,
+          "id": "theme-light",
+          "label": "Light"
+        },
+        {
+          "checked": false,
+          "id": "theme-dark",
+          "label": "Dark"
+        }
+      ],
+      "label": "Theme"
+    },
+    {
+      "separator": true
+    },
+    {
+      "disabled": false,
+      "id": "report",
+      "label": "Copy problem report…",
+      "tip": "Shows the text first. It has no names or files in it, and nothing is sent."
+    },
+    {
+      "disabled": false,
+      "id": "open-github",
+      "label": "Open GitHub page",
+      "tip": "Opens your browser: news, help and problem reports"
+    },
+    {
+      "disabled": false,
+      "id": "check-update",
+      "label": "Check for updates",
+      "tip": "Only looks for a newer version. You decide when it is installed."
+    },
+    {
+      "separator": true
+    },
+    {
+      "disabled": false,
+      "id": "quit",
+      "label": "Quit APFS Access",
+      "tip": "Ejects all APFS volumes safely first"
     }
   ]
 };

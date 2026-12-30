@@ -32,6 +32,10 @@ recordings are gone.
 
 `snapshots browse` opens snapshots of real drives too (`--drive NUMBER`); 27 help and usage recordings show it.
 
+Version 2.0.1 gave the command line the rest of what the window can do (`eject-all`, `mount-all`, `images`, `settings`,
+`update`, `report`, `window`) and `--force` for commands that refuse while files are open; 58 help, usage and list recordings show
+it, and the version in the others is the new one.
+
 ## Worth knowing
 
 - `-h` is not `--help`: alone it is an unknown command.

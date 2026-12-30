@@ -7,7 +7,7 @@
 // id to an operation. Nothing here talks to the service.
 //
 // View model:
-//   { theme: "dark"|"light", summary, busy, busyText, rescanEnabled, update: {label, hint, enabled}|null, diskImages: Menu|null, settings: Menu,
+//   { theme: "dark"|"light", tips: whether explanations are shown, summary, busy, busyText, rescanEnabled, update: {label, hint, enabled}|null, diskImages: Menu|null, settings: Menu,
 //     drives: [Node], isLooking, footer, toast: string|null, toastId: number, dialog: Dialog|null }
 //   Node      a drive, container or volume of the tree, see drives.js
 //   Card      { key, title, letter|null, letterId|null, palette: "Green"|"Blue"|"Yellow"|"Orange"|"Red"|"Gray",
@@ -18,11 +18,12 @@
 //   Dialog    { id, title, text, rows?: [{title, time: ms|null, actions: [Action]}],
 //               fields: [{key, label, value, options?: [[value, label]], check? (a box to tick),
 //               secret? (a password), must? (the exact text it needs), list? (several names, one per line),
-//               units? (a number and its unit), resize? (see drives.js)}], facts?: [[label, value]], icon?, confirm: string|null,
+//               units? (a number and its unit), resize? (see drives.js), hint? (a faint line below)}], facts?: [[label, value]],
+//               report? (a text to read before it is copied), icon?, confirm: string|null,
 //               danger, close, stays? (the next sheet takes its place) }
 //               - answered once with {type: "dialog", id, values: {key: value}|null}
 //             | { id, title, icon, progress } - follows work, see drives.js
-//   Menu      [ {id, label, checked?, disabled?, items?: Menu} | {separator: true} ]
+//   Menu      [ {id, label, checked?, disabled?, tip?, reason? (why it is disabled), items?: Menu} | {separator: true} ]
 "use strict";
 
 const apfs = (() => {
@@ -93,7 +94,7 @@ const apfs = (() => {
     button.hidden = !act;
     if (!act) return;
     setText(button, act.label || fallbackLabel);
-    setAttr(button, "title", act.tooltip || null);
+    setTip(button, act.tooltip);
     button.disabled = !!act.disabled || !!(model && model.busy);
     button.classList.toggle("accent", !!act.accent);
     button.dataset.action = act.id;
@@ -103,10 +104,86 @@ const apfs = (() => {
     button.addEventListener("click", () => action(button.dataset.action));
   }
 
+  // ----- tips -----
+  // One quiet label for the whole page. `data-tip` explains and can be turned off in the settings;
+  // `data-why` says why something is gray or shows a text that is cut off, so it always appears.
+  const tip = $("tip");
+  const TIP_DELAY = 500;
+  let tipTimer = 0;
+  let tipFor = null;
+
+  function hideTip() {
+    clearTimeout(tipTimer);
+    tipFor?.removeAttribute("aria-describedby");
+    tipFor = null;
+    if (tip.matches(":popover-open")) tip.hidePopover();
+  }
+
+  // `data-full` is the whole of a text and only needed where it is cut off.
+  const TIPPED = "[data-tip], [data-why], [data-full]";
+
+  function tipText(node) {
+    const isCut = node.dataset.full && node.scrollWidth > node.clientWidth;
+    return node.dataset.why || (isCut && node.dataset.full) || (model?.tips !== false && node.dataset.tip) || "";
+  }
+
+  function showTip(node) {
+    const text = node.isConnected && tipText(node);
+    if (!text) return;
+    tip.textContent = text;
+    tip.style.left = tip.style.top = "0";
+    // It lies above everything else, also above an open sheet.
+    tip.showPopover();
+    node.setAttribute("aria-describedby", "tip");
+    const at = node.getBoundingClientRect();
+    const [width, height] = [tip.offsetWidth, tip.offsetHeight];
+    const panel = node.closest(".menu");
+    let left = at.left + at.width / 2 - width / 2;
+    let top = at.bottom + 8;
+    if (panel) {
+      // Beside the menu, so that it hides none of its rows.
+      const box = panel.getBoundingClientRect();
+      left = box.left - width - 8;
+      if (left < 8) left = box.right + 8;
+      top = at.top;
+    } else if (top + height > window.innerHeight - 8) top = at.top - height - 8;
+    tip.style.left = `${Math.max(8, Math.min(left, window.innerWidth - width - 8))}px`;
+    tip.style.top = `${Math.max(8, Math.min(top, window.innerHeight - height - 8))}px`;
+  }
+
+  function planTip(target) {
+    let node = target?.closest?.(TIPPED) || null;
+    while (node && !tipText(node)) node = node.parentElement?.closest(TIPPED) || null;
+    if (node === tipFor) return;
+    hideTip();
+    tipFor = node;
+    if (node) tipTimer = setTimeout(() => showTip(node), TIP_DELAY);
+  }
+
+  document.addEventListener("mouseover", (e) => planTip(e.target));
+  document.addEventListener("mouseleave", hideTip);
+  document.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) planTip(e.target); });
+  // The mouse moves the focus from row to row of a menu; the tip of the new row has begun by then.
+  document.addEventListener("focusout", (e) => { if (tipFor?.contains(e.target)) hideTip(); });
+  for (const type of ["mousedown", "wheel", "keydown"]) document.addEventListener(type, hideTip, { capture: true, passive: true });
+  window.addEventListener("blur", hideTip);
+
+  // `why` wins: a gray button tells its reason, not what it would do.
+  function setTip(node, text, why) {
+    setAttr(node, "data-tip", text || null);
+    setAttr(node, "data-why", why || null);
+    if (node === tipFor && tip.matches(":popover-open") && tip.textContent !== tipText(node)) hideTip();
+  }
+
   // ----- menus -----
-  const menu = $("menu");
+  // As in Windows: one row is marked, the one under the mouse or the one the keys went to. A row with
+  // more behind it opens a second panel beside it.
+  const HOVER = 200;
+  // Time to reach the second panel on a slanted way across other rows.
+  const GRACE = 250;
   let menuOwner = null;
-  let menuStack = [];
+  let panels = [];
+  let hoverTimer = 0;
 
   function hasItems(items) {
     return Array.isArray(items) && items.some((i) => !i.separator);
@@ -122,93 +199,160 @@ const apfs = (() => {
     return out;
   }
 
-  function openMenu(owner, items, level = 0) {
+  const rowsOf = (panel) => Array.from(panel.querySelectorAll(".item"));
+
+  function openMenu(owner, items, byKey) {
+    closeMenu();
     if (!hasItems(items)) return;
-    if (level === 0) {
-      menuStack = [];
-      menuOwner = owner;
-      owner.setAttribute("aria-expanded", "true");
-    }
-    menuStack = menuStack.slice(0, level);
-    menuStack.push(items);
-    drawMenu(owner);
+    menuOwner = owner;
+    owner.setAttribute("aria-expanded", "true");
+    const panel = addPanel(items, null);
+    const at = owner.getBoundingClientRect();
+    const [width, height] = [panel.offsetWidth, panel.offsetHeight];
+    const below = at.bottom + 4;
+    const top = below + height > window.innerHeight - 8 ? at.top - height - 4 : below;
+    place(panel, Math.min(at.right - width, window.innerWidth - width - 8), top);
+    (byKey ? rowsOf(panel)[0] : panel).focus();
   }
 
-  function drawMenu(anchor) {
-    const items = trimSeparators(menuStack[menuStack.length - 1]);
-    menu.textContent = "";
-    if (menuStack.length > 1) {
-      const back = el("button", "item");
-      back.append(el("span", "check", ""), el("span", "label", "Back"));
-      back.addEventListener("click", () => { menuStack.pop(); drawMenu(anchor); });
-      menu.append(back, el("div", "sep"));
-    }
-    for (const item of items) {
-      if (item.separator) { menu.append(el("div", "sep")); continue; }
+  function place(panel, left, top) {
+    panel.style.left = `${Math.max(8, left)}px`;
+    panel.style.top = `${Math.max(8, Math.min(top, window.innerHeight - panel.offsetHeight - 8))}px`;
+  }
+
+  function addPanel(items, parentRow) {
+    const panel = el("div", "menu");
+    panel.setAttribute("role", "menu");
+    panel.tabIndex = -1;
+    panel._row = parentRow;
+    for (const item of trimSeparators(items)) {
+      if (item.separator) { panel.append(el("div", "sep")); continue; }
       const row = el("button", "item");
+      row.tabIndex = -1;
+      row._item = item;
       row.setAttribute("role", item.checked == null ? "menuitem" : "menuitemcheckbox");
       if (item.checked != null) row.setAttribute("aria-checked", item.checked ? "true" : "false");
-      row.disabled = !!item.disabled;
-      row.append(el("span", "check", item.checked ? "" : ""), el("span", "label", item.label));
+      if (item.disabled) row.setAttribute("aria-disabled", "true");
+      setTip(row, item.tip, item.disabled && item.reason);
+      row.append(el("span", "check", item.checked ? "\uE73E" : ""), el("span", "label", item.label));
       if (item.items) {
-        row.append(el("span", "sub", ""));
-        row.addEventListener("click", () => { menuStack.push(item.items); drawMenu(anchor); });
-      } else {
-        row.addEventListener("click", () => { closeMenu(); action(item.id); });
+        row.append(el("span", "sub", "\uE76C"));
+        row.setAttribute("aria-haspopup", "menu");
+        row.setAttribute("aria-expanded", "false");
       }
-      menu.append(row);
+      row.addEventListener("click", (e) => use(row, e.detail === 0));
+      row.addEventListener("mousemove", () => mark(row));
+      panel.append(row);
     }
-    menu.hidden = false;
-    const rect = anchor.getBoundingClientRect();
-    const width = menu.offsetWidth;
-    const height = menu.offsetHeight;
-    let left = Math.min(rect.right - width, window.innerWidth - width - 8);
-    left = Math.max(8, left);
-    let top = rect.bottom + 4;
-    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4);
-    menu.style.left = `${left}px`;
-    menu.style.top = `${top}px`;
-    const first = menu.querySelector(".item:not(:disabled)");
-    if (first) first.focus();
+    panel.addEventListener("mouseleave", () => {
+      // Without the mouse no row is marked, except the one whose panel is open.
+      clearTimeout(hoverTimer);
+      if (panels.at(-1) === panel) panel.focus();
+    });
+    document.body.append(panel);
+    panels.push(panel);
+    return panel;
+  }
+
+  // The mouse is on a row: it becomes the marked one, and its panel opens after a moment.
+  function mark(row) {
+    if (document.activeElement === row) return;
+    const level = panels.indexOf(row.parentElement);
+    const open = panels[level + 1];
+    clearTimeout(hoverTimer);
+    row.focus();
+    if (open && open._row === row) return;
+    hoverTimer = setTimeout(() => {
+      if (document.activeElement !== row) return;
+      closePanels(level + 1);
+      if (row._item.items) openSide(row, false);
+    }, open ? GRACE : HOVER);
+  }
+
+  function use(row, byKey) {
+    const item = row._item;
+    if (item.disabled) return;
+    if (item.items) return openSide(row, byKey);
+    closeMenu();
+    action(item.id);
+  }
+
+  function openSide(row, byKey) {
+    clearTimeout(hoverTimer);
+    const level = panels.indexOf(row.parentElement);
+    if (panels[level + 1]?._row !== row) {
+      closePanels(level + 1);
+      row.setAttribute("aria-expanded", "true");
+      const panel = addPanel(row._item.items, row);
+      const at = row.parentElement.getBoundingClientRect();
+      const width = panel.offsetWidth;
+      const [right, left] = [at.right - 2, at.left - width + 2];
+      // The settings are at the right edge of the window, so it often opens to the left.
+      place(panel, right + width <= window.innerWidth - 8 ? right : left >= 8 ? left : window.innerWidth - width - 8, row.getBoundingClientRect().top - 5);
+    }
+    if (byKey) rowsOf(panels[level + 1])[0].focus();
+  }
+
+  function closePanels(level) {
+    while (panels.length > level) {
+      const panel = panels.pop();
+      panel._row?.setAttribute("aria-expanded", "false");
+      panel.remove();
+    }
   }
 
   function closeMenu() {
-    if (menu.hidden) return;
-    menu.hidden = true;
-    menu.textContent = "";
-    if (menuOwner) {
-      menuOwner.setAttribute("aria-expanded", "false");
-      if (document.activeElement === document.body) menuOwner.focus();
-    }
+    if (!menuOwner) return;
+    clearTimeout(hoverTimer);
+    hideTip();
+    const hadFocus = panels.some((panel) => panel.contains(document.activeElement));
+    closePanels(0);
+    menuOwner.setAttribute("aria-expanded", "false");
+    if (hadFocus) menuOwner.focus();
     menuOwner = null;
-    menuStack = [];
   }
 
   document.addEventListener("mousedown", (e) => {
-    if (!menu.hidden && !menu.contains(e.target) && e.target !== menuOwner) closeMenu();
+    if (menuOwner && !e.target.closest(".menu") && !menuOwner.contains(e.target)) closeMenu();
   });
   window.addEventListener("blur", closeMenu);
   window.addEventListener("resize", closeMenu);
   $("disk-detail").addEventListener("scroll", closeMenu, { passive: true });
   document.addEventListener("keydown", (e) => {
-    if (menu.hidden) return;
-    const rows = Array.from(menu.querySelectorAll(".item:not(:disabled)"));
-    const index = rows.indexOf(document.activeElement);
-    if (e.key === "Escape") { e.preventDefault(); closeMenu(); }
-    else if (e.key === "ArrowDown") { e.preventDefault(); (rows[index + 1] || rows[0])?.focus(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); (rows[index - 1] || rows[rows.length - 1])?.focus(); }
+    if (!menuOwner) return;
+    const marked = document.activeElement?.closest(".item");
+    const panel = document.activeElement?.closest(".menu") || panels.at(-1);
+    const rows = rowsOf(panel);
+    const index = rows.indexOf(marked);
+    const parentRow = panel._row;
+    const back = () => { closePanels(panels.indexOf(panel)); parentRow.focus(); };
+    if (e.key === "Escape") parentRow ? back() : closeMenu();
+    else if (e.key === "ArrowDown") (rows[index + 1] || rows[0]).focus();
+    else if (e.key === "ArrowUp") (rows[index - 1] || rows.at(-1)).focus();
+    else if (e.key === "Home") rows[0].focus();
+    else if (e.key === "End") rows.at(-1).focus();
+    else if (e.key === "ArrowRight") { if (marked?._item.items) openSide(marked, true); }
+    else if (e.key === "ArrowLeft") { if (parentRow) back(); }
     else if (e.key === "Tab") closeMenu();
-  });
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+
+  // A click without the mouse, from the keyboard or a screen reader, has no `detail`.
+  function opensMenu(button) {
+    button.addEventListener("click", (e) => {
+      if (menuOwner === button) closeMenu();
+      else openMenu(button, button._menu, e.detail === 0);
+    });
+  }
 
   function menuButton(className, glyph, label) {
     const button = el("button", className, glyph);
     button.setAttribute("aria-haspopup", "menu");
     button.setAttribute("aria-label", label);
-    button.title = label;
-    button.addEventListener("click", () => {
-      if (menuOwner === button) closeMenu();
-      else openMenu(button, button._menu);
-    });
+    setTip(button, label);
+    opensMenu(button);
     return button;
   }
 
@@ -226,7 +370,7 @@ const apfs = (() => {
     const line1 = el("div", "line1");
     const name = el("div", "name");
     const letter = el("button", "chip");
-    letter.title = "Change drive letter";
+    setTip(letter, "Changes the letter this volume has in File Explorer");
     onClickAction(letter);
     const pill = el("span", "pill");
     line1.append(name, letter, pill);
@@ -243,7 +387,6 @@ const apfs = (() => {
     const primary = el("button");
     onClickAction(primary);
     const open = el("button", null, "Open");
-    open.title = "Open in File Explorer";
     onClickAction(open);
     const eject = el("button");
     onClickAction(eject);
@@ -273,8 +416,8 @@ const apfs = (() => {
       setText(row._spaceText, v.space.text);
     }
     setButton(row._primary, v.primary);
-    setButton(row._open, v.openId ? { id: v.openId, label: "Open", tooltip: "Open in File Explorer" } : null);
-    const [eject, tooltip] = v.locks ? ["Lock", "Finish saving and lock this image"] : ["Eject", "Finish saving and disconnect this volume"];
+    setButton(row._open, v.openId ? { id: v.openId, label: "Open", tooltip: "Shows the files in File Explorer" } : null);
+    const [eject, tooltip] = v.locks ? ["Lock", "Finishes saving and locks it. The password opens it again."] : ["Eject", "Finishes saving and disconnects this volume. Mount brings it back."];
     setButton(row._eject, v.ejectId ? { id: v.ejectId, label: eject, tooltip } : null);
     setMenu(row._more, v.menu);
   }
@@ -363,6 +506,8 @@ const apfs = (() => {
       if (special) {
         inputs[field.key] = special.input;
         if (special.isReady) checks.push(special.isReady);
+        // Below the boxes, but above the link that adds one more.
+        if (field.hint) special.node.insertBefore(hint(field, special.node), special.node.querySelector(":scope > .link"));
         form.append(special.node);
         continue;
       }
@@ -381,7 +526,15 @@ const apfs = (() => {
       inputs[field.key] = field.must ? { value: field.must } : input;
       if (field.check) label.prepend(input);
       else label.append(input);
+      if (field.hint) label.append(hint(field, label));
       form.append(label);
+    }
+    if (next.report) {
+      const text = el("textarea", "report");
+      text.readOnly = true;
+      text.value = next.report;
+      text.setAttribute("aria-label", "What is copied");
+      form.append(text);
     }
     const bar = el("div", "buttons");
     if (next.confirm) {
@@ -409,6 +562,14 @@ const apfs = (() => {
     first?.select?.();
   }
 
+  // The faint line below a box; it goes away with the tips.
+  function hint(field, node) {
+    const line = el("small", "hint", field.hint);
+    line.id = `hint-${field.key}`;
+    node.querySelector("input, select")?.setAttribute("aria-describedby", line.id);
+    return line;
+  }
+
   function factList(facts) {
     const list = el("dl", "facts");
     for (const [label, value] of facts) list.append(el("dt", null, label), el("dd", null, value));
@@ -426,6 +587,7 @@ const apfs = (() => {
   function render(next) {
     model = next;
     document.documentElement.dataset.theme = next.theme === "light" ? "light" : "dark";
+    setAttr(document.documentElement, "data-no-tips", next.tips === false);
     setText($("summary"), next.summary);
     $("busy").classList.toggle("on", !!next.busy);
     setText($("busy-text"), next.busy ? next.busyText : "");
@@ -434,7 +596,7 @@ const apfs = (() => {
     update.hidden = !next.update;
     if (next.update) {
       setText(update, next.update.label);
-      update.title = next.update.hint;
+      setTip(update, next.update.hint);
       update.disabled = !next.update.enabled;
     }
     const diskImages = $("disk-images");
@@ -451,24 +613,19 @@ const apfs = (() => {
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => toast.classList.remove("on"), Math.max(1800, 60 * next.toast.length));
     }
-    if (menuOwner && !document.body.contains(menuOwner)) closeMenu();
+    if (menuOwner && (!document.body.contains(menuOwner) || menuOwner.disabled || menuOwner.hidden)) closeMenu();
+    if (tipFor && !tipFor.isConnected) hideTip();
     showDialog(next.dialog);
   }
 
   $("update").addEventListener("click", () => action("install-update"));
   $("rescan").addEventListener("click", () => action("rescan"));
-  $("disk-images").addEventListener("click", (e) => {
-    const b = e.currentTarget;
-    if (menuOwner === b) closeMenu(); else openMenu(b, b._menu);
-  });
-  $("settings").addEventListener("click", (e) => {
-    const b = e.currentTarget;
-    if (menuOwner === b) closeMenu(); else openMenu(b, b._menu);
-  });
+  opensMenu($("disk-images"));
+  opensMenu($("settings"));
   document.addEventListener("contextmenu", (e) => {
     if (!e.target.closest(".facts")) e.preventDefault();
   });
   window.addEventListener("load", () => post({ type: "ready" }));
 
-  return { render, action, el, row, setText, setAttr, setButton, onClickAction, createVolume, updateVolume, sync, syncRows };
+  return { render, action, el, row, setText, setAttr, setTip, setButton, onClickAction, createVolume, updateVolume, sync, syncRows };
 })();

@@ -395,7 +395,7 @@ impl Engine {
             });
             (seen.inventory.clone(), seen.generation, seen.warnings.clone(), seen.compatibility.iter().cloned().collect())
         };
-        self.status.publish(status::build(
+        let mut status = status::build(
             mounts,
             status::Context {
                 error,
@@ -406,7 +406,13 @@ impl Engine {
                 recovery_policy: self.options.native_write_recovery_policy.clone(),
                 journal_root_ready: self.journal_root_ready(),
             },
-        ));
+        );
+        let marks = self.marks();
+        for mount in status.mounted_volumes.iter_mut().flatten() {
+            mount.read_only_by_choice = mount.access_mode == MountAccessMode::ReadOnly && marks.read_only.contains(&key(&mount.volume_id));
+        }
+        drop(marks);
+        self.status.publish(status);
     }
 
     /// Publishes after a command, with `warnings` added to what the last look reported.
@@ -860,9 +866,9 @@ impl Engine {
             marks.mount_ended(&id, Instant::now());
             let wait = marks.retries.get(&id).map(|r| r.not_before.saturating_duration_since(Instant::now()));
             let held = if marks.incomplete.contains(&id) {
-                Some(format!("'{name}' remains unmounted after an incomplete container access mode transition; use an explicit mount or Fix to retry."))
+                Some(format!("'{name}' remains unmounted after an incomplete container access mode transition; use Mount or Restore Full Access to retry."))
             } else if marks.unsafe_ejected.contains(&id) {
-                Some(format!("'{name}' remains unmounted after an unsafe host stop; use Fix to recover it before remounting."))
+                Some(format!("'{name}' remains unmounted after an unsafe host stop; use Restore Full Access to recover it before mounting it again."))
             } else if marks.ejected.contains(&id) {
                 Some(format!("'{name}' is safely ejected; use Mount to mount it again."))
             } else if marks.mounted_once.contains(&id) && !self.options.native_auto_remount_on_reconnect {
@@ -870,7 +876,7 @@ impl Engine {
             } else {
                 wait.filter(|wait| !wait.is_zero()).map(|wait| {
                     format!(
-                        "Automatic mount retry for '{}' is paused for {}s after a failed startup; use Fix or an explicit mount command to retry now.",
+                        "Automatic mount retry for '{}' is paused for {}s after a failed startup; use Mount or Restore Full Access to retry now.",
                         volume.volume_id,
                         wait.as_secs_f64().ceil() as u64
                     )
