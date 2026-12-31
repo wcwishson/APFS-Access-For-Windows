@@ -12,10 +12,11 @@
     <div class="titles">
       <h1 id="title">APFS Access</h1>
       <div class="summary" id="summary"></div>
+      <div class="problem" id="problem" role="status"></div>
     </div>
     <div class="tools">
       <button id="rescan" data-tip="Looks for connected APFS drives again">Rescan</button>
-      <button id="disk-images" aria-haspopup="menu" data-tip="For image files that hold an APFS drive" hidden>Disk images &#x25BE;</button>
+      <button id="open-image" hidden></button>
       <button id="settings" class="icon" aria-haspopup="menu" aria-label="Settings" data-tip="Settings, updates and help">&#xE713;</button>
     </div>
   </header>
@@ -26,12 +27,11 @@
     <div class="side">
       <nav class="sidebar" id="disk-tree" role="tree" aria-label="Drives"></nav>
       <button id="update" hidden></button>
+      <div class="version" id="version"></div>
+      <div class="divider" id="divider" role="separator" aria-orientation="vertical" aria-label="Drives" tabindex="0"></div>
     </div>
     <main class="detail" id="disk-detail"></main>
   </div>
-  <footer class="footer">
-    <span id="footer"></span>
-  </footer>
 </div>
 <div class="tip" id="tip" role="tooltip" popover="manual"></div>
 <dialog id="dialog"></dialog>

@@ -5,7 +5,7 @@
   const wanted = decodeURIComponent(location.hash).slice(1).split(",");
   let theme = wanted.includes("light") ? "light" : "dark";
   // Made by the test `the_samples_of_the_preview_are_written` in src/drives.rs.
-  const { drives, dialogs, settings, diskImages, footer } = window.apfsSamples;
+  const { drives, dialogs, settings, diskImages, version } = window.apfsSamples;
   let tips = !wanted.includes("notips");
   let dialog = dialogs[wanted[1]] || null;
   // preview.html#light,erase,Work,update shows it in another language with "fr" among the words.
@@ -23,7 +23,7 @@
       busyText: reconnecting ? "Reconnecting after sleep…" : "",
       rescanEnabled: true,
       update: wanted.includes("update") ? { label: "Relaunch to update", hint: "APFS Access 2.1 is ready.", enabled: true } : null,
-      diskImages, settings, tips, footer,
+      diskImages, settings, tips, version,
       drives: wanted.includes("empty") ? [] : drives, isLooking: false, dialog,
       toast, toastId,
     };

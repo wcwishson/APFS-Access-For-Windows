@@ -106,7 +106,7 @@ const apfsWords = (() => {
 
   // ----- the page -----
   const SHOWN = new Set(["summary", "busyText", "label", "hint", "tip", "reason", "tooltip", "stateText", "text", "subtitle", "note", "holds",
-    "capacity", "footer", "toast", "confirm", "close", "more", "list"]);
+    "capacity", "problem", "toast", "confirm", "close", "more", "list"]);
   // Facts that are names, and entries of the bar that are volumes.
   const NAMES = new Set(["Volume", "Drive", "File", "Serial number", "Device", "Device ID", "Volume ID", "Volume UUID", "Container UUID", "Mount point", "Mount Point"]);
   // What the app itself puts where a name goes.

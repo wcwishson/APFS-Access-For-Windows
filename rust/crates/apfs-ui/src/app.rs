@@ -501,7 +501,7 @@ impl App {
         self.ask(
             json!({
                 "title": format!("{verb} while files are open?"),
-                "text": format!("{} Changes that are not saved there yet would be lost. It is better to close the files first.", used.join(" ")),
+                "text": format!("{} Changes that are not saved there yet would be lost. A copy that is still running stops, and the file it was working on stays incomplete. It is better to close the files first.", used.join(" ")),
                 "fields": [], "confirm": format!("{verb} anyway"), "danger": true,
             }),
             Some(Question::GoOnAnyway(parts)),
@@ -570,7 +570,7 @@ impl App {
                 *lock(&app.installing) = lock(&app.state).update.clone();
                 app.service.quit().map(|()| String::new()).inspect_err(|_| *lock(&app.installing) = None)
             }),
-            ["open-github" | "star-github"] => self.open(GITHUB),
+            ["open-github"] => self.open(GITHUB),
             ["open-image"] => self.choose_image(),
             ["open-snapshot", image, container, object, xid] => self.open_snapshot(image, container, object, xid),
             ["delete-snapshot", volume, number, name] => self.ask_snapshot_deletion(volume, number, name),

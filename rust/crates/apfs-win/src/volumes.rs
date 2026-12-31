@@ -53,12 +53,12 @@ fn program_name(process: &OwnedHandle) -> Option<String> {
     Some(program_path(process)?.file_stem()?.to_string_lossy().into_owned())
 }
 
-/// The names of these programs, without those that let go of a volume by themselves. Explorer counts
-/// when it is one of the `writers`: then it copies files.
+/// The names of these programs, without those that let go of a volume by themselves. One of the `writers`
+/// counts also between two files, when nothing is open. Explorer only counts then: it copies files.
 pub fn program_names(ids: &[u32], writers: &[u32]) -> Vec<String> {
     let own = std::process::id();
     let name = |id: &u32| program_name(&open_process(PROCESS_QUERY_LIMITED_INFORMATION, *id)?);
-    let looking = ids.iter().filter(|id| **id != own).filter_map(name).filter(|name| !WINDOWS_ITSELF.contains(&name.as_str()));
+    let looking = ids.iter().chain(writers).filter(|id| **id != own).filter_map(name).filter(|name| !WINDOWS_ITSELF.contains(&name.as_str()));
     let copying = writers.iter().filter_map(name).filter(|name| name == "explorer").map(|_| "File Explorer".to_string());
     let mut names: Vec<String> = looking.chain(copying).collect();
     names.sort();
@@ -73,8 +73,10 @@ mod tests {
         let mut other = std::process::Command::new("cmd.exe");
         let mut other = other.args(["/d", "/c", "set /p x="]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
         let names = super::program_names(&[other.id(), std::process::id(), other.id(), 0], &[other.id()]);
+        // It unpacks many small files, and nothing is open right now.
+        let between = super::program_names(&[], &[other.id(), std::process::id()]);
         other.kill().unwrap();
         other.wait().unwrap();
-        assert_eq!(names, ["cmd"]);
+        assert_eq!((names, between), (vec!["cmd".to_string()], vec!["cmd".to_string()]));
     }
 }

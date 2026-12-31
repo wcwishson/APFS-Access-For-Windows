@@ -2,7 +2,6 @@
 Actualiser
 Recherche à nouveau les disques APFS connectés
 Images disque
-Pour les fichiers image qui contiennent un disque APFS
 Paramètres
 Paramètres, mises à jour et aide
 Opération en cours
@@ -131,10 +130,8 @@ De courtes explications comme celle-ci
 Thème
 Copier le rapport de problème…
 Affiche d’abord le texte. Il ne contient ni noms ni fichiers, et rien n’est envoyé.
-Ouvrir la page GitHub
-Ouvre votre navigateur : nouveautés, aide et signalement de problèmes
-Donner une étoile sur GitHub
-L’application vous plaît ? Ouvre votre navigateur : un clic sur Star aide d’autres personnes à la trouver.
+L’application vous plaît ? Pensez à lui donner une étoile
+Ouvre la page GitHub dans votre navigateur : un clic sur Star aide d’autres personnes à trouver l’application. Vous y trouverez aussi les nouveautés, l’aide et le signalement de problèmes.
 Rechercher des mises à jour
 Recherche seulement une version plus récente. C’est vous qui décidez quand l’installer.
 Quitter APFS Access
@@ -366,6 +363,7 @@ APFS Access {0} est prêt. Cliquez sur « Relancer pour mettre à jour » pour
 Recherche de fichiers ouverts…
 {0} alors que des fichiers sont ouverts ?
 Les modifications qui n’y sont pas encore enregistrées seraient perdues.
+Une copie en cours s’arrête, et le fichier en cours de copie reste incomplet.
 Mieux vaut d’abord fermer les fichiers.
 {0} quand même
 Remonter

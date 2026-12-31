@@ -2450,7 +2450,6 @@ window.apfsSamples = {
       ]
     }
   ],
-  "footer": "APFS Access 2.0.1",
   "settings": [
     {
       "checked": false,
@@ -2546,14 +2545,8 @@ window.apfsSamples = {
     {
       "disabled": false,
       "id": "open-github",
-      "label": "Open GitHub page",
-      "tip": "Opens your browser: news, help and problem reports"
-    },
-    {
-      "disabled": false,
-      "id": "star-github",
-      "label": "Star APFS Access on GitHub",
-      "tip": "Do you like the app? Opens your browser, where a click on Star helps others find it."
+      "label": "Like the app? Consider giving it a star",
+      "tip": "Opens the GitHub page in your browser, where a click on Star helps others find the app. News, help and problem reports are there too."
     },
     {
       "disabled": false,
@@ -2570,5 +2563,6 @@ window.apfsSamples = {
       "label": "Quit APFS Access",
       "tip": "Ejects all APFS volumes safely first"
     }
-  ]
+  ],
+  "version": "APFS Access 2.0.1"
 };

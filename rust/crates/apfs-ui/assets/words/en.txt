@@ -2,7 +2,6 @@
 Rescan
 Looks for connected APFS drives again
 Disk images
-For image files that hold an APFS drive
 Settings
 Settings, updates and help
 Working
@@ -131,10 +130,8 @@ Short explanations like this one
 Theme
 Copy problem report…
 Shows the text first. It has no names or files in it, and nothing is sent.
-Open GitHub page
-Opens your browser: news, help and problem reports
-Star APFS Access on GitHub
-Do you like the app? Opens your browser, where a click on Star helps others find it.
+Like the app? Consider giving it a star
+Opens the GitHub page in your browser, where a click on Star helps others find the app. News, help and problem reports are there too.
 Check for updates
 Only looks for a newer version. You decide when it is installed.
 Quit APFS Access
@@ -366,6 +363,7 @@ APFS Access {0} is ready. Click "Relaunch to update" to install it.
 Looking for open files…
 {0!} while files are open?
 Changes that are not saved there yet would be lost.
+A copy that is still running stops, and the file it was working on stays incomplete.
 It is better to close the files first.
 {0!} anyway
 Mount again

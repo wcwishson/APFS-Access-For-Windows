@@ -62,7 +62,6 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("check-update", "update"),
     ("install-update", "update --install"),
     ("open-github", "window press"),
-    ("star-github", "window press"),
     ("show", "window show"),
 ];
 

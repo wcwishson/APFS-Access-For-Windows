@@ -155,6 +155,41 @@ apfs.drives = (() => {
     e.preventDefault();
   });
 
+  // ----- the width of the drives -----
+  const divider = document.getElementById("divider"), side = divider.parentElement;
+  const widen = (width) => {
+    if (width) side.parentElement.style.setProperty("--side", `${Math.round(width)}px`);
+    else side.parentElement.style.removeProperty("--side");
+  };
+  const keep = () => localStorage.setItem("side", side.parentElement.style.getPropertyValue("--side"));
+  widen(parseInt(localStorage.getItem("side"), 10));
+  divider.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    e.preventDefault();
+    divider.setPointerCapture(e.pointerId);
+    divider.classList.add("moves");
+  });
+  divider.addEventListener("pointermove", (e) => {
+    if (!divider.hasPointerCapture(e.pointerId)) return;
+    const box = side.getBoundingClientRect();
+    widen(Math.max(1, apfsWords.isRtl() ? box.right - e.clientX : e.clientX - box.left));
+  });
+  divider.addEventListener("lostpointercapture", () => {
+    divider.classList.remove("moves");
+    // What the window allowed, so that the next move starts there.
+    if (side.parentElement.style.getPropertyValue("--side")) widen(side.offsetWidth);
+    keep();
+  });
+  divider.addEventListener("dblclick", () => { widen(0); keep(); });
+  divider.addEventListener("keydown", (e) => {
+    const step = { [onward()]: 16, [onward(true)]: -16 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    widen(side.offsetWidth + step);
+    widen(side.offsetWidth);
+    keep();
+  });
+
   // ----- the selected one -----
   const big = el("div", "big");
   const titles = row("titles", ["h2"], ["div", "subtitle"]);

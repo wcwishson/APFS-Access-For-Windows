@@ -37,7 +37,7 @@ APFS Access gives you a clean dashboard window and a quick-access icon in the Wi
   - **Blue:** Busy copying or finishing pending file changes.
   - **Red:** Needs attention or could not mount yet. Click **`Restore Full Access`** or **`Rescan`**.
   - **Gray:** Starting up, idle, or waiting for an APFS drive.
-- **Disk images:** Click **`Disk images`** to open APFS disk image files, including password-protected ones.
+- **Disk images:** Click **`Open encrypted image…`** to open an APFS disk image that is protected with a password.
 - **Startup & appearance options** (the gear button):
   - **`Start with Windows`** opens APFS Access automatically when you sign in.
   - **`Start minimized to the tray`** shows only the tray icon when APFS Access starts together with Windows. When you start it yourself, the window always opens.
@@ -119,7 +119,7 @@ APFS Access never sends anything about you or your drives. It only goes online t
 - **Windows SmartScreen prompt:** For unsigned open-source releases, click **More info** → **Run anyway** if you downloaded from this repository's Releases page.
 - **Need help?** Click **`Copy problem report…`** in the settings menu and paste it on [GitHub Issues](https://github.com/wcwishson/APFS-Access-For-Windows/issues). Everybody can read what is posted there, so please add no private information yourself.
 
-If you like APFS Access, a star helps other people find it. **`Star APFS Access on GitHub`** in the settings menu takes you to the right page.
+If you like APFS Access, a star helps other people find it. **`Like the app? Consider giving it a star`** in the settings menu takes you to the right page.
 
 ---
 

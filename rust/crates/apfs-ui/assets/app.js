@@ -8,7 +8,7 @@
 //
 // View model:
 //   { theme: "dark"|"light", language: "en"|"fr"|... (the texts come in English, words.js translates them), tips: whether explanations are shown, summary, busy, busyText, rescanEnabled, update: {label, hint, enabled}|null, diskImages: Menu|null, settings: Menu,
-//     drives: [Node], isLooking, footer, toast: string|null, toastId: number, dialog: Dialog|null }
+//     drives: [Node], isLooking, problem: string|null, version, toast: string|null, toastId: number, dialog: Dialog|null }
 //   Node      a drive, container or volume of the tree, see drives.js
 //   Card      { key, title, letter|null, letterId|null, palette: "Green"|"Blue"|"Yellow"|"Orange"|"Red"|"Gray",
 //               stateText, summary, reconnecting, space: {text, fraction}|null,
@@ -602,8 +602,6 @@ const apfs = (() => {
     [root.lang, root.dir] = [apfsWords.language, apfsWords.isRtl() ? "rtl" : "ltr"];
     setText($("rescan"), say("Rescan"));
     setTip($("rescan"), say("Looks for connected APFS drives again"));
-    setText($("disk-images"), `${say("Disk images")} \u25BE`);
-    setTip($("disk-images"), say("For image files that hold an APFS drive"));
     setTip($("settings"), say("Settings, updates and help"));
     for (const [id, label] of [["settings", "Settings"], ["busy", "Working"], ["disk-tools", "What to do with the selection"], ["disk-tree", "Drives"]]) {
       setAttr($(id), "aria-label", say(label));
@@ -640,12 +638,17 @@ const apfs = (() => {
       setTip(update, next.update.hint);
       update.disabled = !next.update.enabled;
     }
-    const diskImages = $("disk-images");
-    setMenu(diskImages, next.diskImages);
+    // One thing to do needs no menu.
+    const [image] = next.diskImages, openImage = $("open-image");
+    setText(openImage, say(image.label));
+    setTip(openImage, say(image.tip));
+    openImage.disabled = !!image.disabled;
+    openImage.hidden = false;
     setMenu($("settings"), next.settings);
     $("settings").hidden = false;
     apfs.drives.render(next.drives || [], next.isLooking, !!next.busy);
-    setText($("footer"), next.footer);
+    setText($("problem"), next.problem || "");
+    setText($("version"), next.version);
     if (next.toast && next.toastId !== lastToastId) {
       lastToastId = next.toastId;
       const toast = $("toast");
@@ -661,7 +664,7 @@ const apfs = (() => {
 
   $("update").addEventListener("click", () => action("install-update"));
   $("rescan").addEventListener("click", () => action("rescan"));
-  opensMenu($("disk-images"));
+  $("open-image").addEventListener("click", () => action("open-image"));
   opensMenu($("settings"));
   document.addEventListener("contextmenu", (e) => {
     if (!e.target.closest(".facts")) e.preventDefault();

@@ -1104,7 +1104,7 @@ mod tests {
             "id": "report", "title": "Copy this problem report?", "text": "This is all that is copied.", "report": "APFS Access 2.0.1\nWindows 11\n\nDrive 1: USB, 128 GB", "fields": [],
             "confirm": "Copy", "close": "Cancel", "danger": false,
         });
-        let samples = json!({ "drives": tree(&[samsung, test, windows, image]), "dialogs": dialogs, "settings": page["settings"], "diskImages": page["diskImages"], "footer": page["footer"] });
+        let samples = json!({ "drives": tree(&[samsung, test, windows, image]), "dialogs": dialogs, "settings": page["settings"], "diskImages": page["diskImages"], "version": page["version"] });
         let text = format!("// Made by a test of src/drives.rs, for the preview only.\nwindow.apfsSamples = {};\n", serde_json::to_string_pretty(&samples).unwrap());
         std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/preview-drives.js"), text).unwrap();
     }

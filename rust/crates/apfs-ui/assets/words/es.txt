@@ -2,7 +2,6 @@
 Buscar de nuevo
 Vuelve a buscar discos APFS conectados
 Imágenes de disco
-Para archivos de imagen que contienen un disco APFS
 Configuración
 Configuración, actualizaciones y ayuda
 Operación en curso
@@ -131,10 +130,8 @@ Explicaciones breves como esta
 Tema
 Copiar informe de problemas…
 Primero muestra el texto. No contiene nombres ni archivos, y no se envía nada.
-Abrir la página de GitHub
-Abre el navegador: novedades, ayuda e informes de problemas
-Dar una estrella en GitHub
-¿Le gusta la aplicación? Abre el navegador; un clic en Star ayuda a otras personas a encontrarla.
+¿Le gusta la aplicación? Considere darle una estrella
+Abre la página de GitHub en su navegador: un clic en Star ayuda a otras personas a encontrar la aplicación. Allí también están las novedades, la ayuda y los informes de problemas.
 Buscar actualizaciones
 Solo busca una versión más reciente. Usted decide cuándo se instala.
 Salir de APFS Access
@@ -366,6 +363,7 @@ APFS Access {0} está listo. Haga clic en «Reiniciar para actualizar» para ins
 Buscando archivos abiertos…
 ¿{0} con archivos abiertos?
 Se perderían los cambios que aún no se han guardado allí.
+Una copia en curso se detiene, y el archivo que se estaba copiando queda incompleto.
 Es mejor cerrar antes los archivos.
 {0} de todos modos
 Montar de nuevo

@@ -72,6 +72,8 @@ html, body {
 .header .titles { flex: 1; min-width: 0; }
 .header h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
 .header .summary { color: var(--text-2); margin-top: 2px; }
+.header .problem { color: var(--red); margin-top: 2px; }
+.header .problem:empty { display: none; }
 .header .tools { display: flex; gap: 6px; flex: none; }
 
 .busy {
@@ -188,7 +190,7 @@ button.chip {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template: auto minmax(0, 1fr) / 220px minmax(0, 1fr);
+  grid-template: auto minmax(0, 1fr) / clamp(160px, var(--side, 220px), max(160px, 100vw - 420px)) minmax(0, 1fr);
   border-top: 1px solid var(--card-border);
   background: var(--card);
 }
@@ -229,12 +231,18 @@ button.chip {
 [data-icon="container"] { --shape: #C4A484; }
 [data-icon="volume"] { --shape: #7FB2F0; }
 
-.side { display: flex; flex-direction: column; min-height: 0; background: var(--window); border-inline-end: 1px solid var(--card-border); }
+/* The edge between the drives and the selected one can be moved. */
+.divider { position: absolute; z-index: 1; inset: 0 auto 0 auto; inset-inline-end: -5px; width: 9px; cursor: col-resize; touch-action: none; outline: none; }
+.divider::after { content: ""; position: absolute; inset: 0 3px; border-radius: 2px; }
+.divider:hover::after, .divider.moves::after { background: var(--card-border); }
+.divider:focus-visible::after { background: var(--focus); }
+.side { position: relative; display: flex; flex-direction: column; min-height: 0; background: var(--window); border-inline-end: 1px solid var(--card-border); }
 /* A quiet line below the drives; nothing pops up for an update. */
 #update { display: flex; justify-content: space-between; align-items: center; margin: 6px 8px 8px; padding: 6px 10px; background: var(--card); box-shadow: none; text-align: start; white-space: normal; }
 #update[hidden] { display: none; }
 #update:hover:not(:disabled) { background: var(--button-hover); }
 #update::after { content: "\E72A"; flex: none; margin-inline-start: 8px; font-family: var(--icons); font-size: 12px; }
+.version { padding: 6px 18px 10px; color: var(--text-2); font-size: 12px; }
 .sidebar { flex: 1; min-height: 0; overflow-y: auto; padding: 6px 8px 12px; }
 .sidebar .heading { padding: 10px 8px 3px; font-size: 11px; font-weight: 600; color: var(--text-2); }
 .line {
@@ -434,18 +442,6 @@ label.check .hint { flex-basis: 100%; margin: -4px 0 0; margin-inline-start: 24p
 }
 .report:focus-visible { outline: 2px solid var(--focus); }
 
-/* Footer */
-.footer {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 8px 22px;
-  border-top: 1px solid var(--card-border);
-  color: var(--text-2);
-  font-size: 12px;
-}
-.footer span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
 /* Dialog */
 dialog {
   width: min(480px, calc(100vw - 32px));
@@ -520,7 +516,7 @@ button.harms:not([aria-disabled]) { color: light-dark(#B91C1C, #FCA5A5); }
 }
 
 @media (max-width: 640px) {
-  .disks { grid-template-columns: 172px minmax(0, 1fr); }
+  .disks { grid-template-columns: clamp(160px, var(--side, 172px), max(172px, 100vw - 420px)) minmax(0, 1fr); }
   .detail { padding: 16px; }
   .detail .head { flex-wrap: wrap; gap: 12px; }
   .big .drawing { width: 48px; height: 48px; }

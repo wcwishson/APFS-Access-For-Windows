@@ -366,7 +366,6 @@ pub fn page(state: &State) -> Value {
     let themes: Vec<Value> = THEMES.iter().map(|(mode, id, label)| check(id, label, state.settings.theme == *mode)).collect();
     let languages: Vec<Value> = words::choices().map(|(code, name)| check(&format!("language-{code}"), name, state.settings.language == code)).collect();
     let is_starting = state.status.state == RuntimeState::Starting;
-    let error = state.status.last_error.as_deref().map(short);
     let busy_text = state.busy.as_deref().unwrap_or(if is_starting { "Looking for APFS drives…" } else { "" });
     let (update_id, update_label) = update_entry(state);
     json!({
@@ -387,15 +386,15 @@ pub fn page(state: &State) -> Value {
             { "id": "language", "label": "Language", "items": languages },
             separator(),
             tipped(item("report".into(), "Copy problem report…", true), "Shows the text first. It has no names or files in it, and nothing is sent."),
-            tipped(item("open-github".into(), "Open GitHub page", true), "Opens your browser: news, help and problem reports"),
-            tipped(item("star-github".into(), "Star APFS Access on GitHub", true), "Do you like the app? Opens your browser, where a click on Star helps others find it."),
+            tipped(item("open-github".into(), "Like the app? Consider giving it a star", true), "Opens the GitHub page in your browser, where a click on Star helps others find the app. News, help and problem reports are there too."),
             tipped(item(update_id.into(), &update_label, state.busy.is_none()), "Only looks for a newer version. You decide when it is installed."),
             separator(),
             tipped(item("quit".into(), "Quit APFS Access", true), "Ejects all APFS volumes safely first"),
         ],
         "drives": crate::drives::tree(state),
         "isLooking": is_starting || !state.is_open,
-        "footer": error.unwrap_or_else(|| format!("APFS Access {}", version(VERSION))),
+        "problem": state.status.last_error.as_deref().map(short),
+        "version": format!("APFS Access {}", version(VERSION)),
         "toast": state.toast.1, "toastId": state.toast.0,
         "dialog": state.dialog.clone().or_else(|| state.sheet.as_ref().map(|sheet| crate::drives::progress(sheet, &state.drives))),
     })
