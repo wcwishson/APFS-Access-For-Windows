@@ -19962,6 +19962,7 @@ bool HasRenameOpenHandleConflictLocked(
     return false;
 }
 
+// "Open" is what the driver takes for it: also files that were just closed and are still in the file cache of Windows.
 // Not when the folder itself may be what gets a new name: from "photos" to "Photos" is the same folder.
 bool IsFolderWithOpenContents(MountContext* c, const std::wstring& path)
 {
@@ -19969,7 +19970,10 @@ bool IsFolderWithOpenContents(MountContext* c, const std::wstring& path)
     const auto normalized = NormalizePath(path);
     ObservedMutexGuard lock(c->mutex, &c->perf_namespace_mutex_wait, &c->perf_namespace_mutex_hold);
     const auto node = TryGetVisibleNodeLockedNormalized(c, normalized);
-    return node && node->is_directory && node->renaming_handle_count == 0 && HasRenameOpenHandleConflictLocked(c, node, nullptr);
+    return node && node->is_directory && node->renaming_handle_count == 0 && std::any_of(c->nodes.begin(), c->nodes.end(), [&](const auto& entry) {
+        const auto& other = entry.second;
+        return other && other != node && (other->live_context_count != 0 || other->open_handle_count != 0) && IsDescendantPathNormalized(c, other->path, node->path);
+    });
 }
 
 bool RemoveNodeRecursiveValidatedLocked(MountContext* c, const std::shared_ptr<Node>& node)

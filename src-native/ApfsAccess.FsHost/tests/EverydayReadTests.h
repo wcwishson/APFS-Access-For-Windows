@@ -1043,6 +1043,9 @@ bool TestFolderGoesOntoOneInUse()
         onto(L"\\Photos") == STATUS_SUCCESS, "onto: a folder that gets another name itself");
     if (renamed) CB_Cleanup(&fs, renamed, nullptr, 0), CB_Close(&fs, renamed);
     ok = ok && Require(onto(L"\\Photos") == STATUS_OBJECT_NAME_COLLISION, "onto: there again once that is over");
+    // The viewer is closed, but Windows keeps the photo in its cache for a while.
+    CB_Cleanup(&fs, photo, nullptr, 0);
+    ok = ok && Require(onto(L"\\Photos") == STATUS_OBJECT_NAME_COLLISION, "onto: just closed is still in use");
     CB_Close(&fs, photo);
-    return ok;
+    return ok && Require(onto(L"\\Photos") == STATUS_SUCCESS, "onto: free again when Windows let go");
 }
