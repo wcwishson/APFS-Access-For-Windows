@@ -325,6 +325,7 @@ Quota size of “{0}”
 Check “{0}”?
 This drive is no longer connected.
 Name of a new snapshot
+Name of the new volume
 So that you find the right one later
 Snapshots of “{0}”
 Take Snapshot
@@ -337,7 +338,7 @@ The files on it stay as they are.
 Nothing was done
 Renaming…
 The volume was not renamed
-The limit was not changed
+The quota size was not changed
 Enter a size such as 200 GB, or nothing for no limit.
 Saving…
 The volume was not added
@@ -503,7 +504,7 @@ APFS Access could not prepare this change safely, so nothing was done. Run Check
 The drive is divided in a way that APFS Access cannot change safely. Nothing was done.
 This drive is half of a Fusion Drive. Only a Mac with both halves can work with it.
 This PC does not have enough free memory for a drive with this many files.
-The limit was changed in the meantime. Look at it again, then retry.
+The quota size was changed in the meantime. Look at it again, then retry.
 The volume already has this limit.
 The volume already uses more than that. Choose a higher limit, or delete files first.
 The drive is full. Delete some files, then try again.
@@ -671,7 +672,7 @@ Fewer files are noted for a place on the drive than use it. The contents of a fi
 #21
 The description of a volume is damaged.
 The name of the volume is invalid.
-The size limit of the volume is {0!}, but it uses or reserves more.
+The quota size of the volume is {0!}, but it uses or reserves more.
 This volume is encrypted. Its files and folders were not checked, because that needs the password.
 This is a sealed system volume of a Mac. Its files and folders were not checked.
 The next new file would get a number that is already in use, which damages both files.

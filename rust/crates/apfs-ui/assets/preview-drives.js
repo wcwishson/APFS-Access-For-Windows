@@ -9,7 +9,7 @@ window.apfsSamples = {
         {
           "hint": "Shown in File Explorer and on a Mac. You can change it later.",
           "key": "name",
-          "label": "Name",
+          "label": "Name of the new volume",
           "value": "Untitled"
         },
         {
@@ -127,7 +127,7 @@ window.apfsSamples = {
         {
           "hint": "Shown in File Explorer and on a Mac. You can change it later.",
           "key": "names",
-          "label": "Name",
+          "label": "Name of the new volume",
           "list": "Add another volume",
           "value": "Work"
         },

@@ -514,7 +514,7 @@ fn add_dialog(drive: &Drive, container: &Container) -> Value {
         format!("Add a volume to “{}”?", drive.name),
         format!("The new volume shares the {} of free space with the others. The volumes are unmounted for a few seconds, so close files on them first.", size(container.free)),
         json!([
-            { "key": "name", "label": "Name", "value": "Untitled", "hint": NAME_HINT }, format_field(),
+            { "key": "name", "label": "Name of the new volume", "value": "Untitled", "hint": NAME_HINT }, format_field(),
             { "key": "limit", "label": "Quota Size (optional)", "value": "", "units": ["MB", "GB", "TB"], "hint": LIMIT_HINT },
         ]),
         "Add",
@@ -554,7 +554,7 @@ fn erase_dialog(state: &State, drive: &Drive) -> Value {
             size(drive.size),
         ),
         json!([
-            { "key": "names", "label": "Name", "value": first, "list": "Add another volume", "hint": NAME_HINT },
+            { "key": "names", "label": "Name of the new volume", "value": first, "list": "Add another volume", "hint": NAME_HINT },
             format_field(),
             { "key": "name", "label": format!("To confirm, type the name of the drive: {}", drive.name), "value": "", "must": drive.name },
         ]),
@@ -810,13 +810,13 @@ impl App {
             DriveQuestion::Limit { volume, seen } => {
                 let text = value("limit");
                 let Some(mut limit) = (if text.is_empty() { Some(0) } else { read_size(&text) }) else {
-                    return self.tell("The limit was not changed", "Enter a size such as 200 GB, or nothing for no limit.");
+                    return self.tell("The quota size was not changed", "Enter a size such as 200 GB, or nothing for no limit.");
                 };
                 // The text rounds; an untouched limit is still the same one.
                 if text == size(seen) {
                     limit = seen;
                 }
-                self.work("Saving…", "The limit was not changed", move |app| {
+                self.work("Saving…", "The quota size was not changed", move |app| {
                     app.manage(DrivesRequest::Limit { drive: app.drive_of_volume(&volume)?.id, volume, seen, limit })
                 });
             }

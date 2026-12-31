@@ -325,6 +325,7 @@ Taille du quota de « {0} »
 Vérifier « {0} » ?
 Ce disque n’est plus connecté.
 Nom du nouvel instantané
+Nom du nouveau volume
 Pour retrouver le bon plus tard
 Instantanés de « {0} »
 Créer un instantané
@@ -337,7 +338,7 @@ Ses fichiers restent intacts.
 Rien n’a été fait
 Changement de nom…
 Le volume n’a pas été renommé
-La limite n’a pas été modifiée
+La taille du quota n’a pas été modifiée
 Entrez une taille, par exemple 200 Go, ou rien pour ne pas fixer de limite.
 Enregistrement…
 Le volume n’a pas été ajouté
@@ -503,7 +504,7 @@ APFS Access n’a pas pu préparer cette modification en toute sécurité : rie
 Le disque est partitionné d’une façon qu’APFS Access ne peut pas modifier en toute sécurité. Rien n’a été fait.
 Ce disque est la moitié d’un Fusion Drive. Seul un Mac avec les deux moitiés peut l’utiliser.
 Ce PC n’a pas assez de mémoire libre pour un disque contenant autant de fichiers.
-La limite a été modifiée entre-temps. Examinez-la de nouveau, puis réessayez.
+La taille du quota a été modifiée entre-temps. Examinez-la de nouveau, puis réessayez.
 Le volume a déjà cette limite.
 Le volume utilise déjà plus que cela. Choisissez une limite plus haute ou supprimez d’abord des fichiers.
 Le disque est plein. Supprimez des fichiers, puis réessayez.
@@ -671,7 +672,7 @@ Impossible de lire {0} du contenu des fichiers sur le disque.
 #21
 La description d’un volume est endommagée.
 Le nom du volume n’est pas valide.
-La limite de taille du volume est de {0}, mais il en utilise ou en réserve davantage.
+La taille du quota du volume est de {0}, mais il en utilise ou en réserve davantage.
 Ce volume est chiffré. Ses fichiers et dossiers n’ont pas été vérifiés, car cela nécessite le mot de passe.
 Ceci est un volume système scellé d’un Mac. Ses fichiers et dossiers n’ont pas été vérifiés.
 Le prochain nouveau fichier recevrait un numéro déjà utilisé, ce qui endommagerait les deux fichiers.

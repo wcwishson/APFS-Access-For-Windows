@@ -768,7 +768,7 @@ void Checker::CheckVolume(U64 oid, const Mapping& m)
     v.encrypted = !(Get<U64>(s, 0x108) & kFsFlagUnencrypted); v.sealed = incompatible & 0x20; v.allocated = noted; LoadMap(v.map, Get<U64>(s, 0x80), &v); v.allocated = v.map.blocks;
     for (const auto& item : v.map.items) v.allocated += !(item.flags & 1);
     const auto expected = U64(U32(Get<U64>(s, 0xb8) + Get<U64>(s, 0xc0))); v.extent_trees.push_back(Get<U64>(s, 0x90)); Snapshots(v);
-    if (const auto limit = Get<U64>(s, 0x50); limit && (std::max)(noted, Get<U64>(s, 0x48)) > limit) Add("SizeLimitWrong", false, "The size limit of the volume is " + Size(limit * block_) + ", but it uses or reserves more.", &v);
+    if (const auto limit = Get<U64>(s, 0x50); limit && (std::max)(noted, Get<U64>(s, 0x48)) > limit) Add("SizeLimitWrong", false, "The quota size of the volume is " + Size(limit * block_) + ", but it uses or reserves more.", &v);
     if (const auto extra = Get<U64>(s, 0x3e8)) if (Claim(extra, 1, "description of a snapshot", &v)) ++v.allocated;
     v.catalog = {"list of files and folders", Home::Mapped, v.names.UsesHashedDirectoryKeys() ? Order::HashedRecords : Order::Records, kObjectTypeFsTree, Get<U64>(s, 0x88), &v, &v.map, xid_};
     const bool readable = v.map.complete && !v.encrypted && !v.sealed;

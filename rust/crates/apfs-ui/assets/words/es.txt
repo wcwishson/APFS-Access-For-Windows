@@ -325,6 +325,7 @@ Tamaño de cuota de «{0}»
 ¿Comprobar «{0}»?
 Este disco ya no está conectado.
 Nombre de la nueva instantánea
+Nombre del nuevo volumen
 Para encontrar la correcta más tarde
 Instantáneas de «{0}»
 Crear instantánea
@@ -337,7 +338,7 @@ Sus archivos quedan como están.
 No se hizo nada
 Cambiando el nombre…
 No se cambió el nombre del volumen
-No se cambió el límite
+No se cambió el tamaño de cuota
 Escriba un tamaño, por ejemplo 200 GB, o nada para no fijar un límite.
 Guardando…
 No se añadió el volumen
@@ -503,7 +504,7 @@ APFS Access no pudo preparar este cambio de forma segura, así que no se hizo na
 El disco está dividido de una forma que APFS Access no puede cambiar con seguridad. No se hizo nada.
 Este disco es la mitad de un Fusion Drive. Solo un Mac con ambas mitades puede usarlo.
 Este equipo no tiene suficiente memoria libre para un disco con tantos archivos.
-El límite se cambió entretanto. Revíselo de nuevo y vuelva a intentarlo.
+El tamaño de cuota se cambió entretanto. Revíselo de nuevo y vuelva a intentarlo.
 El volumen ya tiene este límite.
 El volumen ya usa más que eso. Elija un límite mayor o elimine antes algunos archivos.
 El disco está lleno. Elimine algunos archivos e inténtelo de nuevo.
@@ -671,7 +672,7 @@ No se pueden leer {0} del contenido de los archivos en el disco.
 #21
 La descripción de un volumen está dañada.
 El nombre del volumen no es válido.
-El límite de tamaño del volumen es de {0}, pero usa o reserva más.
+El tamaño de cuota del volumen es de {0}, pero usa o reserva más.
 Este volumen está encriptado. Sus archivos y carpetas no se comprobaron, porque para ello se necesita la contraseña.
 Este es un volumen del sistema sellado de un Mac. Sus archivos y carpetas no se comprobaron.
 El próximo archivo nuevo recibiría un número que ya está en uso, lo que dañaría ambos archivos.
