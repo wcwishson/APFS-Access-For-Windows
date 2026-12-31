@@ -7211,7 +7211,7 @@ bool TestDeferredDirectoryRenameRejectsOpenDescendant()
         FALSE);
 
     return Require(
-        rename_status == STATUS_SHARING_VIOLATION &&
+        rename_status == STATUS_ACCESS_DENIED &&
             context.test_native_commit_attempt_count == 0 &&
             !context.close_commit_deferred.load(std::memory_order_acquire) &&
             context.deferred_rename_rollback_plans.empty() &&
@@ -7330,7 +7330,7 @@ bool TestRenameDirectoryFailsWhenDescendantHandleOpen()
         const_cast<PWSTR>(L"\\renamed"),
         FALSE);
     const auto after = g_normalize_path_call_count_for_test;
-    if (!Require(rename == STATUS_SHARING_VIOLATION, "Directory rename should fail with STATUS_SHARING_VIOLATION when descendant handle is open"))
+    if (!Require(rename == STATUS_ACCESS_DENIED, "a folder with an open file in it is refused as on a Windows drive"))
     {
         return false;
     }
@@ -29472,13 +29472,17 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
         if (scenario == 16)
         {
             close(target);
-            if (!Require(CB_Create(&fs, const_cast<PWSTR>(alpha_path), FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
-                    FILE_READ_DATA | FILE_WRITE_DATA | DELETE, 0, nullptr, 0, &target, &info) == STATUS_SUCCESS && target,
-                    "Create adapter must also arm stream-specific delete-on-close")) return false;
-            if (!read(target, alpha_bytes)) return false;
+            const auto create = [&](const wchar_t* path) {
+                return CB_Create(&fs, const_cast<PWSTR>(path), FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE,
+                    FILE_READ_DATA | FILE_WRITE_DATA | DELETE, 0, nullptr, 0, &target, &info);
+            };
+            constexpr auto fresh = L"\\stream-owner.bin:fresh";
+            if (!Require(create(alpha_path) == STATUS_OBJECT_NAME_COLLISION && !target, "Create must leave an existing stream alone") ||
+                !Require(create(fresh) == STATUS_SUCCESS && target, "Create adapter must also arm stream-specific delete-on-close")) return false;
             CB_Cleanup(&fs, target, const_cast<PWSTR>(file->path.c_str()), FspCleanupDelete);
             close(target);
-            return missing_alpha() && invariants(false);
+            return Require(open(fresh, FILE_READ_DATA, target) == STATUS_OBJECT_NAME_NOT_FOUND && !target,
+                "The new stream is gone after its close") && invariants(true) && read_path(alpha_path, alpha_bytes);
         }
         if (scenario == 17)
         {
@@ -29595,6 +29599,7 @@ bool TestNamedStreamCreateDoesNotCreateVisibleApfsFile()
     context.nodes.emplace(Key(file->path), file);
 
     auto fs = BuildFileSystem(&context);
+    (void)DeleteFileW(HydrationStreamPath(&context, *file, L":LH.Identifier:$DATA").c_str()); // from an earlier run
     PVOID out_ctx = nullptr;
     FSP_FSCTL_FILE_INFO info{};
     const auto create_status = CB_Create(
@@ -31942,11 +31947,14 @@ bool TestVolumeInfoUsesMetadataStoreWhenAvailable()
     context.reported_free_size_bytes = 512 * 1024;
     apfsaccess::rw::MetadataStore unavailable(apfsaccess::rw::MetadataStore::VolumeContext{});
     context.metadata_store = &unavailable;
+    // While a save is under way nobody knows the space. "0 of 0" would stop Explorer for two seconds.
+    const auto still_known = [&] { return CB_GetVolumeInfo(&fs, &volume_info) == STATUS_SUCCESS &&
+        volume_info.TotalSize == 1024 * 1024 && volume_info.FreeSize == 512 * 1024; };
+    if (!Require(still_known(), "a size is reported")) return false;
     RefreshReportedVolumeInfoFromMetadata(context);
     context.metadata_store = nullptr;
-    if (!Require(CB_GetVolumeInfo(&fs, &volume_info) == STATUS_SUCCESS &&
-            volume_info.TotalSize == 0 && volume_info.FreeSize == 0,
-            "unavailable current metadata clears earlier cached capacity claims")) return false;
+    if (!Require(!CaptureReportedVolumeInfo(context).total_size_bytes, "our own reckoning does not use an old size") ||
+        !Require(still_known(), "Windows is told the last known size while the current one is unknown")) return false;
     return true;
 }
 
@@ -36359,8 +36367,8 @@ bool TestCompressionHostAdmission()
                 "retain a compressed committed plan across unrelated publications")) return false;
         PVOID stream = nullptr;
         std::wstring stream_path = L"\\decmpfs:independent";
-        if (!Require(CB_Open(&fs, stream_path.data(), FILE_NON_DIRECTORY_FILE, FILE_READ_DATA | FILE_WRITE_DATA,
-                &stream, &info) == STATUS_SUCCESS && stream, "independent named stream Open is not blocked by DEFAULT compression")) return false;
+        if (!Require(CB_Create(&fs, stream_path.data(), FILE_NON_DIRECTORY_FILE, FILE_READ_DATA | FILE_WRITE_DATA, 0, nullptr, 0,
+                &stream, &info) == STATUS_SUCCESS && stream, "independent named stream is not blocked by DEFAULT compression")) return false;
         std::array<std::byte, 1> stream_byte{std::byte{0x73}};
         ULONG done = 0;
         const auto stream_write = CB_Write(&fs, stream, stream_byte.data(), 0, 1, FALSE, FALSE, &done, &info);
@@ -38852,6 +38860,10 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestTheFileCacheDoesNotHoldUpADelete(true))TRACE", [&]() { return TestTheFileCacheDoesNotHoldUpADelete(true); });
     ok &= trace_case(R"TRACE(TestTheFileCacheMayUseAnyHandle())TRACE", [&]() { return TestTheFileCacheMayUseAnyHandle(); });
     ok &= trace_case(R"TRACE(TestANameThatDoesNotFitIsOnlyRefused())TRACE", [&]() { return TestANameThatDoesNotFitIsOnlyRefused(); });
+    ok &= trace_case(R"TRACE(TestRefusalsAreWordedAsOnWindows())TRACE", [&]() { return TestRefusalsAreWordedAsOnWindows(); });
+    ok &= trace_case(R"TRACE(TestFolderListsAreNotKept())TRACE", [&]() { return TestFolderListsAreNotKept(); });
+    ok &= trace_case(R"TRACE(TestFolderGoesOntoOneInUse())TRACE", [&]() { return TestFolderGoesOntoOneInUse(); });
+    ok &= trace_case(R"TRACE(TestNotesAreMadeOnce())TRACE", [&]() { return TestNotesAreMadeOnce(); });
     ok &= trace_case(R"TRACE(TestHandlesThatOutliveTheMountAreForgotten())TRACE", [&]() { return TestHandlesThatOutliveTheMountAreForgotten(); });
     ok &= trace_case(R"TRACE(TestALongCopyIsSavedInParts())TRACE", [&]() { return TestALongCopyIsSavedInParts(); });
     ok &= trace_case(R"TRACE(TestStreamedPiecesWithASaveInBetween())TRACE", [&]() { return TestStreamedPiecesWithASaveInBetween(); });

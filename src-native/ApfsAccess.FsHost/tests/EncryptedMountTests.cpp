@@ -136,7 +136,8 @@ void CallbackCases(MountContext& c)
     SIZE_T size=0;UINT32 attrs=0;auto name=std::wstring(L"\\Straße");
     CHECK(ei.GetSecurityByName(&fs,name.data(),&attrs,nullptr,&size)==STATUS_BUFFER_OVERFLOW && size>0);
     std::vector<std::byte> sd(size);CHECK(ei.GetSecurity(&fs,file,sd.data(),&size)==STATUS_SUCCESS);
-    FSP_FSCTL_VOLUME_INFO vi{};CHECK(ei.GetVolumeInfo(&fs,&vi)==STATUS_SUCCESS && vi.FreeSize==0 && vi.TotalSize==0);
+    c.args.encrypted.store_size=1u<<20; // "0 of 0" would stop Explorer when copying
+    FSP_FSCTL_VOLUME_INFO vi{};CHECK(ei.GetVolumeInfo(&fs,&vi)==STATUS_SUCCESS && vi.FreeSize==0 && vi.TotalSize==1u<<20);
     CHECK(vi.VolumeLabelLength && std::wstring_view(vi.VolumeLabel,vi.VolumeLabelLength/2).ends_with(L"(read-only)"));
     FSP_FSCTL_VOLUME_PARAMS vp{}; FILETIME now{};ConfigureVolumeParamsForExplorer(c,now,vp);
     CHECK(vp.ReadOnlyVolume && vp.NamedStreams && !vp.PersistentAcls && !vp.CaseSensitiveSearch && !vp.ReparsePoints);

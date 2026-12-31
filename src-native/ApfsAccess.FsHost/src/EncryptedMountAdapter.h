@@ -518,7 +518,8 @@ const FSP_FILE_SYSTEM_INTERFACE& EncryptedServeInterface()
             auto* c=Ctx(fs);ScopedCallbackActivity activity(c,"EncryptedGetVolumeInfo");
             if(!c || !c->encrypted)return STATUS_INVALID_DEVICE_STATE;
             if(c->encrypted->cancelled->load())return STATUS_CANCELLED;
-            *v={}; // Allocator capacity is not exposed by this profile. Zero available on RO.
+            // Free space stays 0 on a read-only volume. "0 of 0" would stop Explorer when copying.
+            *v={};v->TotalSize=c->args.encrypted.store_size;
             const auto length=(std::min)(c->label.size(),std::size_t{31});
             v->VolumeLabelLength=static_cast<UINT16>(length*sizeof(WCHAR));
             std::memcpy(v->VolumeLabel,c->label.data(),v->VolumeLabelLength);return STATUS_SUCCESS;

@@ -928,3 +928,121 @@ bool TestANameThatDoesNotFitIsOnlyRefused()
             info.CreationTime == Patch::UnixEpochTicks && info.LastWriteTime == Patch::MaxTime, "odd dates: they become the nearest one a drive can hold")) return false;
     return Require(SaveSmallFile(fs, L"\\b", text) && CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "odd names: writing goes on");
 }
+
+// Explorer merges folders, asks, or makes missing folders by the exact answers it knows from Windows.
+bool TestRefusalsAreWordedAsOnWindows()
+{
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    if (!Require(SaveSmallFile(fs, L"\\file", BuildPatternPayloadForTest(3000, 5)), "answers: a file is saved")) return false;
+    const auto look = [&](std::wstring path) {
+        UINT32 attributes = 0;
+        SIZE_T size = 0;
+        return CB_GetSecurityByName(&fs, path.data(), &attributes, nullptr, &size);
+    };
+    if (!Require(look(L"\\none") == STATUS_OBJECT_NAME_NOT_FOUND, "answers: only the file is missing") ||
+        !Require(look(L"\\none\\below") == STATUS_OBJECT_PATH_NOT_FOUND && look(L"\\file\\below") == STATUS_OBJECT_PATH_NOT_FOUND,
+            "answers: a folder on the way is missing")) return false;
+
+    fs.EnterOperation = fs.LeaveOperation = [](FSP_FILE_SYSTEM*, FSP_FSCTL_TRANSACT_REQ*, FSP_FSCTL_TRANSACT_RSP*) -> NTSTATUS { return STATUS_SUCCESS; };
+    fs.Operations[FspFsctlTransactCreateKind] = [](FSP_FILE_SYSTEM*, FSP_FSCTL_TRANSACT_REQ* request, FSP_FSCTL_TRANSACT_RSP* response) -> NTSTATUS {
+        response->IoStatus.Information = FILE_OVERWRITTEN;
+        response->Rsp.Create.Opened.FileInfo.FileAttributes = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE;
+        return request->Req.Create.NamedStream ? STATUS_SUCCESS : STATUS_NOT_A_DIRECTORY;
+    };
+    InstallOperationDiagnostics(&fs);
+    UINT32 attributes = 0;
+    const auto create = [&](std::wstring_view path, UINT32 how, UINT16 note = 0) {
+        std::vector<std::uint64_t> storage((sizeof(FSP_FSCTL_TRANSACT_REQ) + (path.size() + 1) * sizeof(wchar_t)) / 8 + 1);
+        auto& request = *reinterpret_cast<FSP_FSCTL_TRANSACT_REQ*>(storage.data());
+        std::memcpy(request.Buffer, path.data(), path.size() * sizeof(wchar_t));
+        request.Kind = FspFsctlTransactCreateKind;
+        request.Req.Create.CreateOptions = how << 24 | FILE_DIRECTORY_FILE;
+        request.Req.Create.NamedStream = note;
+        std::array<std::uint64_t, sizeof(FSP_FSCTL_TRANSACT_RSP) / 8 + 1> storage_back{};
+        auto& response = *reinterpret_cast<FSP_FSCTL_TRANSACT_RSP*>(storage_back.data());
+        const auto status = fs.Operations[FspFsctlTransactCreateKind](&fs, &request, &response);
+        attributes = response.Rsp.Create.Opened.FileInfo.FileAttributes;
+        return status;
+    };
+    // A hidden file must take its "downloaded from the Internet" note, or it cannot be copied to the drive.
+    if (!Require(create(L"\\file:note", FILE_OVERWRITE_IF, 10) == STATUS_SUCCESS && attributes == FILE_ATTRIBUTE_ARCHIVE,
+            "answers: the driver does not see that the file of a note is hidden")) return false;
+    return Require(create(L"\\file", FILE_CREATE) == STATUS_OBJECT_NAME_COLLISION, "answers: the name of a new folder is taken by a file") &&
+        Require(create(L"\\file", FILE_OPEN) == STATUS_NOT_A_DIRECTORY, "answers: a file is no folder") &&
+        Require(create(L"\\file\\below", FILE_CREATE) == STATUS_OBJECT_PATH_NOT_FOUND, "answers: nothing can be made below a file");
+}
+
+// A note on a file comes only when it is made, and is made only when it is new.
+bool TestNotesAreMadeOnce()
+{
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    if (!Require(SaveSmallFile(fs, L"\\file", BuildPatternPayloadForTest(3000, 5)), "notes: a file is saved")) return false;
+    const auto use = [&](bool make) {
+        std::wstring note = L"\\file:Zone.Identifier";
+        PVOID handle = nullptr;
+        FSP_FSCTL_FILE_INFO info{};
+        const auto status = make
+            ? CB_Create(&fs, note.data(), FILE_NON_DIRECTORY_FILE, FILE_WRITE_DATA, FILE_ATTRIBUTE_NORMAL, nullptr, 0, &handle, &info)
+            : CB_Open(&fs, note.data(), FILE_NON_DIRECTORY_FILE, FILE_WRITE_DATA, &handle, &info);
+        if (handle) CB_Close(&fs, handle);
+        return status;
+    };
+    return Require(use(false) == STATUS_OBJECT_NAME_NOT_FOUND, "notes: opening does not make one") &&
+        Require(use(true) == STATUS_SUCCESS && use(false) == STATUS_SUCCESS, "notes: a new one can be opened") &&
+        Require(use(true) == STATUS_OBJECT_NAME_COLLISION, "notes: the same one is not made twice");
+}
+
+// WinFsp does not always throw a kept list away in time, so a renamed or deleted file stayed visible.
+bool TestFolderListsAreNotKept()
+{
+    MountContext c;
+    FSP_FSCTL_VOLUME_PARAMS params{};
+    ConfigureVolumeParamsForExplorer(c, {}, params);
+    return Require(params.DirInfoTimeoutValid && params.DirInfoTimeout == 0, "lists: a folder is listed anew each time");
+}
+
+// A folder is moved onto one with the same name while a file in that one is open, such as a photo in a viewer.
+// "Already there" makes Explorer move the contents; the driver alone would say "denied" and nothing would move.
+bool TestFolderGoesOntoOneInUse()
+{
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    FSP_FSCTL_FILE_INFO info{};
+    PVOID folder = nullptr, photo = nullptr, renamed = nullptr;
+    std::wstring name = L"\\Photos", file = L"\\Photos\\one.jpg";
+    if (!Require(CB_Create(&fs, name.data(), FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &folder, &info) == STATUS_SUCCESS,
+            "onto: a folder is made")) return false;
+    CB_Close(&fs, folder);
+    if (!Require(SaveSmallFile(fs, file, BuildPatternPayloadForTest(3000, 5)), "onto: a photo is saved")) return false;
+    c.original_create_operation = [](FSP_FILE_SYSTEM*, FSP_FSCTL_TRANSACT_REQ*, FSP_FSCTL_TRANSACT_RSP*) -> NTSTATUS { return STATUS_SUCCESS; };
+    const auto onto = [&](std::wstring_view path) {
+        alignas(FSP_FSCTL_TRANSACT_REQ) std::array<std::byte, sizeof(FSP_FSCTL_TRANSACT_REQ) + 200> space{};
+        auto& request = reinterpret_cast<FSP_FSCTL_TRANSACT_REQ&>(space);
+        alignas(FSP_FSCTL_TRANSACT_RSP) std::array<std::byte, sizeof(FSP_FSCTL_TRANSACT_RSP)> back{};
+        request.Req.Create.OpenTargetDirectory = 1;
+        std::memcpy(request.Buffer, path.data(), path.size() * sizeof(wchar_t));
+        return CreateWithWindowsAnswers(&fs, &request, reinterpret_cast<FSP_FSCTL_TRANSACT_RSP*>(back.data()));
+    };
+    if (!Require(onto(L"\\Photos") == STATUS_SUCCESS, "onto: a folder that nobody uses is left to the rename itself") ||
+        !Require(CB_Open(&fs, file.data(), FILE_NON_DIRECTORY_FILE, FILE_READ_DATA, &photo, &info) == STATUS_SUCCESS, "onto: the photo is looked at")) return false;
+    bool ok = Require(onto(L"\\Photos") == STATUS_OBJECT_NAME_COLLISION, "onto: the folder in use is already there") &&
+        Require(onto(L"\\Photos\\one.jpg") == STATUS_SUCCESS && onto(L"\\New") == STATUS_SUCCESS, "onto: files and new names are left alone");
+    // Its own new name, such as other capitals, is no folder in the way.
+    ok = ok && Require(CB_Open(&fs, name.data(), FILE_DIRECTORY_FILE, DELETE, &renamed, &info) == STATUS_SUCCESS &&
+        onto(L"\\Photos") == STATUS_SUCCESS, "onto: a folder that gets another name itself");
+    if (renamed) CB_Cleanup(&fs, renamed, nullptr, 0), CB_Close(&fs, renamed);
+    ok = ok && Require(onto(L"\\Photos") == STATUS_OBJECT_NAME_COLLISION, "onto: there again once that is over");
+    CB_Close(&fs, photo);
+    return ok;
+}

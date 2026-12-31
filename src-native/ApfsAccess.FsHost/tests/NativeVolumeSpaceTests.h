@@ -56,7 +56,10 @@ bool TestManifestVolumeInfoUsesNonblockingSharedCapacity()
         std::unique_lock<std::mutex> metadata_lock(alpha->metadata_mutex);
         auto reader = std::async(std::launch::async, [&] {
             FSP_FSCTL_VOLUME_INFO during{};
-            return CB_GetVolumeInfo(&fs, &during) == STATUS_SUCCESS && during.FreeSize != 888888888;
+            // The space is unknown in the middle of a save. "0 of 0" would stop Explorer for two seconds.
+            return CB_GetVolumeInfo(&fs, &during) == STATUS_SUCCESS &&
+                !coordinator->LookupSharedSpace(coordinator->ContainerUuidHex(), 101) &&
+                during.TotalSize == before.TotalSize && during.FreeSize == before.FreeSize;
         });
         responsive = reader.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready;
         metadata_lock.unlock();
@@ -80,7 +83,7 @@ bool TestManifestVolumeInfoUsesNonblockingSharedCapacity()
     ok &= Require(coordinator->DrainAndStop(std::chrono::seconds(5)).clean, "shared capacity coordinator drains");
     FSP_FSCTL_VOLUME_INFO stopped{};
     ok &= Require(CB_GetVolumeInfo(&fs, &stopped) == STATUS_SUCCESS &&
-        stopped.FreeSize == 0 && stopped.TotalSize == 0,
-        "invalidated shared capacity cannot reuse stale per-volume values");
+        stopped.FreeSize == after.FreeSize && stopped.TotalSize == after.TotalSize,
+        "the last shared capacity stays, never a stale per-volume value");
     return ok;
 }

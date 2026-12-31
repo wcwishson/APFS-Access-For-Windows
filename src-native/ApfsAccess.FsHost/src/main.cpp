@@ -384,6 +384,7 @@ struct Node
     std::uint32_t open_handle_count = 0;
     std::uint32_t live_context_count = 0;
     std::uint32_t nameless_handle_count = 0, nameless_context_count = 0; // those of both that need no name
+    std::uint32_t renaming_handle_count = 0; // handles that may rename or delete
     bool kept_for_readers = false; // its contents outlive the name; see KeepForReadersOfDeletedFile
     // Retired contexts still pin payloads until their Close work has finished.
     std::uint32_t closing_context_count = 0;
@@ -2064,6 +2065,7 @@ struct MountContext
     std::unordered_map<DWORD, OperationActivity> operation_activity;
     FSP_FILE_SYSTEM_OPERATION_GUARD* original_operation_enter = nullptr;
     FSP_FILE_SYSTEM_OPERATION_GUARD* original_operation_leave = nullptr;
+    FSP_FILE_SYSTEM_OPERATION* original_create_operation = nullptr;
     FSP_FILE_SYSTEM_OPERATION_GUARD* root_observation_original_operation_enter = nullptr;
     FSP_FILE_SYSTEM_OPERATION_GUARD* root_observation_original_operation_leave = nullptr;
     PerfCounter perf_operation_guard_wait;
@@ -2079,6 +2081,7 @@ struct MountContext
     std::uint32_t reported_allocation_unit_bytes = 4096;
     std::optional<std::uint64_t> reported_total_size_bytes;
     std::optional<std::uint64_t> reported_free_size_bytes;
+    std::uint64_t last_total_size = 0, last_free_size = 0; // what Windows was told last
     mutable std::mutex reported_volume_info_mutex;
     std::atomic<bool> mount_ready{false};
     std::atomic<bool> manifest_mount_attached{false};
@@ -3258,6 +3261,34 @@ NTSTATUS ObserveOperationLeave(FSP_FILE_SYSTEM* fs,
     return status;
 }
 
+std::shared_ptr<Node> FindNode(MountContext* c, const std::wstring& path);
+bool IsFolderWithOpenContents(MountContext* c, const std::wstring& path);
+
+// WinFsp says "not a folder" where Windows says that the name is taken, or that there is no such folder.
+// Explorer only merges, asks or makes missing folders after the answers it knows from Windows.
+NTSTATUS CreateWithWindowsAnswers(FSP_FILE_SYSTEM* fs,
+    FSP_FSCTL_TRANSACT_REQ* request, FSP_FSCTL_TRANSACT_RSP* response)
+{
+    auto& context = *static_cast<MountContext*>(fs->UserContext);
+    // Something is about to be moved onto a folder. When a file in that folder is open, the driver would say "denied"
+    // without asking us, and Explorer gives up. After "already there", as on Windows, it moves the contents one by one.
+    if (request->Req.Create.OpenTargetDirectory &&
+        IsFolderWithOpenContents(&context, reinterpret_cast<PCWSTR>(request->Buffer))) return STATUS_OBJECT_NAME_COLLISION;
+    const auto status = context.original_create_operation(fs, request, response);
+    if (request->Req.Create.NamedStream)
+    {
+        // The driver only lets a hidden file be written anew by programs that say "hidden" themselves, as Windows does.
+        // Windows does not ask that for a note on the file, such as "downloaded from the Internet".
+        const auto done = response->IoStatus.Information;
+        if (NT_SUCCESS(status) && (done == FILE_OVERWRITTEN || done == FILE_SUPERSEDED))
+            response->Rsp.Create.Opened.FileInfo.FileAttributes &= ~(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        return status;
+    }
+    if (status != STATUS_NOT_A_DIRECTORY) return status;
+    if (!FindNode(&context, reinterpret_cast<PCWSTR>(request->Buffer))) return STATUS_OBJECT_PATH_NOT_FOUND;
+    return request->Req.Create.CreateOptions >> 24 == FILE_CREATE ? STATUS_OBJECT_NAME_COLLISION : status;
+}
+
 void InstallOperationDiagnostics(FSP_FILE_SYSTEM* fs)
 {
     if (!fs || !fs->UserContext ||
@@ -3269,6 +3300,11 @@ void InstallOperationDiagnostics(FSP_FILE_SYSTEM* fs)
         context.root_observation_original_operation_leave = fs->LeaveOperation;
         fs->EnterOperation = EnterCachedRootObservationGuard;
         fs->LeaveOperation = LeaveCachedRootObservationGuard;
+        if (auto& create = fs->Operations[FspFsctlTransactCreateKind])
+        {
+            context.original_create_operation = create;
+            create = CreateWithWindowsAnswers;
+        }
     }
     if (!IsPerfCountersEnabled()) return;
     // Time the installed guard before callback entry, including cached probes.
@@ -7906,6 +7942,7 @@ void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
         --open_ctx->node->open_handle_count;
     }
     if (open_ctx->needs_no_name && open_ctx->node->nameless_handle_count != 0) --open_ctx->node->nameless_handle_count;
+    if ((open_ctx->granted_access & DELETE) != 0 && open_ctx->node->renaming_handle_count != 0) --open_ctx->node->renaming_handle_count;
     DiscountOpenProgramLocked(*c, open_ctx->process_id);
     if (open_ctx->write_open && open_ctx->node->write_handle_count > 0)
     {
@@ -7946,6 +7983,7 @@ void AcquireOpenContextAccountingLocked(
     open_ctx->process_id = CountOpenProgramLocked(*c);
     open_ctx->needs_no_name = CanDoWithoutTheName(*open_ctx);
     if (open_ctx->needs_no_name) ++node->nameless_handle_count, ++node->nameless_context_count;
+    if ((open_ctx->granted_access & DELETE) != 0) ++node->renaming_handle_count;
     if (open_ctx->write_open)
     {
         ++node->write_handle_count;
@@ -8443,6 +8481,7 @@ NTSTATUS LocalNamedStreamError(DWORD error)
     switch (error)
     {
     case ERROR_INVALID_HANDLE: return STATUS_INVALID_HANDLE;
+    case ERROR_FILE_EXISTS: return STATUS_OBJECT_NAME_COLLISION;
     case ERROR_FILE_NOT_FOUND: return STATUS_OBJECT_NAME_NOT_FOUND;
     case ERROR_PATH_NOT_FOUND: return STATUS_OBJECT_PATH_NOT_FOUND;
     case ERROR_INVALID_NAME: return STATUS_OBJECT_NAME_INVALID;
@@ -19923,6 +19962,16 @@ bool HasRenameOpenHandleConflictLocked(
     return false;
 }
 
+// Not when the folder itself may be what gets a new name: from "photos" to "Photos" is the same folder.
+bool IsFolderWithOpenContents(MountContext* c, const std::wstring& path)
+{
+    if (!IsMutationWriteEnabled(c)) return false;
+    const auto normalized = NormalizePath(path);
+    ObservedMutexGuard lock(c->mutex, &c->perf_namespace_mutex_wait, &c->perf_namespace_mutex_hold);
+    const auto node = TryGetVisibleNodeLockedNormalized(c, normalized);
+    return node && node->is_directory && node->renaming_handle_count == 0 && HasRenameOpenHandleConflictLocked(c, node, nullptr);
+}
+
 bool RemoveNodeRecursiveValidatedLocked(MountContext* c, const std::shared_ptr<Node>& node)
 {
     if (!c || !node)
@@ -20362,8 +20411,15 @@ NTSTATUS CB_GetVolumeInfo(FSP_FILE_SYSTEM* fs, FSP_FSCTL_VOLUME_INFO* v)
     {
         free_size = total_size;
     }
-    v->TotalSize = total_size.value_or(0);
-    v->FreeSize = free_size.value_or(0);
+    {
+        // While a save is under way the space is unknown for a moment. "0 of 0" would make Explorer refuse
+        // to copy and programs think the drive is full, and Windows remembers it for two seconds.
+        std::lock_guard<std::mutex> lock(c->reported_volume_info_mutex);
+        if (total_size) c->last_total_size = *total_size;
+        if (free_size) c->last_free_size = *free_size;
+        v->TotalSize = c->last_total_size;
+        v->FreeSize = (std::min)(c->last_free_size, c->last_total_size);
+    }
     std::wstring label;
     {
         std::lock_guard label_lock(c->volume_label_mutex);
@@ -20635,7 +20691,9 @@ void ConfigureVolumeParamsForExplorer(MountContext& ctx, const FILETIME& now, FS
     vp.VolumeInfoTimeoutValid = 1;
     vp.VolumeInfoTimeout = 2000;
     vp.DirInfoTimeoutValid = 1;
-    vp.DirInfoTimeout = 2000;
+    // Kept lists are not always thrown away in time: with a second window on the folder, a file that was
+    // just renamed or deleted could stay in the list for these two seconds. Asking anew costs next to nothing.
+    vp.DirInfoTimeout = 0;
     vp.SecurityTimeoutValid = 1;
     vp.SecurityTimeout = 2000;
     vp.StreamInfoTimeoutValid = 1;
@@ -21186,7 +21244,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
             desired_access,
             ResolveHydrationShareMode(IsMutationWriteEnabled(c), granted_access, o->write_open),
             nullptr,
-            OPEN_ALWAYS,
+            CREATE_NEW,
             kHydrationCacheFileAttributes,
             nullptr);
         if (o->file == INVALID_HANDLE_VALUE)
@@ -23340,7 +23398,9 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
         }
         if (HasRenameOpenHandleConflictLocked(c, node, current_open))
         {
-            return trace_return(STATUS_SHARING_VIOLATION, L"open-conflict");
+            // For a folder Windows says "denied". Explorer then looks for the open file and names it,
+            // where "in use" makes it speak of an invalid path.
+            return trace_return(node->is_directory ? STATUS_ACCESS_DENIED : STATUS_SHARING_VIOLATION, L"open-conflict");
         }
 
         auto old_parent = TryGetNodeLockedNormalized(c, old_parent_path);
@@ -25885,20 +25945,24 @@ NTSTATUS CB_GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR file_name, PUINT32 attr
     auto n = FindNodeNormalized(c, lookup_path);
     if (!n)
     {
-        ObservedMutexGuard lock(
-            c->mutex,
-            &c->perf_namespace_mutex_wait,
-            &c->perf_namespace_mutex_hold);
-        auto hidden = TryGetNodeLockedNormalized(c, lookup_path);
-        if (hidden && IsDeleteBlockedStateLocked(hidden))
         {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+            ObservedMutexGuard lock(
+                c->mutex,
+                &c->perf_namespace_mutex_wait,
+                &c->perf_namespace_mutex_hold);
+            auto hidden = TryGetNodeLockedNormalized(c, lookup_path);
+            if (hidden && IsDeleteBlockedStateLocked(hidden))
+            {
+                return STATUS_OBJECT_NAME_NOT_FOUND;
+            }
+            if (HasDeletePendingAncestorLockedNormalized(c, lookup_path))
+            {
+                return STATUS_DELETE_PENDING;
+            }
         }
-        if (HasDeletePendingAncestorLockedNormalized(c, lookup_path))
-        {
-            return STATUS_DELETE_PENDING;
-        }
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        // As Windows does, tell a missing file from a missing folder on the way to it.
+        const auto parent = FindNodeNormalized(c, ParentOfNormalizedPath(lookup_path));
+        return parent && IsWindowsDirectory(*parent) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
     }
     std::shared_ptr<const NativeInodeSecurity> security;
     {
@@ -26331,16 +26395,12 @@ NTSTATUS CB_Open(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UI
                 auto pth = o->named_stream
                     ? std::filesystem::path(HydrationStreamPath(c, *n, o->stream_name))
                     : HydrationPath(c, *n);
-                const auto creation_disposition = (o->named_stream && mutation_access_requested &&
-                    !(create_options & FILE_DELETE_ON_CLOSE) && (o->allow_write_data || o->allow_append_data))
-                    ? OPEN_ALWAYS
-                    : OPEN_EXISTING;
                 o->file = CreateFileW(
                     pth.wstring().c_str(),
                     desired_access,
                     ResolveHydrationShareMode(mutation_enabled, granted_access, o->write_open),
                     nullptr,
-                    creation_disposition,
+                    OPEN_EXISTING,
                     kHydrationCacheFileAttributes,
                     nullptr);
             }
