@@ -327,6 +327,12 @@ impl Dashboard {
     }
 }
 
+/// When the app is started again right after it was quit, the browser part of the old window
+/// is still closing and keeps its folder ("resource in use"). That takes a moment.
+const STILL_CLOSING: &str = "0x800700AA";
+const NEXT_TRY: std::time::Duration = std::time::Duration::from_millis(250);
+const MOST_TRIES: u32 = 60;
+
 /// Runs the UI on the current thread (it must be the main thread) until [`HostCommand::Quit`].
 /// `start` receives a handle once, before the loop starts; `on_event` gets every [`HostEvent`].
 pub fn run(
@@ -362,6 +368,7 @@ pub fn run(
     let mut place = None;
     let mut latest = (String::from("null"), false);
     let mut is_quitting = false;
+    let mut tries = 0;
     start(handle.clone());
 
     event_loop.run(move |event, target, control_flow| {
@@ -412,8 +419,20 @@ pub fn run(
                     let (forward, calls) = (matches!(command, HostCommand::Show), matches!(command, HostCommand::CallAttention));
                     if dashboard.is_none() {
                         match Dashboard::open(target, handle.proxy.clone(), &config, &mut context, latest.1, place, forward) {
-                            Ok(open) => dashboard = Some(open),
-                            Err(error) => on_event(HostEvent::WindowFailed(error), &handle),
+                            Ok(open) => (dashboard, tries) = (Some(open), 0),
+                            Err(error) if error.contains(STILL_CLOSING) && tries < MOST_TRIES => {
+                                tries += 1;
+                                let handle = handle.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(NEXT_TRY);
+                                    handle.send(command)
+                                });
+                                return;
+                            }
+                            Err(error) => {
+                                tries = 0;
+                                on_event(HostEvent::WindowFailed(error), &handle);
+                            }
                         }
                     }
                     match &mut dashboard {

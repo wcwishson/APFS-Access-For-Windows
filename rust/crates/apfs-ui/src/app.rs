@@ -1,6 +1,7 @@
 //! Connects the window and the tray to the service: draws every change and carries out what the
 //! person at the PC asks for. Work runs on its own thread, one at a time; the window stays alive.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -421,11 +422,21 @@ impl App {
             HostEvent::TrayClicked => {
                 self.handle.send(HostCommand::Show);
             }
-            HostEvent::WindowFailed(error) => apfs_win::dialog::message(&format!(
-                "{}\n\n{}\n\n{error}",
-                words::say("The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands."),
-                words::say("Install or repair the Microsoft Edge WebView2 Runtime and try again."),
-            )),
+            HostEvent::WindowFailed(error) => {
+                let text = format!(
+                    "{}\n\n{}\n\n{error}",
+                    words::say("The APFS Access window could not be opened. Your drives keep working; the tray icon has the main commands."),
+                    words::say("Install or repair the Microsoft Edge WebView2 Runtime and try again."),
+                );
+                // On a thread of its own: the app must go on, and can be quit, while nobody has read it.
+                static IS_SHOWN: AtomicBool = AtomicBool::new(false);
+                if !IS_SHOWN.swap(true, Ordering::SeqCst) {
+                    std::thread::spawn(move || {
+                        apfs_win::dialog::message(&text);
+                        IS_SHOWN.store(false, Ordering::SeqCst);
+                    });
+                }
+            }
             HostEvent::Shown(is_open) => {
                 self.change(|state| {
                     state.is_open = is_open;
