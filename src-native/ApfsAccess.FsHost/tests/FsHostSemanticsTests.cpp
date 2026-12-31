@@ -15412,19 +15412,6 @@ bool TestIndependentWindowsTimestamps(bool manifest)
                 "same desired Windows times and zero sentinels produce no metadata, checkpoint or WAL mutation");
         };
         if (!unchanged()) return false;
-        for (std::size_t field = 0; field != 4; ++field)
-        for (const auto invalid : {epoch - 1, InodeMetadataPatch::MaxTime + 1})
-        {
-            Times request{}; request[field] = invalid;
-            const auto before = ReadFileBytes(image), wal = ReadFileBytes(root / "accepted.wal");
-            const auto checkpoint = store.CheckpointXid();
-            if (!Require(set_times(writer, request, FILE_ATTRIBUTE_HIDDEN) == STATUS_INVALID_PARAMETER &&
-                    store.PendingMutationCount() == 0 && ManifestQueuedRequestCount(&context) == 0 &&
-                    CB_Flush(&fs, writer, &info) == STATUS_SUCCESS && store.CheckpointXid() == checkpoint &&
-                    ReadFileBytes(image) == before && ReadFileBytes(root / "accepted.wal") == wal,
-                    "invalid time rejects before staging either timestamps or the companion DOS attribute") ||
-                    !verify_live(expected_raw, "invalid timestamps leave all alias times unchanged")) return false;
-        }
         if (!Require(set_times(reader, Times{epoch, 0, 0, 0}) == STATUS_ACCESS_DENIED,
                 "timestamp writes cannot escalate read-only alias access")) return false;
         Times request{};
@@ -17891,9 +17878,10 @@ bool TestAllocationSizeCacheRollback()
         std::vector<std::byte> actual(expected.size() + 1);
         ULONG read = 0;
         const auto read_status = CB_Read(&fs, handle, actual.data(), 0, static_cast<ULONG>(actual.size()), &read);
-        ok &= Require(write_only ? read_status == STATUS_ACCESS_DENIED : read_status == STATUS_SUCCESS &&
+        // Windows keeps programs from reading by a write-only handle; its own file cache may.
+        ok &= Require(read_status == STATUS_SUCCESS &&
                 read == expected.size() && std::equal(expected.begin(), expected.end(), actual.begin()),
-            "failed overwrite preserves bytes and the caller's original read permissions");
+            "failed overwrite preserves bytes, also for the file cache behind a write-only handle");
         ok &= Require(ReadFileBytes(cache_path) == expected && std::filesystem::file_size(cache_path) == expected.size(),
             "failed overwrite restores exact backing bytes and physical EOF");
         std::vector<std::filesystem::path> remaining_files;
@@ -29029,7 +29017,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
 {
     // Real local NTFS ADS and callbacks, with no mount or native staging mock.
     // The runner selects the scratch volume through TEMP/TMP.
-    const auto run = [](unsigned scenario) -> bool
+    const auto run = [](unsigned scenario, bool closed_by_programs = true) -> bool
     {
         MountContext context{};
         context.overlay_write_enabled = true;
@@ -29160,15 +29148,16 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
             const bool first_ads = kinds == 0 || kinds == 2;
             const bool second_ads = kinds == 0 || kinds == 1 || kinds == 4;
             const bool late_latch = variant == 4 || variant == 5;
-            // Nothing but notes is open when the delete arrives, so it is done right there.
-            const bool gone_at_once = variant == 0 || variant == 4 || variant == 6;
+            // Unless a program has the file itself open when the delete arrives, it is done right there.
+            // What only Windows still holds, notes and files that were closed, does not count.
+            const bool gone_at_once = closed_by_programs || variant == 0 || variant == 4 || variant == 6;
             if (!Require(open(first_ads ? alpha_path : file->path.c_str(), FILE_READ_DATA, retained) == STATUS_SUCCESS &&
                     open(second_ads ? beta_path : file->path.c_str(), FILE_READ_DATA, extra) == STATUS_SUCCESS,
                     "Open the two concurrent contexts") ||
                 !invariants(true) || !read(retained, first_ads ? alpha_bytes : base_bytes) ||
                 !read(extra, second_ads ? beta_bytes : base_bytes)) return false;
-            CB_Cleanup(&fs, retained, nullptr, 0);
-            CB_Cleanup(&fs, extra, nullptr, 0);
+            if (closed_by_programs || first_ads) CB_Cleanup(&fs, retained, nullptr, 0);
+            if (closed_by_programs || second_ads) CB_Cleanup(&fs, extra, nullptr, 0);
             if (!late_latch)
             {
                 if (!Require(open(file->path.c_str(), DELETE, target,
@@ -29204,7 +29193,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                 close(target);
             }
             if (!Require(file->delete_latched != gone_at_once && context.nodes.contains(Key(file->path)) != gone_at_once,
-                    "Only a context of the file itself preserves the independent base latch") ||
+                    "Only a program that has the file itself open preserves the independent base latch") ||
                 !read(extra, second_ads ? beta_bytes : base_bytes)) return false;
             const auto physical = CreateFileW(base_storage.c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -29570,7 +29559,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
     if (concurrent_only)
     {
         for (unsigned scenario = 29; scenario != 39; ++scenario)
-            if (!run(scenario))
+            if (!run(scenario, false) || !run(scenario, true))
             {
                 std::cerr << "[DETAIL] concurrent-close scenario " << scenario << std::endl;
                 ok = false;
@@ -38857,7 +38846,12 @@ int main(int argc, char** argv)
     ok &= trace_case(R"TRACE(TestASaveInTheMiddleOfACopy())TRACE", [&]() { return TestASaveInTheMiddleOfACopy(); });
     ok &= trace_case(R"TRACE(TestASaveCanComeBeforeAnyChange())TRACE", [&]() { return TestASaveCanComeBeforeAnyChange(); });
     ok &= trace_case(R"TRACE(TestCapitalsInTheFolderOfANewName())TRACE", [&]() { return TestCapitalsInTheFolderOfANewName(); });
-    ok &= trace_case(R"TRACE(TestAFolderGoesOnlyAfterTheLastOpenFileInIt())TRACE", [&]() { return TestAFolderGoesOnlyAfterTheLastOpenFileInIt(); });
+    ok &= trace_case(R"TRACE(TestAFolderGoesWhileAFileInItIsOpen(false))TRACE", [&]() { return TestAFolderGoesWhileAFileInItIsOpen(false); });
+    ok &= trace_case(R"TRACE(TestAFolderGoesWhileAFileInItIsOpen(true))TRACE", [&]() { return TestAFolderGoesWhileAFileInItIsOpen(true); });
+    ok &= trace_case(R"TRACE(TestTheFileCacheDoesNotHoldUpADelete(false))TRACE", [&]() { return TestTheFileCacheDoesNotHoldUpADelete(false); });
+    ok &= trace_case(R"TRACE(TestTheFileCacheDoesNotHoldUpADelete(true))TRACE", [&]() { return TestTheFileCacheDoesNotHoldUpADelete(true); });
+    ok &= trace_case(R"TRACE(TestTheFileCacheMayUseAnyHandle())TRACE", [&]() { return TestTheFileCacheMayUseAnyHandle(); });
+    ok &= trace_case(R"TRACE(TestANameThatDoesNotFitIsOnlyRefused())TRACE", [&]() { return TestANameThatDoesNotFitIsOnlyRefused(); });
     ok &= trace_case(R"TRACE(TestHandlesThatOutliveTheMountAreForgotten())TRACE", [&]() { return TestHandlesThatOutliveTheMountAreForgotten(); });
     ok &= trace_case(R"TRACE(TestALongCopyIsSavedInParts())TRACE", [&]() { return TestALongCopyIsSavedInParts(); });
     ok &= trace_case(R"TRACE(TestStreamedPiecesWithASaveInBetween())TRACE", [&]() { return TestStreamedPiecesWithASaveInBetween(); });

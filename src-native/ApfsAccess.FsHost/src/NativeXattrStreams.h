@@ -48,7 +48,8 @@ NTSTATUS NativeXattrValue(MountContext* c, OpenContext* o, std::uint64_t offset,
     {
         // A snapshot is captured immediately before native unlink/replacement,
         // never hydrated at Open. It belongs to the retained inode identity.
-        if (!o->native_xattr->unlinked_value || c->metadata_store->LookupCommittedInodeByObjectId(id))
+        // The delete itself may not have reached the drive yet.
+        if (!o->native_xattr->unlinked_value || c->metadata_store->LookupWorkingInodeByObjectId(id))
             return STATUS_OBJECT_NAME_NOT_FOUND;
         const auto& retained = *o->native_xattr->unlinked_value;
         size = retained.size();

@@ -384,6 +384,7 @@ struct Node
     std::uint32_t open_handle_count = 0;
     std::uint32_t live_context_count = 0;
     std::uint32_t nameless_handle_count = 0, nameless_context_count = 0; // those of both that need no name
+    bool kept_for_readers = false; // its contents outlive the name; see KeepForReadersOfDeletedFile
     // Retired contexts still pin payloads until their Close work has finished.
     std::uint32_t closing_context_count = 0;
     bool cancel_delete_after_closes = false;
@@ -7877,18 +7878,20 @@ void DiscountOpenProgramLocked(MountContext& c, UINT32 process_id)
 bool CanDoWithoutTheName(const OpenContext& open)
 {
     if (open.named_stream) return !open.native_xattr;
+    // Only an empty folder is deleted; whoever still looks into it finds nothing there.
+    if (open.node->is_directory) return true;
     return open.node->node_kind == NodeKind::RegularFile && open.granted_access != 0 &&
         (open.granted_access & ~static_cast<UINT32>(FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)) == 0;
 }
 
 std::uint32_t ContextsThatNeedTheName(const Node& node)
 {
-    return node.live_context_count - (std::min)(node.live_context_count, node.nameless_context_count);
+    return node.kept_for_readers ? 0 : node.live_context_count - (std::min)(node.live_context_count, node.nameless_context_count);
 }
 
 std::uint32_t HandlesThatNeedTheName(const Node& node)
 {
-    return node.open_handle_count - (std::min)(node.open_handle_count, node.nameless_handle_count);
+    return node.kept_for_readers ? 0 : node.open_handle_count - (std::min)(node.open_handle_count, node.nameless_handle_count);
 }
 
 void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
@@ -19903,9 +19906,8 @@ bool HasRenameOpenHandleConflictLocked(
             continue;
         }
 
-        const auto is_source = candidate == source;
-        const auto is_descendant = IsDescendantPathNormalized(c, candidate->path, source->path);
-        if (!is_source && !is_descendant)
+        // Someone who only looks at the folder itself, such as a second Explorer window, goes along with it.
+        if (candidate == source || !IsDescendantPathNormalized(c, candidate->path, source->path))
         {
             continue;
         }
@@ -20779,6 +20781,16 @@ std::vector<apfsaccess::rw::MetadataStore::MutationRequest> NativeContentCallbac
 
 #include "FreshFileCohortAcceptance.h"
 
+// Windows knows dates from 1601 on, a drive holds those from 1970 to 2554. A file from outside takes the
+// nearest one instead of being refused.
+InodeTimes NearestStorableTimes(InodeTimes times)
+{
+    using Patch = apfsaccess::rw::InodeMetadataPatch;
+    for (auto* time : {&times.create_time_utc, &times.modification_time_utc, &times.change_time_utc, &times.access_time_utc})
+        if (*time != 0) *time = std::clamp(*time, Patch::UnixEpochTicks, Patch::MaxTime);
+    return times;
+}
+
 bool ValidRequestedInodeTimes(const InodeTimes& times)
 {
     constexpr std::uint64_t epoch = 116444736000000000ULL;
@@ -21067,6 +21079,14 @@ bool SetCachedAllocationSize(HANDLE file, std::uint64_t size)
     return SetFileInformationByHandle(file, FileAllocationInfo, &allocation, sizeof(allocation)) != FALSE;
 }
 
+// A name the drive cannot hold has to be refused here: once it is on its way to the drive, it stops all writing.
+NTSTATUS NameFitsTheDrive(const MountContext* c, const std::wstring& path)
+{
+    using apfsaccess::rw::ApfsNameError;
+    const auto key = apfsaccess::rw::ApfsNameCodec::CanonicalWindowsComponentKey(LeafNameOfNormalizedPath(path), NamePolicyForContext(c));
+    return key.ok() ? STATUS_SUCCESS : key.error == ApfsNameError::NameTooLong ? STATUS_NAME_TOO_LONG : STATUS_OBJECT_NAME_INVALID;
+}
+
 NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UINT32 granted_access, UINT32 attributes, PSECURITY_DESCRIPTOR security_descriptor, UINT64 allocation_size, PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info)
 {
     auto* c = Ctx(fs);
@@ -21206,6 +21226,7 @@ NTSTATUS CB_Create(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, 
     {
         return STATUS_OBJECT_NAME_INVALID;
     }
+    if (const auto fits = NameFitsTheDrive(c, path); !NT_SUCCESS(fits)) return fits;
 
     std::vector<std::byte> creation_security;
     if (IsNativeWriteEnabled(c) && security_descriptor)
@@ -21947,7 +21968,11 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     {
         return HandleMutationWriteDisabled(c, L"Write");
     }
-    if (!o->allow_write_data && !o->allow_append_data)
+    // Windows itself turns away programs that may not write. Constrained writes are changes a program
+    // made already, in the file cache or in a mapped file; the cache saves them by the first handle it
+    // knows, whatever that one was opened for. Refusing them would lose the changes.
+    const bool from_file_cache = constrained_io && !o->native_xattr;
+    if (!o->allow_write_data && !o->allow_append_data && !from_file_cache)
     {
         return STATUS_ACCESS_DENIED;
     }
@@ -21965,7 +21990,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     {
         off = current_size;
     }
-    else if (!o->allow_write_data && o->allow_append_data)
+    else if (!o->allow_write_data && o->allow_append_data && !from_file_cache)
     {
         return STATUS_ACCESS_DENIED;
     }
@@ -22033,6 +22058,17 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
             return STATUS_IO_DEVICE_ERROR;
         }
     }
+    // A handle for reading has its copy open for reading, too.
+    HANDLE cache_file = o->file, own_file = INVALID_HANDLE_VALUE;
+    ScopeExit close_own_file{[&]() { if (own_file != INVALID_HANDLE_VALUE) CloseHandle(own_file); }};
+    const auto open_for_writing = [&](const std::filesystem::path& path)
+    {
+        if (o->allow_write_data || o->allow_append_data) return true;
+        own_file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        cache_file = own_file;
+        return own_file != INVALID_HANDLE_VALUE;
+    };
     if (o->named_stream)
     {
         std::unique_lock<std::mutex> stream_lock(c->mutex);
@@ -22045,7 +22081,8 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         ov.Offset = (DWORD)(off & 0xffffffffull);
         ov.OffsetHigh = (DWORD)(off >> 32);
         DWORD written = 0;
-        if (!WriteFile(o->file, buf, write_len, &written, &ov))
+        if (!open_for_writing(HydrationStreamPath(c, *o->node, o->stream_name))) return STATUS_IO_DEVICE_ERROR;
+        if (!WriteFile(cache_file, buf, write_len, &written, &ov))
         {
             *done = 0;
             return STATUS_UNSUCCESSFUL;
@@ -22097,6 +22134,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
     // Every alias shares this one live content stream. Mirror its ordered
     // mutations without changing the spool-only path for ordinary files.
     if (o->node->shared_payload) storage_plan.should_write_hydration_file = true;
+    if (storage_plan.should_write_hydration_file && !open_for_writing(HydrationPath(c, *o->node))) return STATUS_IO_DEVICE_ERROR;
     const auto payload_spool_capacity = storage_plan.should_stage_payload_spool
         ? EnsurePayloadSpoolCapacityBeforeNativeWriteBestEffort(c, write_len)
         : PayloadSpoolCapacityOutcome::Ready;
@@ -22165,7 +22203,7 @@ NTSTATUS CB_Write(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG l
         OVERLAPPED ov{};
         ov.Offset = (DWORD)(off & 0xffffffffull);
         ov.OffsetHigh = (DWORD)(off >> 32);
-        if (!WriteFile(o->file, buf, write_len, &written, &ov))
+        if (!WriteFile(cache_file, buf, write_len, &written, &ov))
         {
             *done = 0;
             if (!detached_payload && IsNativeWriteEnabled(c))
@@ -22240,8 +22278,7 @@ NTSTATUS CB_SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID ctx, UINT32 attributes, UINT
     if (!c || !o || !o->node || !info) return STATUS_INVALID_PARAMETER;
     LatencySpan arguments(TraceFor(c), "basic.arguments",
         {attributes, creation_time, last_access_time, last_write_time, change_time, o->node->object_id});
-    const InodeTimes requested{creation_time, last_write_time, change_time, last_access_time};
-    if (!ValidRequestedInodeTimes(requested)) return STATUS_INVALID_PARAMETER;
+    const auto requested = NearestStorableTimes({creation_time, last_write_time, change_time, last_access_time});
     const bool no_op = requested == InodeTimes{} && attributes == INVALID_FILE_ATTRIBUTES;
     ExternalMutationRequestScope mutation_request_scope(c, !no_op);
     if (!mutation_request_scope.Acquired()) return STATUS_VOLUME_DISMOUNTED;
@@ -22891,6 +22928,18 @@ NTSTATUS CB_SetDelete(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, BOOLEAN d
     return trace_return(STATUS_SUCCESS, delete_file ? L"set" : L"clear");
 }
 
+bool HasCurrentCacheFile(MountContext* c, const std::shared_ptr<Node>& node)
+{
+    std::uint64_t size = 0;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        if (HasUnrestoredHydrationLocked(c, node) || IsHydrationStaleLocked(c, node)) return false;
+        size = node->file_size;
+    }
+    std::error_code ec;
+    return std::filesystem::file_size(HydrationPath(c, *node), ec) == size && !ec;
+}
+
 bool RetainOpenReplacementPayload(MountContext* c, const std::shared_ptr<Node>& node)
 {
     if (!node || node->node_kind != NodeKind::RegularFile || node->object_id == 0) return true;
@@ -22898,8 +22947,10 @@ bool RetainOpenReplacementPayload(MountContext* c, const std::shared_ptr<Node>& 
         std::lock_guard<std::mutex> lock(c->mutex);
         if (!SharedPayloadHasOpenHandles(*node)) return true;
     }
-    // Rename has drained prior writes and owns mutation serialization, but not the namespace lock.
-    if (!EnsureHydrated(c, node)) return false;
+    // The caller owns mutation serialization, but not the namespace lock. What was written
+    // last may still be on its way to the drive, so the committed contents alone are not enough.
+    if (!HasCurrentCacheFile(c, node) && !TryHydrateFromCurrentPayloadOverlay(c, node) &&
+        (HasPendingNativeMutations(c) || !EnsureHydrated(c, node))) return false;
     std::lock_guard<std::mutex> lock(c->mutex);
     if (TryGetNodeLockedNormalized(c, node->path) != node || HasUnrestoredHydrationLocked(c, node)) return false;
     if (node->shared_payload) return true;
@@ -23067,6 +23118,7 @@ NTSTATUS CB_Rename(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_nam
     {
         return trace_return(STATUS_OBJECT_NAME_INVALID, L"invalid-path");
     }
+    if (const auto fits = NameFitsTheDrive(c, new_path); !NT_SUCCESS(fits)) return trace_return(fits, L"name-does-not-fit");
     auto* current_open = (OpenContext*)ctx;
     if (old_path == new_path)
     {
@@ -23702,6 +23754,36 @@ bool HandOverWrittenFiles(MountContext* c, const WrittenFiles<std::shared_ptr<No
     return done;
 }
 
+// A deleted file that others still read keeps its contents to the side, so that its name and its folder
+// are free at once. Copying a large file for this would make the delete slow; that one waits for its readers.
+#ifdef APFSACCESS_FSHOST_UNIT_TEST
+std::uint64_t kKeptForReadersBytes = 64ull << 20;
+#else
+constexpr std::uint64_t kKeptForReadersBytes = 64ull << 20;
+#endif
+void KeepForReadersOfDeletedFile(MountContext* c, const std::shared_ptr<Node>& node, const OpenContext& closing)
+{
+    bool in_use = false, large = false;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        node->kept_for_readers = false;
+        if (node->node_kind != NodeKind::RegularFile) return;
+        in_use = HandlesThatNeedTheName(*node) != 0;
+        large = node->file_size > kKeptForReadersBytes;
+        if (!in_use && ContextsThatNeedTheName(*node) <= (closing.lifetime_accounted && !closing.needs_no_name ? 1u : 0u)) return;
+        if (in_use && large) return;
+    }
+    // A compressed file is always read from the drive.
+    const bool compressed = HasUnsupportedDefaultContentTransform(c, node, false);
+    // Every program has closed the file and only the Windows file cache still holds on to it. After its
+    // folder was moved that can last until the volume is ejected, and nobody reads it any more.
+    const bool worth_keeping = !compressed && (in_use || (!large && HasCurrentCacheFile(c, node)));
+    const bool kept = worth_keeping && RetainOpenReplacementPayload(c, node);
+    std::lock_guard<std::mutex> lock(c->mutex);
+    node->kept_for_readers = !in_use || (kept && node->shared_payload);
+    if (!node->kept_for_readers) TraceMove(c, L"Deleted file waits for its readers: '" + node->path + L"'");
+}
+
 VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
 {
     auto* c = Ctx(fs);
@@ -23985,6 +24067,7 @@ VOID CB_Cleanup(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, ULONG flags)
             {
                 return;
             }
+            KeepForReadersOfDeletedFile(c, found, *o);
 
             std::lock_guard<std::mutex> lock(c->mutex);
             auto node = TryGetNodeLockedNormalized(c, path);
@@ -24030,7 +24113,7 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
     {
         return;
     }
-    if (c && c->tx_manager && o->allow_write_data)
+    if (c && c->tx_manager && (o->allow_write_data || o->mutation_observed.load(std::memory_order_acquire)))
     {
         // From here on a killed program no longer loses what was written through this handle.
         std::lock_guard<std::mutex> lock(c->tx_mutex);
@@ -25017,12 +25100,9 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
     {
         return trace_return(STATUS_INVALID_DEVICE_REQUEST, L"non-regular-node");
     }
-    if (!o->allow_read_data)
-    {
-        return trace_return(STATUS_ACCESS_DENIED, L"permission");
-    }
     if (o->native_xattr)
     {
+        if (!o->allow_read_data) return trace_return(STATUS_ACCESS_DENIED, L"permission");
         MutationCallbackScope mutation(c);
         std::vector<std::byte> bytes;
         std::uint64_t size = 0;
@@ -25067,7 +25147,9 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
 
     std::wstring data_path, committed_read_path;
     std::uint64_t visible_size = 0, expected_object_id = 0;
-    bool authoritative_read = metadata_read_fallback;
+    // Windows itself turns away programs that may not read. What still comes through a handle that
+    // is only for writing is the file cache, filling its pages by the first handle it knows.
+    bool authoritative_read = metadata_read_fallback || !o->allow_read_data;
     {
         std::unique_lock<std::mutex> lock;
         if (c) lock = std::unique_lock<std::mutex>(c->mutex);
@@ -25075,6 +25157,9 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
         committed_read_path = CommittedReadPathForNodeLocked(c, *o->node);
         visible_size = o->node->file_size;
         expected_object_id = o->node->object_id;
+        // Its name may belong to another file by now.
+        if (o->node->namespace_detached && !o->node->shared_payload && !o->named_stream && payload_file == INVALID_HANDLE_VALUE)
+            return trace_return(STATUS_FILE_DELETED, L"deleted");
         // A cleaned-up single-name context can retain an older cache handle
         // after another open republishes hydration and clears its stale flag.
         authoritative_read = authoritative_read || (c && c->metadata_store &&
@@ -25085,6 +25170,14 @@ NTSTATUS CB_Read(FSP_FILE_SYSTEM* fs, PVOID ctx, PVOID buf, UINT64 off, ULONG le
             detached_read = CreateFileW(HydrationPath(c, *o->node).c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             payload_file = detached_read;
+        }
+        else if (!o->allow_read_data && payload_file != INVALID_HANDLE_VALUE && !HasUnrestoredHydrationLocked(c, o->node))
+        {
+            // Its own handle cannot read either.
+            detached_read = CreateFileW((o->named_stream ? std::filesystem::path(HydrationStreamPath(c, *o->node, o->stream_name)) :
+                HydrationPath(c, *o->node)).c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (detached_read != INVALID_HANDLE_VALUE) payload_file = detached_read;
         }
     }
 
@@ -27758,6 +27851,92 @@ bool WriteContainerStatusFile(
     return WriteContainerStatusContents(process_args.status_file, json.str());
 }
 
+// Tells Windows how the opened name is really spelled. Without this it takes the name in capitals:
+// programs that ask where a file is get it so, and a rename to just that spelling never arrives.
+void TellSpelling(FSP_FILE_SYSTEM* fs, const wchar_t* opened, PVOID ctx, FSP_FSCTL_FILE_INFO* info)
+{
+    auto* c = Ctx(fs);
+    const auto* o = static_cast<const OpenContext*>(ctx);
+    if (!c || !o || !o->node || !opened || !info) return;
+    const std::wstring_view asked(opened);
+    std::wstring name;
+    {
+        std::lock_guard<std::mutex> lock(c->mutex);
+        name = o->node->path;
+    }
+    if (o->named_stream && asked.size() > name.size()) name.append(asked.substr(name.size()));
+    // Only upper and lower case may differ. Anything else, such as an accent stored apart from its letter, stays as asked.
+    auto* open = FspFileSystemGetOpenFileInfo(info);
+    const auto bytes = name.size() * sizeof(wchar_t);
+    if (name.size() != asked.size() || !open->NormalizedName || bytes > open->NormalizedNameSize || bytes > 0xFFFE ||
+        CompareStringOrdinal(name.data(), static_cast<int>(name.size()), asked.data(), static_cast<int>(asked.size()), TRUE) != CSTR_EQUAL) return;
+    std::memcpy(open->NormalizedName, name.data(), bytes);
+    open->NormalizedNameSize = static_cast<UINT16>(bytes);
+}
+
+// Windows tells us that a handle is gone a little after the program closed it. What fails only for
+// that reason is tried once more when the last such message has come.
+template <typename Ready>
+bool AfterClosingHandles(MountContext* c, Ready ready)
+{
+    for (DWORD wait = 1; wait <= 256; wait *= 2)
+    {
+        {
+            std::lock_guard<std::mutex> lock(c->mutex);
+            if (ready()) return true;
+        }
+        Sleep(wait);
+    }
+    return false;
+}
+
+bool DeletedNameBecomesFree(MountContext* c, PCWSTR file_name)
+{
+    if (!c || !file_name) return false;
+    const auto path = NormalizePath(file_name);
+    return AfterClosingHandles(c, [&] { return !HasDeletePendingAncestorLockedNormalized(c, path); });
+}
+
+NTSTATUS CB_SetDeletePatient(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR file_name, BOOLEAN delete_file)
+{
+    const auto status = CB_SetDelete(fs, ctx, file_name, delete_file);
+    auto* c = Ctx(fs);
+    const auto* o = static_cast<const OpenContext*>(ctx);
+    if (status != STATUS_DIRECTORY_NOT_EMPTY || !c || !o || !o->node) return status;
+    bool empty = false;
+    const bool ready = AfterClosingHandles(c, [&] { empty = o->node->children.empty(); return !empty || !HasChildBeingDeletedLocked(c, o->node); });
+    return ready && empty ? CB_SetDelete(fs, ctx, file_name, delete_file) : status;
+}
+
+NTSTATUS CB_RenamePatient(FSP_FILE_SYSTEM* fs, PVOID ctx, PWSTR old_name, PWSTR new_name, BOOLEAN replace_if_exists)
+{
+    const auto status = CB_Rename(fs, ctx, old_name, new_name, replace_if_exists);
+    auto* c = Ctx(fs);
+    const auto* o = static_cast<const OpenContext*>(ctx);
+    if (!c || !o || !o->node) return status;
+    const bool again = status == STATUS_SHARING_VIOLATION ? AfterClosingHandles(c, [&] { return !HasRenameOpenHandleConflictLocked(c, o->node, o); }) :
+        status == STATUS_DELETE_PENDING && DeletedNameBecomesFree(c, new_name);
+    return again ? CB_Rename(fs, ctx, old_name, new_name, replace_if_exists) : status;
+}
+
+NTSTATUS CB_CreateSpelled(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UINT32 granted_access, UINT32 attributes, PSECURITY_DESCRIPTOR security_descriptor, UINT64 allocation_size, PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info)
+{
+    auto status = CB_Create(fs, file_name, create_options, granted_access, attributes, security_descriptor, allocation_size, out_ctx, info);
+    if (status == STATUS_DELETE_PENDING && DeletedNameBecomesFree(Ctx(fs), file_name))
+        status = CB_Create(fs, file_name, create_options, granted_access, attributes, security_descriptor, allocation_size, out_ctx, info);
+    if (NT_SUCCESS(status)) TellSpelling(fs, file_name, *out_ctx, info);
+    return status;
+}
+
+NTSTATUS CB_OpenSpelled(FSP_FILE_SYSTEM* fs, PWSTR file_name, UINT32 create_options, UINT32 granted_access, PVOID* out_ctx, FSP_FSCTL_FILE_INFO* info)
+{
+    auto status = CB_Open(fs, file_name, create_options, granted_access, out_ctx, info);
+    if (status == STATUS_DELETE_PENDING && DeletedNameBecomesFree(Ctx(fs), file_name))
+        status = CB_Open(fs, file_name, create_options, granted_access, out_ctx, info);
+    if (NT_SUCCESS(status)) TellSpelling(fs, file_name, *out_ctx, info);
+    return status;
+}
+
 void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
 {
     iface.GetVolumeInfo = CB_GetVolumeInfo;
@@ -27767,8 +27946,8 @@ void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
     iface.GetReparsePoint = CB_GetReparsePoint;
     iface.SetReparsePoint = CB_SetReparsePoint;
     iface.DeleteReparsePoint = CB_DeleteReparsePoint;
-    iface.Create = CB_Create;
-    iface.Open = CB_Open;
+    iface.Create = CB_CreateSpelled;
+    iface.Open = CB_OpenSpelled;
     iface.Overwrite = CB_Overwrite;
     iface.Cleanup = CB_Cleanup;
     iface.Close = CB_Close;
@@ -27779,10 +27958,10 @@ void FillContainerServeInterface(FSP_FILE_SYSTEM_INTERFACE& iface)
     iface.SetBasicInfo = CB_SetBasicInfo;
     iface.SetFileSize = CB_SetFileSize;
     iface.CanDelete = CB_CanDelete;
-    iface.Rename = CB_Rename;
+    iface.Rename = CB_RenamePatient;
     iface.GetSecurity = CB_GetSecurity;
     iface.SetSecurity = CB_SetSecurity;
-    iface.SetDelete = CB_SetDelete;
+    iface.SetDelete = CB_SetDeletePatient;
     iface.GetStreamInfo = CB_GetStreamInfo;
     iface.ReadDirectory = CB_ReadDirectory;
     iface.GetDirInfoByName = CB_GetDirInfoByName;

@@ -87,12 +87,10 @@ bool TestNativeDirectoryXattr(bool manifest)
     value.resize(19);
     if (!read(created, value)) return false;
     if (!Require(NT_SUCCESS(CB_Flush(&fs, created, &info)), "folder attribute durable flush")) return false;
-    if (!Require(CB_Rename(&fs, nullptr, const_cast<PWSTR>(L"\\folder"), const_cast<PWSTR>(L"\\renamed"), FALSE) == STATUS_SHARING_VIOLATION,
-        "folder rename retains existing open-handle exclusion") || !read(created, value)) return false;
+    if (!Require(NT_SUCCESS(CB_Rename(&fs, nullptr, const_cast<PWSTR>(L"\\folder"), const_cast<PWSTR>(L"\\renamed"), FALSE)),
+        "a folder is renamed while it is open itself") || !read(created, value)) return false;
     for (auto handle : handles) CB_Close(&fs, handle);
     handles.clear();
-    if (!Require(NT_SUCCESS(CB_Rename(&fs, nullptr, const_cast<PWSTR>(L"\\folder"), const_cast<PWSTR>(L"\\renamed"), FALSE)),
-        "closed folder rename preserves native attributes")) return false;
     if (!Require(NT_SUCCESS(open(L"\\renamed" + NativeXattrStreamName("user.folder"), GENERIC_ALL, created)) &&
         NT_SUCCESS(open(L"\\renamed:APFS.FinderInfo:$DATA", GENERIC_READ, attribute)), "renamed folder attributes reopen") ||
         !read(created, value) || !read(attribute, finder)) return false;

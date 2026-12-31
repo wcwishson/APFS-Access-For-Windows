@@ -771,10 +771,13 @@ bool TestAFullJournalIsSavedWhileAFileIsOpen()
         "full journal: the drive holds the last contents");
 }
 
-// Someone deletes a folder while a film in it still plays. The film goes when its program closes it; until then
-// the folder is not empty, and nothing else may suffer.
-bool TestAFolderGoesOnlyAfterTheLastOpenFileInIt()
+// Someone deletes a folder while a film in it still plays. The film plays on. A small one is kept to the side and
+// the folder goes at once; with a large one the folder is not empty until the player closes it.
+bool TestAFolderGoesWhileAFileInItIsOpen(bool large)
 {
+    const auto limit = kKeptForReadersBytes;
+    ScopeExit restore{[&] { kKeptForReadersBytes = limit; }};
+    if (large) kKeptForReadersBytes = 1;
     DirectorySymlinkFixture fixture(true);
     if (!fixture.Initialize(true)) return false;
     auto& c = *fixture.context;
@@ -804,17 +807,124 @@ bool TestAFolderGoesOnlyAfterTheLastOpenFileInIt()
             {
                 OpenedFile folder(fs, L"\\Films", DELETE, FILE_DIRECTORY_FILE);
                 if (on_close) CB_Cleanup(&fs, folder.handle, const_cast<PWSTR>(L"\\Films"), FspCleanupDelete);
-                else if (!Require(remove(folder, L"\\Films") == STATUS_DIRECTORY_NOT_EMPTY, "a film plays: the folder is not empty yet")) return false;
+                else if (!Require(remove(folder, L"\\Films") == (large ? STATUS_DIRECTORY_NOT_EMPTY : STATUS_SUCCESS), "a film plays: the folder waits only for a large film")) return false;
             }
             if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "a film plays: the drive can still be saved")) return false;
             if (!Require(player.Reads(text, 0), "a film plays: it goes on")) return false;
             if (!Require(SaveSmallFile(fs, on_close ? L"\\other2" : L"\\other", text), "a film plays: other files are not affected")) return false;
         }
         OpenedFile folder(fs, L"\\Films", DELETE, FILE_DIRECTORY_FILE);
-        if (!Require(on_close ? !folder.handle : remove(folder, L"\\Films") == STATUS_SUCCESS, "a film plays: afterwards the folder goes")) return false;
+        if (!Require(on_close || !large ? !folder.handle : remove(folder, L"\\Films") == STATUS_SUCCESS, "a film plays: afterwards the folder goes")) return false;
     }
     if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "a film plays: everything is saved")) return false;
     apfsaccess::rw::MetadataStore drive(fixture.volume);
     return Require(drive.LoadCanonicalState() && !drive.LookupCommittedInodeByPath(L"\\Films") && drive.LookupCommittedInodeByPath(L"\\other"),
         "a film plays: the drive holds what is left");
+}
+
+// The Windows file cache can hold on to a file that every program has closed, for as long as the volume is
+// mounted. The file, its folder and its name are free all the same, and the next file of that name is not mixed up with it.
+bool TestTheFileCacheDoesNotHoldUpADelete(bool large)
+{
+    const auto limit = kKeptForReadersBytes;
+    ScopeExit restore{[&] { kKeptForReadersBytes = limit; }};
+    if (large) kKeptForReadersBytes = 1;
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    const auto before = BuildPatternPayloadForTest(9000, 5), after = BuildPatternPayloadForTest(9000, 77);
+    FSP_FSCTL_FILE_INFO info{};
+    const auto folder = [&] {
+        PVOID made = nullptr;
+        const auto status = CB_Create(&fs, const_cast<PWSTR>(L"\\Old"), FILE_DIRECTORY_FILE, FILE_READ_DATA, FILE_ATTRIBUTE_DIRECTORY, nullptr, 0, &made, &info);
+        if (made) CB_Close(&fs, made);
+        return status == STATUS_SUCCESS;
+    };
+    const auto remove = [&](const wchar_t* path, UINT32 options) {
+        OpenedFile file(fs, path, DELETE, options);
+        const auto status = file.handle ? CB_SetDelete(&fs, file.handle, const_cast<PWSTR>(path), TRUE) : STATUS_NOT_FOUND;
+        if (file.handle) CB_Cleanup(&fs, file.handle, const_cast<PWSTR>(path), NT_SUCCESS(status) ? FspCleanupDelete : 0);
+        return status == STATUS_SUCCESS;
+    };
+    for (const bool saved : {true, false})
+    {
+        if (!Require(folder() && SaveSmallFile(fs, L"\\Old\\a", before) && (!saved || CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS), "cache keeps a file: a folder with a file")) return false;
+        OpenedFile cached(fs, L"\\Old\\a", FILE_READ_DATA);
+        if (!Require(cached.Reads(before, 0), "cache keeps a file: it is read")) return false;
+        CB_Cleanup(&fs, cached.handle, const_cast<PWSTR>(L"\\Old\\a"), 0);
+        if (!Require(remove(L"\\Old\\a", 0) && remove(L"\\Old", FILE_DIRECTORY_FILE), "cache keeps a file: file and folder are deleted")) return false;
+        if (!Require(folder() && SaveSmallFile(fs, L"\\Old\\a", after), "cache keeps a file: the names are free again")) return false;
+        if (!Require(!cached.Reads(after, 0), "cache keeps a file: the new file is not taken for the old one")) return false;
+        OpenedFile now(fs, L"\\Old\\a", FILE_READ_DATA);
+        if (!Require(now.Reads(after, 0) && CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "cache keeps a file: the new one is saved")) return false;
+        CB_Close(&fs, std::exchange(cached.handle, nullptr));
+        if (!Require(now.Reads(after, 0), "cache keeps a file: letting go of the old one changes nothing")) return false;
+        CB_Close(&fs, std::exchange(now.handle, nullptr));
+        if (!Require(remove(L"\\Old\\a", 0) && remove(L"\\Old", FILE_DIRECTORY_FILE) && CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "cache keeps a file: everything goes")) return false;
+    }
+    apfsaccess::rw::MetadataStore drive(fixture.volume);
+    return Require(drive.LoadCanonicalState() && !drive.LookupCommittedInodeByPath(L"\\Old"), "cache keeps a file: the drive is empty");
+}
+
+// Windows fills and saves its file cache through the first handle it knows, whatever that one was opened for.
+bool TestTheFileCacheMayUseAnyHandle()
+{
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    auto now = BuildPatternPayloadForTest(70000, 5);
+    if (!Require(SaveSmallFile(fs, L"\\mapped", now) && CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS, "file cache: a file is saved")) return false;
+    for (const UINT32 access : {FILE_READ_DATA, FILE_APPEND_DATA})
+    {
+        OpenedFile first(fs, L"\\mapped", access);
+        const auto change = BuildPatternPayloadForTest(4096, static_cast<std::uint8_t>(access + 40));
+        const auto write = [&](std::uint64_t offset, BOOLEAN from_cache, ULONG& done) {
+            FSP_FSCTL_FILE_INFO info{};
+            return CB_Write(&fs, first.handle, const_cast<std::byte*>(change.data()), offset, static_cast<ULONG>(change.size()), FALSE, from_cache, &done, &info);
+        };
+        ULONG done = 0;
+        if (!Require(first.handle && write(8192, TRUE, done) == STATUS_SUCCESS && done == change.size(), "file cache: a change is saved through this handle")) return false;
+        std::ranges::copy(change, now.begin() + 8192);
+        if (access == FILE_READ_DATA && !Require(write(0, FALSE, done) == STATUS_ACCESS_DENIED, "file cache: a program still may not write through it")) return false;
+        if (!Require(first.Reads(now, 0), "file cache: pages are read through this handle")) return false;
+    }
+    if (!Require(CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "file cache: the drive is saved")) return false;
+    apfsaccess::rw::MetadataStore drive(fixture.volume);
+    std::vector<std::byte> actual;
+    return Require(drive.LoadCanonicalState() && drive.ReadCommittedFileRange(L"\\mapped", 0, now.size() + 1, actual) && actual == now,
+        "file cache: the drive holds every change");
+}
+
+// One file with a name that the drive cannot hold must not cost the write access to everything else.
+bool TestANameThatDoesNotFitIsOnlyRefused()
+{
+    DirectorySymlinkFixture fixture(true);
+    if (!fixture.Initialize(true)) return false;
+    auto& c = *fixture.context;
+    c.args.write_max_dirty_transactions = 128;
+    auto fs = BuildFileSystem(&c);
+    const auto text = BuildPatternPayloadForTest(3000, 5);
+    if (!Require(SaveSmallFile(fs, L"\\a", text) && SaveSmallFile(fs, L"\\" + std::wstring(85, L'\x8a9e'), text), "odd names: 85 Chinese letters fit")) return false;
+    const auto create = [&](std::wstring path) {
+        PVOID made = nullptr;
+        FSP_FSCTL_FILE_INFO info{};
+        const auto status = CB_Create(&fs, path.data(), FILE_NON_DIRECTORY_FILE, FILE_WRITE_DATA, FILE_ATTRIBUTE_NORMAL, nullptr, 0, &made, &info);
+        if (made) CB_Close(&fs, made);
+        return status;
+    };
+    const std::wstring too_long = L"\\" + std::wstring(86, L'\x8a9e'), half_letter = L"\\half \xd83d.txt";
+    OpenedFile a(fs, L"\\a", DELETE);
+    if (!Require(create(too_long) == STATUS_NAME_TOO_LONG && create(half_letter) == STATUS_OBJECT_NAME_INVALID, "odd names: they are refused") ||
+        !Require(CB_Rename(&fs, a.handle, const_cast<PWSTR>(L"\\a"), const_cast<PWSTR>(too_long.c_str()), TRUE) == STATUS_NAME_TOO_LONG, "odd names: also when renaming")) return false;
+    FSP_FSCTL_FILE_INFO info{};
+    OpenedFile old(fs, L"\\a", FILE_WRITE_ATTRIBUTES);
+    using Patch = apfsaccess::rw::InodeMetadataPatch;
+    const std::uint64_t in_1900 = 94354848000000000ULL, in_2800 = 378429408000000000ULL;
+    if (!Require(CB_SetBasicInfo(&fs, old.handle, INVALID_FILE_ATTRIBUTES, in_1900, 0, in_2800, 0, &info) == STATUS_SUCCESS &&
+            info.CreationTime == Patch::UnixEpochTicks && info.LastWriteTime == Patch::MaxTime, "odd dates: they become the nearest one a drive can hold")) return false;
+    return Require(SaveSmallFile(fs, L"\\b", text) && CB_Flush(&fs, nullptr, nullptr) == STATUS_SUCCESS && !c.write_degraded, "odd names: writing goes on");
 }
