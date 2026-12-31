@@ -490,6 +490,14 @@ fn dialog(icon: &str, title: String, text: String, fields: Value, confirm: &str)
     json!({ "icon": icon, "title": title, "text": text, "fields": fields, "confirm": confirm, "danger": confirm == "Erase" || confirm == "Delete", "stays": !matches!(icon, "rename" | "limit") })
 }
 
+/// The snapshots there are, and the name for a new one.
+fn snapshot_dialog(name: &str, text: &str, rows: Value, new_name: &str) -> Value {
+    let fields = json!([{ "key": "name", "label": "Name of a new snapshot", "value": new_name, "hint": "So that you find the right one later" }]);
+    let mut sheet = dialog("snapshot", format!("Snapshots of “{name}”"), text.into(), fields, "Take Snapshot");
+    sheet["rows"] = rows;
+    sheet
+}
+
 fn format_field() -> Value {
     json!({
         "key": "case", "label": "Format", "value": "", "options": [["", "APFS"], ["on", "APFS (Case-sensitive)"]],
@@ -766,10 +774,7 @@ impl App {
 
     /// `rows` are the snapshots there are; the field below them takes a new one.
     pub(crate) fn ask_snapshot(&self, volume: &str, name: &str, text: &str, rows: Vec<Value>, new_name: &str) {
-        let fields = json!([{ "key": "name", "label": "Name of a new snapshot", "value": new_name, "hint": "So that you find the right one later" }]);
-        let mut sheet = dialog("snapshot", format!("Snapshots of “{name}”"), text.into(), fields, "Take Snapshot");
-        (sheet["rows"], sheet["close"]) = (json!(rows), json!("Done"));
-        self.ask(sheet, Some(Question::Drive(DriveQuestion::AddSnapshot { volume: volume.into() })));
+        self.ask(snapshot_dialog(name, text, json!(rows), new_name), Some(Question::Drive(DriveQuestion::AddSnapshot { volume: volume.into() })));
     }
 
     pub(crate) fn ask_snapshot_deletion(&self, volume: &str, number: &str, name: &str) {
@@ -956,6 +961,8 @@ mod tests {
     fn the_suggested_name_of_a_snapshot_is_allowed() {
         let name = crate::desktop::now();
         assert!(name.len() == 16 && !name.contains(['/', ':', '\\']), "{name}");
+        // Next to "Take Snapshot" the other button is "Cancel", which every question gets that does not name its own.
+        assert!(snapshot_dialog("Photos", "", json!([]), &name)["close"].is_null());
     }
 
     #[test]
@@ -1081,12 +1088,8 @@ mod tests {
         let mut dialogs = json!({
             "erase": erase_dialog(&view::tests::state_with(vec![samsung.clone()]), &samsung), "resize": resize_dialog(&samsung, 0), "add": add_dialog(&samsung, &samsung.containers[0]), "delete": delete_dialog(&samsung.containers[0].volumes[1]), "info": info_dialog(&view::tests::state_with(vec![samsung.clone()]).status, &samsung, "Photos"), "running": sheet(&running), "good": sheet(&good), "bad": sheet(&bad),
             "check": dialog("check", "Check “Samsung Portable SSD T7”?".into(), CHECK.into(), check_fields(), "Check"),
-            "snapshots": json!({
-                "icon": "snapshot", "title": "Snapshots of “Photos”", "text": crate::images::SNAPSHOTS, "confirm": "Take Snapshot", "danger": false, "close": "Done", "id": "snapshots",
-                "rows": [{ "title": "Before the trip", "time": 1_797_000_000_000u64, "actions": [{ "id": "o", "label": "Open" }, { "id": "d", "label": "Delete" }] },
-                         { "title": "2026-12-23 18.40", "time": 1_798_000_000_000u64, "actions": [{ "id": "o", "label": "Open" }, { "id": "d", "label": "Delete" }] }],
-                "fields": [{ "key": "name", "label": "Name of a new snapshot", "value": "2026-12-24 09.15" }],
-            }),
+            "snapshots": snapshot_dialog("Photos", crate::images::SNAPSHOTS, json!([{ "title": "Before the trip", "time": 1_797_000_000_000u64, "actions": [{ "id": "o", "label": "Open" }, { "id": "d", "label": "Delete" }] },
+                         { "title": "2026-12-23 18.40", "time": 1_798_000_000_000u64, "actions": [{ "id": "o", "label": "Open" }, { "id": "d", "label": "Delete" }] }]), "2026-12-24 09.15"),
             "limit": dialog("limit", "Quota size of “Photos”".into(), LIMIT.into(), limit_fields(200 * GB), "OK"),
             "unlock": crate::images::unlock_dialog("Secret.dmg"),
         });

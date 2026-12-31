@@ -389,11 +389,12 @@ window.apfsSamples = {
       "title": "Checking “Samsung Portable SSD T7”"
     },
     "snapshots": {
-      "close": "Done",
+      "close": "Cancel",
       "confirm": "Take Snapshot",
       "danger": false,
       "fields": [
         {
+          "hint": "So that you find the right one later",
           "key": "name",
           "label": "Name of a new snapshot",
           "value": "2026-12-24 09.15"
@@ -431,6 +432,7 @@ window.apfsSamples = {
           "title": "2026-12-23 18.40"
         }
       ],
+      "stays": true,
       "text": "A snapshot keeps all files as they are at that time and takes space only for what changes later. The volumes are unmounted for a few seconds to take one.",
       "title": "Snapshots of “Photos”"
     },
