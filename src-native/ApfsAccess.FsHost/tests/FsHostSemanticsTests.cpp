@@ -29160,6 +29160,8 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
             const bool first_ads = kinds == 0 || kinds == 2;
             const bool second_ads = kinds == 0 || kinds == 1 || kinds == 4;
             const bool late_latch = variant == 4 || variant == 5;
+            // Nothing but notes is open when the delete arrives, so it is done right there.
+            const bool gone_at_once = variant == 0 || variant == 4 || variant == 6;
             if (!Require(open(first_ads ? alpha_path : file->path.c_str(), FILE_READ_DATA, retained) == STATUS_SUCCESS &&
                     open(second_ads ? beta_path : file->path.c_str(), FILE_READ_DATA, extra) == STATUS_SUCCESS,
                     "Open the two concurrent contexts") ||
@@ -29201,15 +29203,15 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                 CB_Cleanup(&fs, target, nullptr, 0);
                 close(target);
             }
-            if (!Require(file->delete_latched && context.nodes.contains(Key(file->path)),
-                    "Retained second context preserves the independent base latch") ||
+            if (!Require(file->delete_latched != gone_at_once && context.nodes.contains(Key(file->path)) != gone_at_once,
+                    "Only a context of the file itself preserves the independent base latch") ||
                 !read(extra, second_ads ? beta_bytes : base_bytes)) return false;
             const auto physical = CreateFileW(base_storage.c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL, nullptr);
             const auto actual = ReadHandleBytes(physical, static_cast<DWORD>(base_bytes.size() + 8));
             if (physical != INVALID_HANDLE_VALUE) CloseHandle(physical);
-            if (!Require(actual == base_bytes && file->file_size == base_bytes.size(),
+            if (!Require(gone_at_once || (actual == base_bytes && file->file_size == base_bytes.size()),
                     "Paused close preserves base bytes and stream isolation")) return false;
             if (drain_overlap)
                 context.mutation_admission_state.store(kMutationAdmissionDrainFlag, std::memory_order_release);
@@ -29224,7 +29226,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
             if (drain_overlap)
             {
                 context.mutation_admission_state.store(0, std::memory_order_release);
-                return Require(file->live_context_count == 0 && file->open_handle_count == 0 &&
+                if (!gone_at_once) return Require(file->live_context_count == 0 && file->open_handle_count == 0 &&
                     file->closing_context_count == 0 && !file->cancel_delete_after_closes &&
                     context.open_write_handle_count == 0,
                     "Final retirement resolves drain cancellation after all closer pins disappear") &&
@@ -29251,21 +29253,28 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                 if (!Require(open(beta_path, FILE_READ_DATA, extra) == STATUS_SUCCESS && extra &&
                         open(file->path.c_str(), DELETE, target, FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE) == STATUS_SUCCESS && target,
                         "Retain two ADS handles before opening the independent base deletion owner")) return false;
+                // Windows opens the file along with each note, for its attributes, and keeps that too.
+                PVOID companion = nullptr;
+                ScopeExit release_companion{[&]() { if (companion) CB_Close(&fs, companion); }};
+                if (!Require(open(file->path.c_str(), FILE_READ_ATTRIBUTES, companion) == STATUS_SUCCESS && companion,
+                        "Open the file for its attributes only")) return false;
+                CB_Cleanup(&fs, companion, nullptr, 0);
                 CB_Cleanup(&fs, target, const_cast<PWSTR>(file->path.c_str()), 0);
                 CB_Cleanup(&fs, retained, const_cast<PWSTR>(alpha_path), 0);
                 CB_Cleanup(&fs, extra, const_cast<PWSTR>(beta_path), 0);
                 close(target);
-                if (!Require(file->delete_latched && file->open_handle_count == 0 && file->live_context_count == 2,
-                        "Both ADS contexts have released Cleanup accounting but remain actually live")) return false;
+                // Windows keeps notes open long after their programs closed them. The file goes at once.
+                if (!Require(!context.nodes.contains(Key(file->path)) && file->namespace_detached &&
+                        !HasChildName(root->children, L"stream-owner.bin") && !std::filesystem::exists(base_storage) &&
+                        file->open_handle_count == 0 && file->live_context_count == 3,
+                        "Notes kept open by Windows must not hold up the delete of their file") ||
+                    !read(retained, alpha_bytes) || !read(extra, beta_bytes)) return false;
                 close(retained);
-                if (!Require(context.nodes.at(Key(file->path)) == file && file->delete_latched &&
-                        file->live_context_count == 1 && std::filesystem::exists(base_storage),
-                        "First cleaned ADS Close must retain base unlink for the last actual context") ||
-                    !read(extra, beta_bytes)) return false;
                 close(extra);
-                return Require(!context.nodes.contains(Key(file->path)) && file->namespace_detached &&
-                        file->live_context_count == 0 && !std::filesystem::exists(base_storage),
-                        "Last actual ADS Close completes only the previously latched base unlink");
+                close(companion);
+                return Require(file->live_context_count == 0 && file->closing_context_count == 0 &&
+                        !context.named_stream_sizes.contains(Key(file->path)),
+                        "Late Closes of notes leave nothing behind");
             }
             if (scenario == 22 || scenario == 23)
                 if (!Require(open(scenario == 22 ? beta_path : file->path.c_str(), FILE_READ_DATA, extra) ==
@@ -29308,10 +29317,11 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                         "Cancelled mixed deletion must release all accounting") &&
                         invariants(true) && read_path(alpha_path, alpha_bytes);
                 }
-                if (!Require(context.nodes.at(Key(file->path)) == file && file->delete_latched &&
-                        file->delete_pending && file->delete_intent_count == 0 &&
-                        file->open_handle_count == (extra ? 2u : 1u) && std::filesystem::exists(base_storage),
-                        "Base Close must retain latched deletion while ADS readers remain") ||
+                const bool base_reader = scenario == 23;
+                if (!Require(context.nodes.contains(Key(file->path)) == base_reader &&
+                        std::filesystem::exists(base_storage) == base_reader && file->delete_latched == base_reader &&
+                        file->delete_intent_count == 0 && file->open_handle_count == (extra ? 2u : 1u),
+                        "Only a reader of the file itself holds up its delete, never one of a note") ||
                     !read(retained, alpha_bytes)) return false;
                 if (scenario == 26)
                 {
@@ -29323,6 +29333,8 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                     replacement->delete_pending = true;
                     file->namespace_detached = true;
                     context.nodes[Key(file->path)] = replacement;
+                    AddChildName(root->children, L"stream-owner.bin");
+                    if (!Require(WriteFileBytes(base_storage, base_bytes), "Seed the replacement")) return false;
                     const auto parent_children = root->children;
                     const auto planning_visits = g_can_remove_node_visit_count_for_test;
                     CB_Cleanup(&fs, retained, const_cast<PWSTR>(file->path.c_str()), 0);
@@ -29344,7 +29356,7 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                 if (scenario != 21 && scenario != 25)
                 {
                     CB_Cleanup(&fs, retained, const_cast<PWSTR>(alpha_path), 0);
-                    if (!Require(context.nodes.at(Key(file->path)) == file && file->delete_latched &&
+                    if (!Require(context.nodes.contains(Key(file->path)) == base_reader && file->delete_latched == base_reader &&
                             file->open_handle_count == (extra ? 1u : 0u),
                             "Ordinary ADS Cleanup releases accounting without originating base deletion") ||
                         !read(retained, alpha_bytes)) return false;
@@ -29352,9 +29364,9 @@ bool TestNamedStreamDeleteIsolation(bool concurrent_only = false)
                 close(retained); // Also exercise Close without any stream Cleanup.
                 if (extra)
                 {
-                    if (!Require(context.nodes.at(Key(file->path)) == file && file->delete_latched &&
-                            file->delete_pending && file->open_handle_count == 1 && std::filesystem::exists(base_storage),
-                            "First ADS Close must preserve deletion until the additional reader releases") ||
+                    if (!Require(context.nodes.contains(Key(file->path)) == base_reader && file->delete_latched == base_reader &&
+                            file->open_handle_count == 1 && std::filesystem::exists(base_storage) == base_reader,
+                            "Closing a note must not touch the additional reader") ||
                         !read(extra, scenario == 22 ? beta_bytes : base_bytes)) return false;
                     close(extra);
                 }

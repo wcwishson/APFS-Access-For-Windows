@@ -383,6 +383,7 @@ struct Node
     std::set<std::wstring> children_being_deleted; // hidden already, but there until their last handle closes
     std::uint32_t open_handle_count = 0;
     std::uint32_t live_context_count = 0;
+    std::uint32_t nameless_handle_count = 0, nameless_context_count = 0; // those of both that need no name
     // Retired contexts still pin payloads until their Close work has finished.
     std::uint32_t closing_context_count = 0;
     bool cancel_delete_after_closes = false;
@@ -441,6 +442,7 @@ struct OpenContext
     std::atomic<bool> metadata_read_fallback{false};
     bool cleanup_seen = false;
     bool lifetime_accounted = false;
+    bool needs_no_name = false;
     std::atomic<bool> mutation_observed{false};
     // Callback evidence only: WinFsp has already normalized SetFileTime's -1.
     // Never interpret a zero-field basic request as handle-wide time suppression.
@@ -7869,6 +7871,26 @@ void DiscountOpenProgramLocked(MountContext& c, UINT32 process_id)
         c.open_programs.erase(program);
 }
 
+// A note has a file of its own and can be read to the end without the file it belongs to. With
+// every note Windows also opens that file, to look at its attributes. It keeps both open long after
+// the program closed the note; waiting for them would hold up the delete and that of the folder.
+bool CanDoWithoutTheName(const OpenContext& open)
+{
+    if (open.named_stream) return !open.native_xattr;
+    return open.node->node_kind == NodeKind::RegularFile && open.granted_access != 0 &&
+        (open.granted_access & ~static_cast<UINT32>(FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)) == 0;
+}
+
+std::uint32_t ContextsThatNeedTheName(const Node& node)
+{
+    return node.live_context_count - (std::min)(node.live_context_count, node.nameless_context_count);
+}
+
+std::uint32_t HandlesThatNeedTheName(const Node& node)
+{
+    return node.open_handle_count - (std::min)(node.open_handle_count, node.nameless_handle_count);
+}
+
 void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
 {
     if (!c || !open_ctx || !open_ctx->node || open_ctx->cleanup_seen)
@@ -7880,6 +7902,7 @@ void ReleaseOpenContextAccountingLocked(MountContext* c, OpenContext* open_ctx)
     {
         --open_ctx->node->open_handle_count;
     }
+    if (open_ctx->needs_no_name && open_ctx->node->nameless_handle_count != 0) --open_ctx->node->nameless_handle_count;
     DiscountOpenProgramLocked(*c, open_ctx->process_id);
     if (open_ctx->write_open && open_ctx->node->write_handle_count > 0)
     {
@@ -7918,6 +7941,8 @@ void AcquireOpenContextAccountingLocked(
     ++node->live_context_count;
     open_ctx->lifetime_accounted = true;
     open_ctx->process_id = CountOpenProgramLocked(*c);
+    open_ctx->needs_no_name = CanDoWithoutTheName(*open_ctx);
+    if (open_ctx->needs_no_name) ++node->nameless_handle_count, ++node->nameless_context_count;
     if (open_ctx->write_open)
     {
         ++node->write_handle_count;
@@ -7988,6 +8013,7 @@ void RetireOpenContextLifetimeLocked(OpenContext* open_ctx)
     if (!open_ctx || !open_ctx->node || !open_ctx->lifetime_accounted) return;
     open_ctx->lifetime_accounted = false;
     if (open_ctx->node->live_context_count != 0) --open_ctx->node->live_context_count;
+    if (open_ctx->needs_no_name && open_ctx->node->nameless_context_count != 0) --open_ctx->node->nameless_context_count;
     ++open_ctx->node->closing_context_count;
 }
 
@@ -19804,7 +19830,7 @@ bool CanRemoveNodeRecursiveLocked(MountContext* c, const std::shared_ptr<Node>& 
     {
         return false;
     }
-    if (node->open_handle_count != 0 && !(allow_open_file_node && !node->is_directory))
+    if (HandlesThatNeedTheName(*node) != 0 && !(allow_open_file_node && !node->is_directory))
     {
         return false;
     }
@@ -19834,7 +19860,7 @@ bool CollectRemovableNodePostorderLocked(
     {
         return false;
     }
-    if (node->open_handle_count != 0 && !(allow_open_file_node && !node->is_directory))
+    if (HandlesThatNeedTheName(*node) != 0 && !(allow_open_file_node && !node->is_directory))
     {
         return false;
     }
@@ -24058,8 +24084,8 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
         // A pending (but unlatched) intent still belongs to its base context.
         return c && lifetime_was_accounted && o->node &&
             o->node->node_kind == NodeKind::RegularFile && !o->node->namespace_detached &&
-            o->node->delete_latched && o->node->open_handle_count == 0 &&
-            o->node->live_context_count == 0 &&
+            o->node->delete_latched && HandlesThatNeedTheName(*o->node) == 0 &&
+            ContextsThatNeedTheName(*o->node) == 0 &&
             TryGetNodeLockedNormalized(c, o->node->path) == o->node;
     };
     if (o->named_stream)
@@ -24274,8 +24300,12 @@ VOID CB_Close(FSP_FILE_SYSTEM* fs, PVOID ctx)
             // removing their name must not wait on cleaned cached-I/O contexts.
             // SharedPayloadHasOpenHandles still pins their storage through Close.
             !(o->node->node_kind == NodeKind::RegularFile && o->node->delete_latched &&
-                !o->node->shared_payload && o->node->live_context_count != 0) &&
+                !o->node->shared_payload && ContextsThatNeedTheName(*o->node) != 0) &&
             CollectRemovableNodePostorderLocked(c, o->node, delete_postorder);
+        if (remove_requested_on_close && IsHostMoveTraceEnabled())
+            TraceMove(c, L"Close deletes path='" + o->node->path + L"' now=" + std::to_wstring(can_remove_on_close) +
+                L" handles=" + std::to_wstring(HandlesThatNeedTheName(*o->node)) + L"/" + std::to_wstring(o->node->open_handle_count) +
+                L" contexts=" + std::to_wstring(ContextsThatNeedTheName(*o->node)) + L"/" + std::to_wstring(o->node->live_context_count));
         if (remove_requested_on_close && can_remove_on_close)
         {
             delete_root = o->node;
@@ -28008,6 +28038,7 @@ void ForgetOpenHandles(MountContext* c)
     {
         if (!node) continue;
         node->open_handle_count = node->live_context_count = node->closing_context_count = 0;
+        node->nameless_handle_count = node->nameless_context_count = 0;
         node->write_handle_count = node->delete_intent_count = 0;
         node->delete_latched = node->delete_requested_after_children = false;
         node->caller_delete_retry_required = node->cancel_delete_after_closes = false;
