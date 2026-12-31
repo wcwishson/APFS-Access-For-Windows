@@ -4,7 +4,7 @@ Plug a Mac-formatted APFS drive into a Windows PC and open it under **This PC** 
 
 **[Download APFS Access for Windows](https://github.com/wcwishson/APFS-Access-For-Windows/releases/latest)** · Windows 10 or 11 (64-bit) · Free
 
-English · العربية · 中文 · Français · Русский · Español
+English · [العربية](docs/lang/README.ar.md) · [中文](docs/lang/README.zh.md) · [Français](docs/lang/README.fr.md) · [Русский](docs/lang/README.ru.md) · [Español](docs/lang/README.es.md)
 
 ![The APFS Access window: the connected drives on the left, the selected drive with its volumes on the right](docs/images/window.png)
 

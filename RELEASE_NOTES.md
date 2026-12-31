@@ -2,6 +2,8 @@
 
 ## APFS Access 2.0.1
 
+English · [العربية](docs/lang/RELEASE_NOTES.ar.md) · [中文](docs/lang/RELEASE_NOTES.zh.md) · [Français](docs/lang/RELEASE_NOTES.fr.md) · [Русский](docs/lang/RELEASE_NOTES.ru.md) · [Español](docs/lang/RELEASE_NOTES.es.md)
+
 APFS Access 2.0.1 speaks six languages and is easier to use, with bug fixes and improvements throughout the app.
 
 ### Download
